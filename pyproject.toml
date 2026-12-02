@@ -8,7 +8,7 @@ Repository = "https://github.com/LiuGaoyong/GraphAtoms"
 Issues = "https://github.com/LiuGaoyong/GraphAtoms/issues/"
 [project]
 name = "graphatoms"
-version = "3.1.0"
+version = "3.1.1"
 readme = "README.md"
 description = "The Chemical Core Class for Graph Theory Analysis."
 authors = [{ name = "LiuGaoyong", email = "liugaoyong_88@163.com" }]
@@ -43,9 +43,9 @@ dependencies = [
     "h5py>=3.16",
     "numpydantic",
     "pydantic>=2.10",
-    "tomli; python_version < '3.11'",   # use tomllib in python>=3.11
-    "tomli-w",                          # TOML writer
-    "pyyaml>=6.0",                      # YAML parser
+    "tomli; python_version < '3.11'", # use tomllib in python>=3.11
+    "tomli-w",                        # TOML writer
+    "pyyaml>=6.0",                    # YAML parser
     "hydra-core>=1.1",                # Hydra config parser
     "typing-extensions",
 ]
@@ -53,7 +53,7 @@ dependencies = [
 [dependency-groups]
 dev = [
     "ruff>=0.11",
-    "python-snappy>=0.7.3",           # More Fase Data Compression
+    "python-snappy>=0.7.3", # More Fase Data Compression
     "array-api-strict",
     "pytest>=8.3",
     "pytest-xdist",
