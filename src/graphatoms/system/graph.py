@@ -10,7 +10,7 @@ from ase.constraints import FixAtoms
 from ase.symbols import Symbols
 from igraph import Graph as IGraph
 from pandas import DataFrame
-from pydantic import Field, model_validator
+from pydantic import Field, ValidationInfo, field_validator, model_validator
 from rdkit import Chem
 from scipy import sparse as sp
 
@@ -136,6 +136,37 @@ class SysGraph(BondGraph, Structure, AtomTag, GasMixin):
         FQ (frequencies): Vibrational frequencies.
     """
 
+    distance: Annotated[NDArray, numpy_validator("float32", (-1,))] | None = (
+        None
+    )
+
+    @field_validator("distance", mode="after")
+    @classmethod
+    def __check_distance(
+        cls, value: np.ndarray | None, info: ValidationInfo
+    ) -> np.ndarray | None:
+        """Check `distance` against the input bond rows of `pair`.
+
+        The `pair` field is declared before `distance`, so `info.data` still
+        holds the raw (not yet canonicalized) rows here.
+        """
+        pair = info.data.get("pair")
+        ninput = 0 if pair is None else len(pair)
+        if value is not None:
+            assert len(value) == ninput, (
+                f"Invalid shape for `distance`: Len(distance)="
+                f"{len(value)} but the number of bond rows is {ninput}."
+            )
+        return value
+
+    @override
+    def _after_pair_canonicalized(self, take: np.ndarray) -> None:
+        """Keep `distance` row aligned when `pair` rows are reordered."""
+        if self.distance is not None:
+            object.__setattr__(
+                self, "distance", np.asarray(self.distance)[take]
+            )
+
     @override
     @classmethod
     def from_str(cls, data: str, **kw) -> Self:
@@ -151,6 +182,131 @@ class SysGraph(BondGraph, Structure, AtomTag, GasMixin):
             lst.insert(0, GasMixin._string(self))
         lst.append(AtomTag._string(self))
         return ",".join(lst)
+
+    ###################################################
+    #               Canonical key (distance aware)
+    ###################################################
+    @staticmethod
+    def _check_distance_digits(distance_digits: int) -> None:
+        """Validate the decimal-place argument used by the key methods."""
+        if isinstance(distance_digits, bool) or not isinstance(
+            distance_digits, int
+        ):
+            raise ValueError(
+                "The `distance_digits` must be an integer, but "
+                f"{distance_digits!r} got."
+            )
+        if distance_digits < 0:
+            raise ValueError(
+                "The `distance_digits` must be non-negative, but "
+                f"{distance_digits} got."
+            )
+
+    def get_bond_distance_from_positions(self) -> np.ndarray:
+        """Return the minimum-image bond lengths, row aligned with `pair`.
+
+        The values are computed from :attr:`positions` and :attr:`pair`, so
+        they stay consistent with the geometry, and periodic systems use the
+        minimum image convention.  Use them to fill :attr:`distance`
+
+        >>> lengths = obj.get_bond_distance_from_positions()
+        >>> obj = type(obj).from_dict({**obj.to_dict(), "distance": lengths})
+        """
+        assert self.pair is not None, "The `pair` should not be None."
+        delta = self.positions[self.target] - self.positions[self.source]
+        if self.is_periodic:
+            cell = self.ase_cell
+            frac = cell.scaled_positions(delta)
+            delta = cell.cartesian_positions(np.asarray(frac) - np.round(frac))
+        return np.linalg.norm(delta, axis=1).astype("float32")
+
+    def get_distance_signature(self, distance_digits: int = 2) -> str:
+        """Return a permutation-invariant signature of the bond lengths.
+
+        Every atom contributes the sorted multiset of its incident bond
+        lengths, and the per-atom strings are sorted before hashing.  Both
+        steps are multiset operations, so the signature ignores the atom
+        ordering and the bond ordering entirely — attaching distances by
+        canonical position instead would only be defined up to
+        ``Aut(coloured graph)`` and would therefore break relabeling
+        invariance.
+
+        Args:
+            distance_digits (int, optional): decimal places the bond lengths
+                are rounded to.  Defaults to 2.
+
+        Returns:
+            str: the hash of the bond-length signature.
+        """
+        if self.distance is None:
+            raise ValueError(
+                "The `distance` is None, so no distance signature is "
+                "available. Fill it with `get_bond_distance_from_positions()`."
+            )
+        self._check_distance_digits(distance_digits)
+        quantized = np.round(self.distance.astype("float64"), distance_digits)
+        per_atom: list[list[str]] = [[] for _ in range(self.natoms)]
+        for (i, j), d in zip(self.P, quantized, strict=True):
+            # Fixed width: concatenating variable width floats is ambiguous
+            # ("1.2" + "3.4" vs "1.23" + "4").
+            text = f"{d:08.{distance_digits}f}"
+            per_atom[int(i)].append(text)
+            per_atom[int(j)].append(text)
+        return hash_string(
+            "\n".join(sorted("|".join(sorted(items)) for items in per_atom))
+        )
+
+    @override
+    def get_canonical_key(
+        self,
+        method: Literal["bliss", "weisfeiler_lehman"] | str = "bliss",
+        distance_digits: int | None = None,
+    ) -> str:
+        """Return the canonical key for the system.
+
+        Args:
+            method (Literal["bliss", "weisfeiler_lehman"] | str, optional):
+                The canonicalization algorithm.  Defaults to "bliss".
+            distance_digits (int | None, optional): decimal places the bond
+                lengths are rounded to before they join the key.  ``None``
+                (the default) keeps the key purely topological, i.e. the
+                value is exactly :meth:`BondGraph.get_canonical_key`.
+
+        Returns:
+            str: the canonical key.
+
+        Note:
+            :attr:`hash` never passes ``distance_digits``, so two structures
+            that agree on the coloured topology but differ in bond length
+            keep the same ``hash`` and only part ways here.
+
+            The result is a *bond-length decorated* topological key, not a
+            3D structure key: enantiomers and conformers with equal bond
+            lengths still collapse.
+        """
+        if distance_digits is None:
+            return super().get_canonical_key(method)
+        if self.distance is None:
+            raise ValueError(
+                "The `distance` is None, so `distance_digits` cannot be used. "
+                "Fill it with `get_bond_distance_from_positions()` first."
+            )
+        self._check_distance_digits(distance_digits)
+        if method == "weisfeiler_lehman":
+            labels = self._weisfeiler_lehman_labels(
+                hash_depth=3,
+                distance=self.distance,
+                distance_digits=distance_digits,
+            )
+            return hash_string(",".join(sorted(str(i) for i in labels)))
+        elif method == "bliss":
+            # Sum of two strings: the baseline node-coloured key, plus the
+            # permutation-invariant bond-length signature.
+            return hash_string(
+                super().get_canonical_key("bliss")
+                + self.get_distance_signature(distance_digits)
+            )
+        raise ValueError(f"Unknown method for `get_canonical_key`: {method}")
 
     ###################################################
     #               Equivalence helpers
@@ -467,6 +623,15 @@ class SysGraph(BondGraph, Structure, AtomTag, GasMixin):
             dct["is_fix"] = np.append(self.is_fix, is_fix)
 
         obj = self.from_dict(dct, parse_bonds=parse_bonds)
+        if self.distance is not None and obj.pair is not None:
+            # Keep the field alive so that `update_geometry` recomputes it for
+            # the rebonded structure instead of silently dropping it.
+            obj = obj.from_dict(
+                {
+                    **obj.to_dict(),
+                    "distance": obj.get_bond_distance_from_positions(),
+                }
+            )
         return obj.update_geometry(
             obj.positions,
             parse_bonds=parse_bonds,
@@ -500,6 +665,10 @@ class SysGraph(BondGraph, Structure, AtomTag, GasMixin):
         ).model_copy(deep=deep)
         assert new.coordination is None
         new_dct = new.to_dict()
+        if self.distance is not None and new.pair is not None:
+            # `distance` is derived from `positions`, so it is excluded above
+            # and recomputed here instead of being carried over stale.
+            new_dct["distance"] = new.get_bond_distance_from_positions()
         if self.coordination is not None:
             assert self.is_fix is not None and self.nfix != 0, (
                 "The number of fixed atoms is 0. Please provide `is_fix`."
@@ -615,6 +784,7 @@ class SysGraph(BondGraph, Structure, AtomTag, GasMixin):
                     else (
                         set(BondGraph.__pydantic_fields__.keys())
                         - set(Matter.__pydantic_fields__.keys())
+                        | {"distance"}
                     )
                 )
             ),
@@ -724,6 +894,8 @@ class SysGraph(BondGraph, Structure, AtomTag, GasMixin):
                 df_atoms[k] = v
         df_bonds = DataFrame({"source": self.source})
         df_bonds["target"] = self.target
+        if self.distance is not None:
+            df_bonds["distance"] = self.distance
         G = IGraph.DataFrame(
             edges=df_bonds,
             directed=True,  # use directed graph to avoid duplicate edges
@@ -737,7 +909,20 @@ class SysGraph(BondGraph, Structure, AtomTag, GasMixin):
             v = getattr(self, k)
             if v is not None:
                 G[k] = v
-        return G.as_undirected()
+        undirected = G.as_undirected()
+        if self.distance is not None:
+            # `as_undirected()` drops the edge attributes, so attach them on
+            # the undirected graph, keyed by the bond instead of relying on
+            # the edge order surviving.
+            lengths = {
+                (int(i), int(j)): float(d)
+                for (i, j), d in zip(self.P, self.distance, strict=True)
+            }
+            undirected.es["distance"] = np.asarray(
+                [lengths[tuple(sorted(e))] for e in undirected.get_edgelist()],
+                dtype="float32",
+            )
+        return undirected
 
     @override
     @classmethod

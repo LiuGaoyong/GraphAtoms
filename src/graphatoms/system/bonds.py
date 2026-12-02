@@ -17,7 +17,7 @@ from graphatoms.utils.rdutils import get_rdmol
 __all__ = ["BondGraph"]
 
 
-def _canonicalize_pair(pair: np.ndarray) -> np.ndarray:
+def _canonicalize_pair(pair: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
     """Normalize a bond pair array to canonical upper-triangular form.
 
     Any input shape (upper-triangular, lower-triangular, symmetric
@@ -34,17 +34,28 @@ def _canonicalize_pair(pair: np.ndarray) -> np.ndarray:
         pair: (nbonds, 2) int32 array of atom indices.
 
     Returns:
-        A new ``int32`` array with shape ``(n_unique_bonds, 2)`` where each
-        row satisfies ``row[0] < row[1]``.
+        A tuple ``(pair, take)``.  The first element is a new ``int32``
+        array with shape ``(n_unique_bonds, 2)`` where each row satisfies
+        ``row[0] < row[1]``.  The second element contains, for every output
+        row, the index of the input row it came from, so a per-bond array
+        ``values`` of length ``len(pair)`` is re-aligned by
+        ``values[take]``.
     """
     pair = np.asarray(pair, dtype="int32")
     # Canonicalize each edge direction to (min, max).
     pair = np.sort(pair, axis=1)
-    # Drop symmetric (i, j)/(j, i) and accidental duplicate rows.
-    pair = np.unique(pair, axis=0)
+    # Drop symmetric (i, j)/(j, i) and accidental duplicate rows, remembering
+    # which input rows are equivalent afterwards.
+    uniq, inverse = np.unique(pair, axis=0, return_inverse=True)
     # Ascending (i, j) order for deterministic serialization.
-    order = np.lexsort((pair[:, 1], pair[:, 0]))
-    return pair[order]
+    order = np.lexsort((uniq[:, 1], uniq[:, 0]))
+    rank = np.empty(order.size, dtype=int)
+    rank[order] = np.arange(order.size)
+    slots = rank[np.asarray(inverse).reshape(-1)]
+    # First input row of every output slot keeps the job of supplying the
+    # per-bond values, so duplicated input rows do not raise.
+    take = np.unique(slots, return_index=True)[1]
+    return uniq[order], np.asarray(take, dtype=int)
 
 
 class BondGraph(Matter, OurFrozenModel):
@@ -62,12 +73,13 @@ class BondGraph(Matter, OurFrozenModel):
                     f"{len(v)} but natoms={self.natoms}."
                 )
         if self.pair is not None:
-            normalized = _canonicalize_pair(self.pair)
+            normalized, take = _canonicalize_pair(self.pair)
             if normalized.shape != self.pair.shape or not np.array_equal(
                 normalized, self.pair
             ):
                 # Frozen model — mutate via object.__setattr__.
                 object.__setattr__(self, "pair", normalized)
+                self._after_pair_canonicalized(take)
         if self.nbonds != 0:
             assert isinstance(self.pair, np.ndarray), (
                 "The `pair` should be a numpy array if nbonds > 0."
@@ -96,6 +108,15 @@ class BondGraph(Matter, OurFrozenModel):
                         )
             assert self.__IGRAPH.is_simple(), "The graph should be simple."
         return self
+
+    def _after_pair_canonicalized(self, take: np.ndarray) -> None:
+        """Re-align per-bond subclass fields with the canonical ``pair``.
+
+        Called by the model validator whenever ``pair`` had to be reordered or
+        deduplicated; ``take[i]`` is the input row that supplies output row
+        ``i``.  Subclasses that add a field holding one value per bond must
+        override this to apply ``values[take]`` to it.
+        """
 
     @override
     def _string(self) -> str:
@@ -365,6 +386,8 @@ class BondGraph(Matter, OurFrozenModel):
     def _weisfeiler_lehman_step(
         self,
         atomcolor: list[str | int] | np.ndarray | None = None,
+        distance: np.ndarray | None = None,
+        distance_digits: int = 2,
     ) -> np.ndarray | list[str]:
         """Return hash string for each vertex by weisfeiler lehman algorithm.
 
@@ -374,10 +397,15 @@ class BondGraph(Matter, OurFrozenModel):
             https://www.cnblogs.com/cyz666/p/9167507.html
 
         Args:
-            digest_size (int, optional): The size of output str. Default to 6.
             atomcolor (list[str] | list[ int] | np.ndarray | None, optional):
                 The vertex color in interger or string type. Defaults to None.
                 If it is None, the value will be set as atomic number.
+            distance (np.ndarray | None, optional): one value per bond, row
+                aligned with ``pair``.  When given, the quantized incident
+                bond lengths join the vertex label.  Defaults to None, which
+                keeps the plain topology-only label.
+            distance_digits (int, optional): decimal places the bond lengths
+                are rounded to.  Defaults to 2.
 
         Returns:
             np.ndarray | list[str]: the hash string for each vertex.
@@ -386,15 +414,76 @@ class BondGraph(Matter, OurFrozenModel):
             atomcolor = self.numbers
         igcolor = np.asarray(atomcolor, dtype=str)
         assert len(igcolor) == self.natoms
+        if distance is None:
+            return np.asarray(
+                [
+                    hash_string(
+                        label
+                        + "".join(
+                            np.sort(igcolor[self._get_neighbors_numpy(i)])
+                        ),
+                    )
+                    for i, label in enumerate(igcolor)
+                ]
+            )
+        quantized = np.round(
+            np.asarray(distance, dtype="float64"), distance_digits
+        )
+        assert len(quantized) == self.nbonds, (
+            f"The `distance` should have {self.nbonds} values, "
+            f"but {len(quantized)} got."
+        )
+        incident: list[list[tuple[int, str]]] = [[] for _ in range(self.natoms)]
+        for (i, j), d in zip(self.P, quantized, strict=True):
+            text = f"{d:08.{distance_digits}f}"
+            incident[int(i)].append((int(j), text))
+            incident[int(j)].append((int(i), text))
         return np.asarray(
             [
                 hash_string(
-                    label
-                    + "".join(np.sort(igcolor[self._get_neighbors_numpy(i)])),
+                    "\x00".join(
+                        [
+                            label,
+                            # Sorted multisets only: any atom/bond ordering
+                            # must leave the label unchanged.
+                            "|".join(sorted(igcolor[j] for j, _ in items)),
+                            "|".join(sorted(text for _, text in items)),
+                        ]
+                    ),
                 )
-                for i, label in enumerate(igcolor)
+                for i, (label, items) in enumerate(
+                    zip(igcolor, incident, strict=True)
+                )
             ]
         )
+
+    def _weisfeiler_lehman_labels(
+        self,
+        atomcolor: list[str | int] | np.ndarray | None = None,
+        hash_depth: int = 3,
+        distance: np.ndarray | None = None,
+        distance_digits: int = 2,
+    ) -> np.ndarray:
+        """Iterate the weisfeiler lehman step and return the final labels.
+
+        Unlike :meth:`get_weisfeiler_lehman_hashes` this never writes the
+        ``hashes`` field, so a distance-aware run cannot poison the cached
+        topology-only hashes.
+        """
+        labels: np.ndarray = (
+            np.asarray(self.__COLOR)
+            if atomcolor is None
+            else np.asarray(atomcolor, dtype=str)
+        )
+        for _ in range(hash_depth):
+            labels = np.asarray(
+                self._weisfeiler_lehman_step(
+                    atomcolor=labels,
+                    distance=distance,
+                    distance_digits=distance_digits,
+                )
+            )
+        return labels
 
     @pydantic.validate_call
     def get_weisfeiler_lehman_hashes(
@@ -402,12 +491,10 @@ class BondGraph(Matter, OurFrozenModel):
         hash_depth: pydantic.PositiveInt = 3,
     ) -> list[str]:
         """Return hash value for each atom."""
-        labels = self.__COLOR
-        for _ in range(hash_depth):
-            labels = self._weisfeiler_lehman_step(
-                atomcolor=np.asarray(labels),
-            )
-        result = [str(i) for i in labels]
+        result = [
+            str(i)
+            for i in self._weisfeiler_lehman_labels(hash_depth=hash_depth)
+        ]
         object.__setattr__(self, "hashes", result)
         assert self.hashes is not None
         return self.hashes
