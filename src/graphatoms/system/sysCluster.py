@@ -173,13 +173,16 @@ class Cluster(SysGraph):
             relabel_nodes=True,
             return_edge_mask=True,
         )
+        # Per-bond arrays are identified by name, not by length: `natoms` and
+        # `nbonds` may coincide, which would otherwise slice a bond array as
+        # if it were an atom array.
         for k, v in dct.items():
-            if v is not None and k != "pair":
+            if v is not None and k not in {"pair", "distance"}:
                 assert isinstance(v, np.ndarray)
                 if len(v) == sys.natoms:
                     dct[k] = v[idxs]
-                elif len(v) == sys.nbonds:
-                    dct[k] = v[pair_mask]
+        if dct.get("distance") is not None:
+            dct["distance"] = np.asarray(dct["distance"])[pair_mask]
         if not exclude_energetics:
             dct = dct | dct_eng  # type: ignore
 
