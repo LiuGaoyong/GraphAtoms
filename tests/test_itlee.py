@@ -283,3 +283,70 @@ class Test_MatchTolerance:
 
 if __name__ == "__main__":
     pytest.main([__file__, "-s"])
+
+
+def test_itlee_match_counts_ignore_cell_boundary() -> None:
+    # Regression: ITLEE used raw Cartesian coordinates, so a site whose
+    # cluster crosses the periodic boundary looked distorted and matched
+    # fewer times than an equivalent site in the middle of the cell.
+    from ase.build import fcc111
+
+    slab = System.from_ase(fcc111("Pt", (4, 4, 4), vacuum=8.0))
+    counts = set()
+    for i in np.flatnonzero(slab.CN == 9):
+        sub = np.array(
+            sorted({int(i), *slab.get_neighbors(np.array([i])).tolist()})
+        )
+        pattern = Cluster.select(
+            slab, sub_idxs=sub, movefixtag=np.zeros(len(sub), dtype=int)
+        )
+        counts.add(
+            slab.get_match_mode(
+                pattern,
+                use_itlee=True,
+                tolerance=0.1,
+                only_count=True,
+                relax_coordination=False,
+            )
+        )
+    assert len(counts) == 1
+
+
+def test_itlee_search_has_no_recursion_limit() -> None:
+    # Regression: the permutation search recursed once per atom and hit
+    # RecursionError for clusters above ~1000 atoms.
+    a = Octahedron("Pt", 12).positions  # 1156 atoms
+    perm = np.random.default_rng(5).permutation(len(a))
+    b = a[perm] + 1.0
+    res = itlee_equiv(a, b, 0.05)
+    assert res is not None
+    # The octahedron is symmetric, so any symmetry-equivalent mapping is a
+    # valid answer; it must be a bijection that aligns the two clouds.
+    assert sorted(res.permutation.tolist()) == list(range(len(a)))
+    assert res.rmsd < 1e-6
+
+
+@pytest.mark.parametrize("allow_reflection", [False, True])
+def test_itlee_check_rows_matches_scalar(allow_reflection) -> None:
+    from graphatoms.geometry.itlee import itlee_check_rows
+
+    rng = np.random.default_rng(1)
+    ref = rng.normal(size=(10, 3)) * 2
+    cur = np.stack(
+        [
+            Rot.random(rng=np.random.default_rng(i)).apply(ref)
+            * (-1 if i % 7 == 0 else 1)
+            + rng.normal(scale=s, size=ref.shape)
+            for i, s in enumerate(rng.uniform(0, 0.08, 100))
+        ]
+    )
+    valid, rmsd = itlee_check_rows(
+        ref, cur, 0.1, allow_reflection=allow_reflection
+    )
+    for v, r, c in zip(valid, rmsd, cur, strict=True):
+        one = itlee_check_permutation(
+            ref, c, np.arange(10), 0.1, allow_reflection=allow_reflection
+        )
+        assert v == (one is not None)
+        if one is not None:
+            assert r == pytest.approx(one.rmsd, abs=1e-12)

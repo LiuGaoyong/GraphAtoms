@@ -49,10 +49,22 @@ dependencies = [
     "hydra-core>=1.1",   # Hydra config parser
     "omegaconf>=2.1",    # Hydra config objects
     "typing-extensions", # CapsuleType on Python < 3.13
+    "spglib>=2",         # crystal symmetry
 ]
 
 [project.optional-dependencies]
 snappy = ["python-snappy>=0.7.3"] # faster data compression
+rustworkx = ["rustworkx>=0.15"]   # subgraph isomorphism backend
+networkx = ["networkx>=3"]        # subgraph isomorphism backend
+nauty = ["pynauty>=2.8"]          # canonical labelling via nauty/Traces
+acat = ["acat>=2.0"]              # adsorption site enumeration
+all = [
+    "python-snappy>=0.7.3",
+    "rustworkx>=0.15",
+    "networkx>=3",
+    "pynauty>=2.8",
+    "acat>=2.0",
+]
 
 [dependency-groups]
 dev = [
@@ -62,6 +74,10 @@ dev = [
     "array-api-strict",
     "pytest>=8.3",
     "pytest-xdist",
+    "rustworkx>=0.15",
+    "networkx>=3",
+    "pynauty>=2.8; sys_platform != 'win32'", # no Windows build
+    "acat>=2.0",
 ]
 notebook = ["jupyterlab", "chemiscope", "nglview"]
 
@@ -165,6 +181,7 @@ pyyaml = ">=6.0"
 hydra-core = ">=1.1"
 omegaconf = ">=2.1"
 typing-extensions = ">=4.12.0"
+spglib = ">=2"
 
 [tool.pixi.feature.dev.dependencies]
 ruff = ">=0.11"
@@ -174,6 +191,17 @@ array-api-strict = ">=2.5"
 pytest = ">=8"
 pytest-xdist = ">=3.8.0"
 openbabel = ">=3.1.1" # optional backend for pymatgen OpenBabelNN
+rustworkx = ">=0.15"
+networkx = ">=3"
+
+# conda-forge has no win-64 build of pynauty.
+[tool.pixi.feature.dev.target.linux-64.dependencies]
+pynauty = ">=2.8"
+[tool.pixi.feature.dev.target.osx-arm64.dependencies]
+pynauty = ">=2.8"
+
+[tool.pixi.feature.dev.pypi-dependencies]
+acat = ">=2.0" # not packaged on conda-forge
 
 [tool.pixi.feature.notebook.dependencies]
 jupyterlab = ">=4.5.8"

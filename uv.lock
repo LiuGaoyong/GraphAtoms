@@ -11,6 +11,17 @@ resolution-markers = [
 ]
 
 [[package]]
+name = "acat"
+version = "2.0.3"
+source = { registry = "https://mirrors.cernet.edu.cn/pypi/web/simple" }
+dependencies = [
+    { name = "ase" },
+    { name = "ase-ga" },
+    { name = "networkx" },
+]
+sdist = { url = "https://mirrors.ustc.edu.cn/pypi/packages/f7/55/60ae07a70c60d55b16216b748a3479777ec57a5593ac2a01318fd09b2116/acat-2.0.3.tar.gz", hash = "sha256:81cb8ddca4730b330be9f877dc8691d1f3cff40e0763a05cc334f354cffdea87", size = 57271170, upload-time = "2026-04-12T14:15:55.545Z" }
+
+[[package]]
 name = "annotated-types"
 version = "0.8.0"
 source = { registry = "https://mirrors.cernet.edu.cn/pypi/web/simple" }
@@ -189,6 +200,18 @@ dependencies = [
 sdist = { url = "https://mirrors.ustc.edu.cn/pypi/packages/aa/36/cfe17324ea701d2caa479f25b134c54aeb36998443fd88c13e4f1af06f52/ase-3.29.0.tar.gz", hash = "sha256:ef4e2caa38169e3fbbc4164764a060d1877a6692519a4bed82521328eeb0d9aa", size = 2466051, upload-time = "2026-06-21T16:03:06.499Z" }
 wheels = [
     { url = "https://mirrors.ustc.edu.cn/pypi/packages/66/a6/a3d29378618d3d9ba0962473f8bbf09a5ad15eb8b210c5153fb88d0b8aad/ase-3.29.0-py3-none-any.whl", hash = "sha256:7b9dd103f007810339c24acfee2f6b677c0c48443b21d3c98e52959246cf4ebf", size = 3014724, upload-time = "2026-06-21T16:03:03.794Z" },
+]
+
+[[package]]
+name = "ase-ga"
+version = "1.0.3"
+source = { registry = "https://mirrors.cernet.edu.cn/pypi/web/simple" }
+dependencies = [
+    { name = "ase" },
+]
+sdist = { url = "https://mirrors.ustc.edu.cn/pypi/packages/62/3f/0cb20510b115ac2eef57cca0551e8e59c439c1617daaeba352b161faa28b/ase_ga-1.0.3.tar.gz", hash = "sha256:48997ca75ac0db5aeb9cdee4c7c0f406dbb0921e173272360bdbb73cdab3c767", size = 237296, upload-time = "2025-11-06T14:47:53.317Z" }
+wheels = [
+    { url = "https://mirrors.ustc.edu.cn/pypi/packages/c2/55/cb27ae7f78e44ad95f572cb0cc2997af85855cfc3cfc058ec7cdc946b5f4/ase_ga-1.0.3-py3-none-any.whl", hash = "sha256:fdc247fcebd5bf6982ae4cfba3d48c5ec1a76e01997d1b0aa18533b727935048", size = 94604, upload-time = "2025-11-06T14:47:52.446Z" },
 ]
 
 [[package]]
@@ -833,23 +856,47 @@ dependencies = [
     { name = "pyyaml" },
     { name = "rdkit" },
     { name = "scipy" },
+    { name = "spglib" },
     { name = "tomli-w" },
     { name = "typing-extensions" },
 ]
 
 [package.optional-dependencies]
+acat = [
+    { name = "acat" },
+]
+all = [
+    { name = "acat" },
+    { name = "networkx" },
+    { name = "pynauty" },
+    { name = "python-snappy" },
+    { name = "rustworkx" },
+]
+nauty = [
+    { name = "pynauty" },
+]
+networkx = [
+    { name = "networkx" },
+]
+rustworkx = [
+    { name = "rustworkx" },
+]
 snappy = [
     { name = "python-snappy" },
 ]
 
 [package.dev-dependencies]
 dev = [
+    { name = "acat" },
     { name = "array-api-strict" },
+    { name = "networkx" },
+    { name = "pynauty", marker = "sys_platform != 'win32'" },
     { name = "pyright" },
     { name = "pytest" },
     { name = "pytest-xdist" },
     { name = "python-snappy" },
     { name = "ruff" },
+    { name = "rustworkx" },
 ]
 notebook = [
     { name = "chemiscope" },
@@ -859,6 +906,8 @@ notebook = [
 
 [package.metadata]
 requires-dist = [
+    { name = "acat", marker = "extra == 'acat'", specifier = ">=2.0" },
+    { name = "acat", marker = "extra == 'all'", specifier = ">=2.0" },
     { name = "annotated-types" },
     { name = "array-api-compat", specifier = ">=1.10" },
     { name = "array-api-extra", specifier = ">=0.11" },
@@ -868,6 +917,8 @@ requires-dist = [
     { name = "hydra-core", specifier = ">=1.1" },
     { name = "igraph", specifier = ">=0.11" },
     { name = "joblib" },
+    { name = "networkx", marker = "extra == 'all'", specifier = ">=3" },
+    { name = "networkx", marker = "extra == 'networkx'", specifier = ">=3" },
     { name = "numpy", specifier = ">=2,<3" },
     { name = "numpydantic" },
     { name = "omegaconf", specifier = ">=2.1" },
@@ -875,23 +926,33 @@ requires-dist = [
     { name = "pyarrow" },
     { name = "pydantic", specifier = ">=2.10" },
     { name = "pymatgen", specifier = ">2023.6" },
+    { name = "pynauty", marker = "extra == 'all'", specifier = ">=2.8" },
+    { name = "pynauty", marker = "extra == 'nauty'", specifier = ">=2.8" },
+    { name = "python-snappy", marker = "extra == 'all'", specifier = ">=0.7.3" },
     { name = "python-snappy", marker = "extra == 'snappy'", specifier = ">=0.7.3" },
     { name = "pyyaml", specifier = ">=6.0" },
     { name = "rdkit", specifier = ">=2025" },
+    { name = "rustworkx", marker = "extra == 'all'", specifier = ">=0.15" },
+    { name = "rustworkx", marker = "extra == 'rustworkx'", specifier = ">=0.15" },
     { name = "scipy", specifier = ">=1.10,<2" },
+    { name = "spglib", specifier = ">=2" },
     { name = "tomli-w" },
     { name = "typing-extensions" },
 ]
-provides-extras = ["snappy"]
+provides-extras = ["snappy", "rustworkx", "networkx", "nauty", "acat", "all"]
 
 [package.metadata.requires-dev]
 dev = [
+    { name = "acat", specifier = ">=2.0" },
     { name = "array-api-strict" },
+    { name = "networkx", specifier = ">=3" },
+    { name = "pynauty", marker = "sys_platform != 'win32'", specifier = ">=2.8" },
     { name = "pyright", specifier = ">=1.1.400" },
     { name = "pytest", specifier = ">=8.3" },
     { name = "pytest-xdist" },
     { name = "python-snappy", specifier = ">=0.7.3" },
     { name = "ruff", specifier = ">=0.11" },
+    { name = "rustworkx", specifier = ">=0.15" },
 ]
 notebook = [
     { name = "chemiscope" },
@@ -2539,6 +2600,15 @@ wheels = [
 ]
 
 [[package]]
+name = "pynauty"
+version = "2.8.8.1"
+source = { registry = "https://mirrors.cernet.edu.cn/pypi/web/simple" }
+sdist = { url = "https://mirrors.ustc.edu.cn/pypi/packages/a3/23/0f7ac6e39e60c8a7ae385cc8da372d7d1608c087f8d5fa9d99e6bb130466/pynauty-2.8.8.1.tar.gz", hash = "sha256:454d3b0e605d649d13478afb090daef4a152f15c4a337a391fe69fded7e683f2", size = 2328874, upload-time = "2024-06-06T18:12:07.442Z" }
+wheels = [
+    { url = "https://mirrors.ustc.edu.cn/pypi/packages/b7/63/bd34818a92c7ee76f4af4049b3a22c8e65b9535c33e793d31ddffaec9455/pynauty-2.8.8.1-cp312-cp312-manylinux_2_39_x86_64.whl", hash = "sha256:2d9c7e23000137434dc8a0301779d891868f76c17bcbcafd2b5cc27a9636ab32", size = 194801, upload-time = "2024-06-06T18:12:04.291Z" },
+]
+
+[[package]]
 name = "pyparsing"
 version = "3.3.2"
 source = { registry = "https://mirrors.cernet.edu.cn/pypi/web/simple" }
@@ -2951,6 +3021,35 @@ wheels = [
     { url = "https://mirrors.ustc.edu.cn/pypi/packages/aa/28/0c6dd865859c6d17bc8ccc34cb72b0e02d6c7eb25e8a1e22b5bea681e2c0/ruff-0.16.4-py3-none-win32.whl", hash = "sha256:312769988007aaeb8e189b443ccdd03c0e6374489e053467be6d96518ebff76e", size = 10021687, upload-time = "2026-08-20T17:43:52.281Z" },
     { url = "https://mirrors.ustc.edu.cn/pypi/packages/a3/03/e724450f621698117f9aa6dd241c94d0274ae96781378dc86745ae29f0e7/ruff-0.16.4-py3-none-win_amd64.whl", hash = "sha256:05d9d27a18c4bcbefada602480ec9e01e0bc949d432e0ced5df77edac195919c", size = 10567657, upload-time = "2026-08-20T17:43:54.78Z" },
     { url = "https://mirrors.ustc.edu.cn/pypi/packages/0e/fe/da8b9e1347696bb22120b77280ec5ce25d500ca5cb39d5ad6e5c18de19c1/ruff-0.16.4-py3-none-win_arm64.whl", hash = "sha256:a3a61621c9b6f6a89573e938a080e648f1695baa3f58570a3a707bc51ff65a21", size = 10451579, upload-time = "2026-08-20T17:43:57.135Z" },
+]
+
+[[package]]
+name = "rustworkx"
+version = "0.18.1"
+source = { registry = "https://mirrors.cernet.edu.cn/pypi/web/simple" }
+dependencies = [
+    { name = "numpy" },
+]
+sdist = { url = "https://mirrors.ustc.edu.cn/pypi/packages/86/0d/5b6b48005bbc19622ea7f295f2d5f1339474cb7893e57fd30e6553b2b534/rustworkx-0.18.1.tar.gz", hash = "sha256:30affe6ee52a6257a01152418f9c1686ca114e7ab4a3bf87bb87fe35b7350f3e", size = 896598, upload-time = "2026-07-30T00:19:08.074Z" }
+wheels = [
+    { url = "https://mirrors.ustc.edu.cn/pypi/packages/8d/1d/df08af787e15d10479e9c69278933904e5dfa716e9793bce6e48c4ef8fb1/rustworkx-0.18.1-cp310-abi3-macosx_10_12_x86_64.whl", hash = "sha256:c622843757ce6afd950b6f3c45b79f0078fb8d9a66f6783b5963594d1f9073bf", size = 2261725, upload-time = "2026-07-30T00:17:57.184Z" },
+    { url = "https://mirrors.ustc.edu.cn/pypi/packages/54/e6/08c5d1e21d3f97f172210f409fa6de12684de1b36952ec7c1f4545cfb5af/rustworkx-0.18.1-cp310-abi3-macosx_11_0_arm64.whl", hash = "sha256:77103c119e71d816c04bcc60443184cae9550c1d49e5c28a046850252c0e9846", size = 2110294, upload-time = "2026-07-30T00:17:59.109Z" },
+    { url = "https://mirrors.ustc.edu.cn/pypi/packages/a2/ec/80ffcc38ffd28798a31563485a7c35d7d7ccebad83d388717442731e7477/rustworkx-0.18.1-cp310-abi3-manylinux2014_x86_64.manylinux_2_17_x86_64.whl", hash = "sha256:1ebd2441a51c68a784df8c62dc2e6f1a9f58c0eb1c2e21fd59776e08f55c0c0b", size = 2366881, upload-time = "2026-07-30T00:18:00.777Z" },
+    { url = "https://mirrors.ustc.edu.cn/pypi/packages/86/6c/e1483aea43fd8be81666cb103aea0f6127f71731de666c156e6b6f8c2338/rustworkx-0.18.1-cp310-abi3-manylinux_2_28_aarch64.whl", hash = "sha256:c42a0a52463ff78c0dd03426efa7b40b17b433689c2a5ab6aaaf14173c2a9e31", size = 2157792, upload-time = "2026-07-30T00:18:02.734Z" },
+    { url = "https://mirrors.ustc.edu.cn/pypi/packages/04/46/b6df0cddd2e22ce7b0baf24c0e5a123df6dd29d007df601ebe7b25928088/rustworkx-0.18.1-cp310-abi3-manylinux_2_28_ppc64le.whl", hash = "sha256:ba997e8c22564bf17b110514fba530bfd0ee2868506c3e8e4b4bd3f388e87b3d", size = 2476541, upload-time = "2026-07-30T00:19:09.932Z" },
+    { url = "https://mirrors.ustc.edu.cn/pypi/packages/08/ad/6e53d1db486697bb971a2d0623b1a67903825fb9e5a44ec993f04b8678c5/rustworkx-0.18.1-cp310-abi3-manylinux_2_28_s390x.whl", hash = "sha256:48d42983e62412e3ffc1e58c2ec55222ec82fc0e4c6dac576ee203d71091038e", size = 3102596, upload-time = "2026-07-30T00:19:07.669Z" },
+    { url = "https://mirrors.ustc.edu.cn/pypi/packages/c5/80/f83b4469f4c2756c06741f7fd28209821827bee9e55217acdea63bbd71df/rustworkx-0.18.1-cp310-abi3-musllinux_1_2_aarch64.whl", hash = "sha256:5ebcdd8c55d91583c94aa62ef332de3a724b69a57ae2b5c9fcf7051f3b41fc88", size = 2223596, upload-time = "2026-07-30T00:18:04.558Z" },
+    { url = "https://mirrors.ustc.edu.cn/pypi/packages/b4/c3/b24190513dee8bf5e26ac9ef2303e8cc0a27f33581dc7f0321a2ed5eb63e/rustworkx-0.18.1-cp310-abi3-musllinux_1_2_x86_64.whl", hash = "sha256:212d0a4b5ccec8cc8c3879dd1fd13b1e61894c708185f12eb63ae571349c4d95", size = 2413536, upload-time = "2026-07-30T00:18:06.2Z" },
+    { url = "https://mirrors.ustc.edu.cn/pypi/packages/52/33/e8468d7dfb059aaaef3294099e1ff945c0f7bf8b7b11ad6d807ee0a171df/rustworkx-0.18.1-cp310-abi3-pyemscripten_2026_0_wasm32.whl", hash = "sha256:67dcdfcc3dfc8262f7627d2b3ae85ac74de1b1dcababf637a1116444c4adb621", size = 1328608, upload-time = "2026-07-30T00:19:05.143Z" },
+    { url = "https://mirrors.ustc.edu.cn/pypi/packages/4a/00/d75ef40fc92267571b4547b0d04d8cb8c1583cfa2e437ee2d25df3dc8aff/rustworkx-0.18.1-cp310-abi3-win32.whl", hash = "sha256:f8ad39453d65c85111ba887377899d568ded6ecfb5384f3182483a23426b8f58", size = 2053170, upload-time = "2026-07-30T00:18:07.837Z" },
+    { url = "https://mirrors.ustc.edu.cn/pypi/packages/3b/fc/c0961292208d5dda29eb8149ee395ac92fbfdff2649c5d8d2dd68f7a11a5/rustworkx-0.18.1-cp310-abi3-win_amd64.whl", hash = "sha256:91feb30971df6ac53d51503970e4aac67e4d9bc7834535f2b7cd3674645003ac", size = 2283143, upload-time = "2026-07-30T00:18:09.38Z" },
+    { url = "https://mirrors.ustc.edu.cn/pypi/packages/a7/9f/99731c2932f7a8942e414630e4a24c1bda2242abc31b3c0df287a97e0a73/rustworkx-0.18.1-cp314-cp314t-macosx_10_15_x86_64.whl", hash = "sha256:685d4f69da6ecfd35110f4d7933c6fa392fb25c98f369b24032758d1c57d8055", size = 2308961, upload-time = "2026-07-30T00:18:11.634Z" },
+    { url = "https://mirrors.ustc.edu.cn/pypi/packages/55/59/4977b72b142673f24bb97a30370ad0b8b806f2a4341587284b852ae205b7/rustworkx-0.18.1-cp314-cp314t-macosx_11_0_arm64.whl", hash = "sha256:63784612ccefb866ab1e07c48060a3f7ff5309629a263db6ba4a0d9a84581852", size = 2085289, upload-time = "2026-07-30T00:18:13.251Z" },
+    { url = "https://mirrors.ustc.edu.cn/pypi/packages/ce/fd/32be334e665fa9e52a5ad89ad485e925dbd2b43ee60caa79322eff16ca37/rustworkx-0.18.1-cp314-cp314t-manylinux2014_x86_64.manylinux_2_17_x86_64.whl", hash = "sha256:8c771009dee311e207772ee17277887c3bd2fbd0de6a208e8019962ca4432008", size = 2344756, upload-time = "2026-07-30T00:18:15.232Z" },
+    { url = "https://mirrors.ustc.edu.cn/pypi/packages/c8/c5/a911ca9918d0c47751bad7543df6881dbc697619641a1eed657ac70bbf7f/rustworkx-0.18.1-cp314-cp314t-manylinux_2_28_aarch64.whl", hash = "sha256:ebd6f2e28940eb983f254f7fe92b474651ac149e1bedfdaa4272dff22551cf4a", size = 2145576, upload-time = "2026-07-30T00:18:16.871Z" },
+    { url = "https://mirrors.ustc.edu.cn/pypi/packages/82/ed/e6dd81cb4e26c14824dba74629537f36b77e3ae6303775897e6e27a7fbf6/rustworkx-0.18.1-cp314-cp314t-manylinux_2_28_ppc64le.whl", hash = "sha256:80a397a164003d9ff91c11357f9c34120c39bc33a62d095dcef2b75dd4feec51", size = 2448424, upload-time = "2026-07-30T00:19:11.853Z" },
+    { url = "https://mirrors.ustc.edu.cn/pypi/packages/64/00/ebf78ee0fadb982aec66f8f85801725228a12a15c39577b39cc1ed45c221/rustworkx-0.18.1-cp314-cp314t-musllinux_1_2_aarch64.whl", hash = "sha256:b23264fcd2feb254ce5a1bea641cad9f97e06202c5c0904d5fc6abd95c6113ef", size = 2209102, upload-time = "2026-07-30T00:18:19.128Z" },
+    { url = "https://mirrors.ustc.edu.cn/pypi/packages/37/0b/05bd31d19d0d74658f30c5bd584906c741a2e4d1fb8f5c08a0168c042553/rustworkx-0.18.1-cp314-cp314t-musllinux_1_2_x86_64.whl", hash = "sha256:aedc1b30330927810588b3dcf5e3032c5379cd19580fd01ec8e13f1cec55c30d", size = 2392538, upload-time = "2026-07-30T00:18:21.141Z" },
 ]
 
 [[package]]

@@ -70,6 +70,32 @@ def test_append_false_refuses_existing_data(tmp_path, fmt, name) -> None:
     assert len(_open(tmp_path, fmt, name)) == 3  # nothing was truncated
 
 
+def test_sqlite_closes_every_connection(tmp_path) -> None:
+    # Python 3.13 reports a never-closed sqlite3.Connection as a
+    # ResourceWarning when it is collected; the backend must close them all.
+    import gc
+    import warnings
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always", ResourceWarning)
+        db = _open(tmp_path, "sqlite", "db.db")
+        values = _sample()
+        db.add_many(values)
+        db.add(values[0])
+        _ = db[db.key_of(values[0])]
+        assert len(db.allthing) == 3
+        _ = _open(tmp_path, "sqlite", "db.db")  # reopen
+        del db
+        gc.collect()
+    leaked = [
+        w
+        for w in caught
+        if issubclass(w.category, ResourceWarning)
+        and "sqlite3.Connection" in str(w.message)
+    ]
+    assert leaked == []
+
+
 def test_unknown_format_raises(tmp_path) -> None:
     with pytest.raises(ValueError, match="Unknown database format"):
         get_db(format="hdf", path=tmp_path / "x.h5")

@@ -18,14 +18,21 @@ from scipy import sparse as sp
 
 from graphatoms.base import NDArray, OurFrozenModel, numpy_validator
 from graphatoms.geometry import bond_list
+from graphatoms.geometry.compare import ase_equivalent, pymatgen_equivalent
 from graphatoms.geometry.inner_outer import check_atoms_is_inner
 from graphatoms.geometry.itlee import (
     ITLIEEResult,
-    itlee_check_permutation,
+    itlee_check_rows,
     itlee_equiv,
 )
 from graphatoms.system.atoms import Box, Energetics, Matter, Structure
-from graphatoms.system.bonds import BondGraph, _subgraph_edges, matchmode2nmatch
+from graphatoms.system.bonds import (
+    BondGraph,
+    _subgraph_edges,
+    matchmode2nmatch,
+    subgraph_isomorphisms_between,
+)
+from graphatoms.system.subiso import Backend
 from graphatoms.utils import rdutils
 from graphatoms.utils.bytestool import hash_string
 
@@ -278,7 +285,7 @@ class SysGraph(BondGraph, Structure, AtomTag, GasMixin):
     @override
     def get_canonical_key(
         self,
-        method: Literal["bliss", "weisfeiler_lehman"] | str = "bliss",
+        method: Literal["bliss", "nauty", "weisfeiler_lehman"] | str = "bliss",
         distance_digits: int | None = None,
     ) -> str:
         """Return the canonical key for the system.
@@ -318,11 +325,11 @@ class SysGraph(BondGraph, Structure, AtomTag, GasMixin):
                 distance_digits=distance_digits,
             )
             return hash_string(",".join(sorted(str(i) for i in labels)))
-        elif method == "bliss":
+        elif method in ("bliss", "nauty"):
             # Sum of two strings: the baseline node-coloured key, plus the
             # permutation-invariant bond-length signature.
             return hash_string(
-                super().get_canonical_key("bliss")
+                super().get_canonical_key(method)
                 + self.get_distance_signature(distance_digits)
             )
         raise ValueError(f"Unknown method for `get_canonical_key`: {method}")
@@ -411,7 +418,7 @@ class SysGraph(BondGraph, Structure, AtomTag, GasMixin):
         self,
         other: "SysGraph",
         *,
-        method: Literal["graph", "itlee"] = "graph",
+        method: Literal["graph", "itlee", "ase", "pymatgen"] = "graph",
         tolerance: float | None = None,
         other_tolerance: float | None = None,
         use_hash_bucket: bool = True,
@@ -419,6 +426,7 @@ class SysGraph(BondGraph, Structure, AtomTag, GasMixin):
         allow_reflection: bool = False,
         verify_graph: bool = True,
         max_branches: int = 200_000,
+        geometry_kwargs: Mapping[str, Any] | None = None,
     ) -> bool:
         """Check equivalence using either graph topology or ITLEE.
 
@@ -431,6 +439,12 @@ class SysGraph(BondGraph, Structure, AtomTag, GasMixin):
         the ITLEE L2 criterion.  It never compares objects of different
         sizes; use :meth:`BondGraph.get_match_mode` for pattern-to-system
         matching.
+
+        ``method="ase"`` and ``method="pymatgen"`` compare the 3D structures
+        with ASE's ``SymmetryEquivalenceCheck`` or pymatgen's
+        ``StructureMatcher``/``HungarianOrderMatcher`` (see
+        :mod:`graphatoms.geometry.compare`).  They ignore the bond graph and
+        the graph hash; pass their options through ``geometry_kwargs``.
         """
         if not isinstance(other, SysGraph):
             return False
@@ -445,8 +459,8 @@ class SysGraph(BondGraph, Structure, AtomTag, GasMixin):
             if not verify_graph:
                 return True
             if self.coordination is not None and other.coordination is not None:
-                color1 = np.vectorize(hash)(self.get_igcolor())
-                color2 = np.vectorize(hash)(other.get_igcolor())
+                color1 = self.node_colors.tolist()
+                color2 = other.node_colors.tolist()
             else:
                 color1, color2 = self.numbers, other.numbers
             return bool(
@@ -474,6 +488,10 @@ class SysGraph(BondGraph, Structure, AtomTag, GasMixin):
                 )
                 is not None
             )
+        elif method == "ase":
+            return ase_equivalent(self, other, **(geometry_kwargs or {}))
+        elif method == "pymatgen":
+            return pymatgen_equivalent(self, other, **(geometry_kwargs or {}))
         else:
             raise ValueError(f"Unknown equivalence method: {method!r}.")
 
@@ -515,6 +533,13 @@ class SysGraph(BondGraph, Structure, AtomTag, GasMixin):
                 default=rdmol,
                 key=lambda m: m.GetNumAtoms(),
             )
+            # MolToSmarts writes atoms in input order, so renumber them by
+            # their canonical rank first; otherwise the string depends on
+            # the atom order of the system.
+            largest_frag.UpdatePropertyCache(strict=False)
+            rank = list(Chem.CanonicalRankAtoms(largest_frag, breakTies=True))
+            new_order = sorted(range(len(rank)), key=rank.__getitem__)
+            largest_frag = Chem.RenumberAtoms(largest_frag, new_order)
             return Chem.MolToSmarts(largest_frag)  # type: ignore
 
     def get_key_for_metadata(self, use_positions_uuid: bool = False) -> str:
@@ -561,15 +586,20 @@ class SysGraph(BondGraph, Structure, AtomTag, GasMixin):
         allow_reflection: bool = False,
         return_metrics: bool = False,
         max_branches: int = 200_000,
+        backend: Backend = "igraph",
+        induced: bool = True,
     ) -> int | None | np.ndarray | list[tuple[np.ndarray, float]]:
         """Match two pattern by subisomorphisms algorithm.
 
         Args:
             pattern (AtomsPattern): the target pattern(small).
-            algorithm (Literal["lad", "vf2"], optional): the algorithm of use.
-                VF2 is optimal when max(nodes) < 10^3 and attach more attr.
-                LAD is optimal when max(nodes) > 10^4 and sparse graph.
-                    Defaults to "lad".
+            algorithm (Literal["lad", "vf2"], optional): the igraph
+                algorithm; other backends always use VF2.  Defaults to
+                "lad".
+            backend: ``"igraph"``, ``"rustworkx"``, ``"networkx"`` or
+                ``"rdkit"``.  Atoms are coloured by atomic number and
+                coordination number.
+            induced: Require induced subgraphs. Defaults to True.
             return_match_target (bool, optional): wether return matched
                 indexes for target pattern. Defaults to True.
             only_number_color (bool, optional): wether only color
@@ -627,6 +657,8 @@ class SysGraph(BondGraph, Structure, AtomTag, GasMixin):
                 allow_reflection=allow_reflection,
                 return_metrics=return_metrics,
                 max_branches=max_branches,
+                backend=backend,
+                induced=induced,
             )
         else:
             ignored = [
@@ -650,6 +682,8 @@ class SysGraph(BondGraph, Structure, AtomTag, GasMixin):
                 return_match_target=return_match_target,
                 only_number_color=only_number_color,
                 only_count=only_count,
+                backend=backend,
+                induced=induced,
             )
 
     def update_adsorption(
@@ -1002,32 +1036,22 @@ class SysGraph(BondGraph, Structure, AtomTag, GasMixin):
 
 
 def _get_subisomorphisms(
-    graph: IGraph,
-    graph_small: IGraph,
-    color: np.ndarray,
-    color_small: np.ndarray,
+    pattern: BondGraph,
+    target: BondGraph,
+    only_number_color: bool,
     algorithm: Literal["lad", "vf2"],
-) -> list[list[int]]:
+    backend: Backend,
+    induced: bool,
+) -> np.ndarray:
     """Return subgraph isomorphism mappings for the given colours."""
-    if not np.all(np.isin(color_small, color)):
-        return []
-    if algorithm == "lad":
-        return graph.get_subisomorphisms_lad(
-            pattern=graph_small,
-            domains=[
-                np.argwhere(color == color_small[i]).flatten()
-                for i in range(len(color_small))
-            ],
-            induced=True,
-        )
-    elif algorithm == "vf2":
-        return graph.get_subisomorphisms_vf2(
-            other=graph_small,
-            color1=color,
-            color2=color_small,
-        )
-    else:
-        raise RuntimeError("Impossible !!!")
+    return subgraph_isomorphisms_between(
+        pattern,
+        target,
+        backend=backend,
+        algorithm=algorithm,
+        induced=induced,
+        only_number_color=only_number_color,
+    )
 
 
 def _filter_matches_by_itlee(
@@ -1048,20 +1072,69 @@ def _filter_matches_by_itlee(
     if rows.size == 0:
         return []
     rows = rows.reshape(-1, n_pattern)
-    result: list[tuple[np.ndarray, float]] = []
-    for row in rows:
-        checked = itlee_check_permutation(
-            pattern.positions,
-            target.positions[row],
-            np.arange(n_pattern, dtype=int),
-            tolerance,
-            ref_colors=pattern.numbers,
-            cur_colors=target.numbers[row],
-            allow_reflection=allow_reflection,
+    tree = _bond_tree(pattern)
+    ref_positions = _unwrapped_positions(
+        pattern, np.arange(n_pattern)[None], tree
+    )[0]
+    cur_positions = _unwrapped_positions(target, rows, tree)
+    # Rows come from a coloured subgraph search, but the colours may be the
+    # relaxed (element-only) ones, so the element check is still needed.
+    same_z = np.all(target.numbers[rows] == pattern.numbers[None], axis=1)
+    valid, rmsd = itlee_check_rows(
+        ref_positions,
+        cur_positions,
+        tolerance,
+        allow_reflection=allow_reflection,
+    )
+    keep = np.flatnonzero(valid & same_z)
+    return [(rows[i].copy(), float(rmsd[i])) for i in keep]
+
+
+def _bond_tree(pattern: BondGraph) -> list[tuple[int, int]]:
+    """Return ``(parent, child)`` pattern vertex pairs in BFS order.
+
+    The edges form a spanning forest of the pattern bond graph.  Roots of
+    later components get ``parent = 0``.
+    """
+    g = pattern.get_igraph()
+    seen = np.zeros(pattern.natoms, dtype=bool)
+    tree: list[tuple[int, int]] = []
+    for root in range(pattern.natoms):
+        if seen[root]:
+            continue
+        vids, _, parents = g.bfs(root)
+        for v in vids:
+            seen[v] = True
+            if v != 0:
+                p = parents[v]
+                tree.append((0 if p == v else int(p), int(v)))
+    return tree
+
+
+def _unwrapped_positions(
+    obj: SysGraph, rows: np.ndarray, tree: list[tuple[int, int]]
+) -> np.ndarray:
+    """Return ``(n_rows, k, 3)`` positions of each row as one compact cluster.
+
+    For periodic systems the atoms are placed one bond at a time along
+    ``tree`` (see :func:`_bond_tree`): each child takes the minimum image of
+    its bond to the already placed parent.  A matched cluster that crosses
+    the cell boundary therefore stays in one piece, as long as each bond is
+    shorter than half the cell.
+    """
+    raw = np.asarray(obj.positions, dtype=float)[rows]
+    if not obj.is_periodic or not tree:
+        return raw
+    out = raw.copy()
+    cell, pbc = obj.ase_cell, obj.ase_pbc
+    for parent, child in tree:
+        delta, _ = find_mic(
+            raw[:, child] - out[:, parent],
+            cell,
+            pbc=pbc,  # type: ignore[arg-type]
         )
-        if checked is not None:
-            result.append((row.copy(), checked.rmsd))
-    return result
+        out[:, child] = out[:, parent] + delta
+    return out
 
 
 def _build_match_result(
@@ -1100,16 +1173,18 @@ def match_itlee(
     allow_reflection: bool = False,
     return_metrics: bool = False,
     max_branches: int = 200_000,
+    backend: Backend = "igraph",
+    induced: bool = True,
 ) -> int | None | np.ndarray | list[tuple[np.ndarray, float]]:
     """Match two pattern by subisomorphisms algorithm.
 
     Args:
         pattern (SysGraph): the target pattern(small).
         pattern4match (SysGraph): the pattern(big) for matching.
-        algorithm (Literal["lad", "vf2"], optional): the algorithm of use.
-            VF2 is optimal when max(nodes) < 10^3 and attach more attr.
-            LAD is optimal when max(nodes) > 10^4 and sparse graph.
-                Defaults to "lad".
+        algorithm (Literal["lad", "vf2"], optional): the igraph algorithm;
+            other backends always use VF2.  Defaults to "lad".
+        backend: Graph library for the subgraph search.
+        induced: Require induced subgraphs. Defaults to True.
         return_match_target (bool, optional): wether return matched
             indexes for target pattern. Defaults to True.
         only_number_color (bool, optional): wether only color
@@ -1142,31 +1217,26 @@ def match_itlee(
     """
     cls: type = BondGraph
     msg = "The `{:s}` must be a `BondGraph` instance."
-    assert isinstance(pattern, cls), msg.format("pattern")
-    assert isinstance(pattern4match, cls), msg.format("pattern4match")
-    assert algorithm in ["lad", "vf2"], "algorithm must be lad or vf2."
-
-    graph: IGraph = getattr(pattern4match, f"_{cls.__name__}__IGRAPH")
-    graph_small: IGraph = getattr(pattern, f"_{cls.__name__}__IGRAPH")
+    if not isinstance(pattern, cls):
+        raise TypeError(msg.format("pattern"))
+    if not isinstance(pattern4match, cls):
+        raise TypeError(msg.format("pattern4match"))
     n_pattern = len(pattern.numbers)
     n_target = len(pattern4match.numbers)
-
-    def exact_colors() -> tuple[np.ndarray, np.ndarray]:
-        if only_number_color:
-            return pattern4match.numbers, pattern.numbers
-        color = getattr(pattern4match, f"_{cls.__name__}__COLOR")
-        color_small = getattr(pattern, f"_{cls.__name__}__COLOR")
-        return (
-            np.vectorize(hash)(color),
-            np.vectorize(hash)(color_small),
+    if n_target < n_pattern:
+        raise ValueError(
+            f"Pattern(N={n_pattern}) is too big !!! Target(N={n_target})."
         )
 
-    def relaxed_colors() -> tuple[np.ndarray, np.ndarray]:
-        return pattern4match.numbers, pattern.numbers
-
-    assert n_target >= n_pattern, (
-        f"Pattern(N={n_pattern}) is too big !!! Target(N={n_target})."
-    )
+    def search(number_only: bool) -> np.ndarray:
+        return _get_subisomorphisms(
+            pattern,
+            pattern4match,
+            number_only,
+            algorithm,
+            backend,
+            induced,
+        )
 
     delta: float | None = None
     if tolerance is not None:
@@ -1182,14 +1252,7 @@ def match_itlee(
                 raise ValueError("tolerance must be positive.")
 
     if delta is None:
-        color, color_small = exact_colors()
-        out = _get_subisomorphisms(
-            graph,
-            graph_small,
-            color,
-            color_small,
-            algorithm,
-        )
+        out = search(only_number_color)
         if len(out) == 0:
             return None
         if only_count:
@@ -1203,21 +1266,14 @@ def match_itlee(
             return_match_target=return_match_target,
         )
 
-    color_pairs: list[tuple[bool, np.ndarray, np.ndarray]] = [
-        (True, *exact_colors())
-    ]
+    # (is_exact, colour by atomic number only)
+    passes: list[tuple[bool, bool]] = [(True, only_number_color)]
     if (not only_number_color) and relax_coordination:
-        color_pairs.append((False, *relaxed_colors()))
+        passes.append((False, True))
 
     metrics: list[tuple[np.ndarray, float]] = []
-    for is_exact, color, color_small in color_pairs:
-        out = _get_subisomorphisms(
-            graph,
-            graph_small,
-            color,
-            color_small,
-            algorithm,
-        )
+    for is_exact, number_only in passes:
+        out = search(number_only)
         if len(out) == 0:
             continue
         if (not is_exact) or verify_exact or return_metrics:

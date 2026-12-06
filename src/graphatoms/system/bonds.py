@@ -12,6 +12,12 @@ from scipy import sparse as sp
 
 from graphatoms.base import NDArray, OurFrozenModel, numpy_validator
 from graphatoms.system.atoms import Matter
+from graphatoms.system.subiso import (
+    Algorithm,
+    Backend,
+    subgraph_isomorphisms,
+)
+from graphatoms.system.subiso import node_colors as _node_colors
 from graphatoms.utils.bytestool import hash_string
 from graphatoms.utils.rdutils import get_rdmol
 
@@ -184,6 +190,11 @@ class BondGraph(Matter, OurFrozenModel):
         cn = np.char.mod("%d-", self.CN)
         return np.char.add(z, cn)
 
+    @cached_property
+    def node_colors(self) -> np.ndarray:
+        """Integer vertex colours ``Z * 256 + CN`` used for matching."""
+        return _node_colors(self.numbers, self.CN)
+
     def get_igcolor(self, return_str: bool = False) -> np.ndarray:
         """Get the igraph color array (string or int)."""
         if return_str:
@@ -261,15 +272,19 @@ class BondGraph(Matter, OurFrozenModel):
         return_match_target: bool = True,
         only_number_color: bool = False,
         only_count: bool = False,
+        *,
+        backend: Backend = "igraph",
+        induced: bool = True,
     ) -> int | None | np.ndarray:
         """Match two pattern by subisomorphisms algorithm.
 
         Args:
             pattern (AtomsPattern): the target pattern(small).
-            algorithm (Literal["lad", "vf2"], optional): the algorithm of use.
-                VF2 is optimal when max(nodes) < 10^3 and attach more attr.
-                LAD is optimal when max(nodes) > 10^4 and sparse graph.
-                    Defaults to "lad".
+            algorithm (Literal["lad", "vf2"], optional): the igraph
+                algorithm; other backends always use VF2.  Defaults to
+                "lad".
+            backend: Graph library for the search (see :func:`match`).
+            induced: Require induced subgraphs. Defaults to True.
             return_match_target (bool, optional): wether return matched
                 indexes for target pattern. Defaults to True.
             only_number_color (bool, optional): wether only color
@@ -297,6 +312,8 @@ class BondGraph(Matter, OurFrozenModel):
             return_match_target=return_match_target,
             only_number_color=only_number_color,
             only_count=only_count,
+            backend=backend,
+            induced=induced,
         )
 
     ###################################################
@@ -555,18 +572,36 @@ class BondGraph(Matter, OurFrozenModel):
 
     def get_canonical_key(
         self,
-        method: Literal["bliss", "weisfeiler_lehman"] | str = "bliss",
+        method: Literal["bliss", "nauty", "weisfeiler_lehman"] | str = "bliss",
     ) -> str:
-        """Return the canonical key for the system."""
+        """Return the canonical key for the system.
+
+        ``"bliss"`` (igraph) and ``"nauty"`` (optional ``pynauty``) are exact
+        canonical labellings of the graph coloured by atomic number and
+        coordination number; their keys differ from each other but each one
+        is equal exactly for isomorphic coloured graphs.
+        ``"weisfeiler_lehman"`` is a fast hash that can collide.
+        """
         if method == "weisfeiler_lehman":
             return hash_string(",".join(sorted(self.hashes)))
         elif method == "bliss":
-            colors = self.get_igcolor(return_str=False)
-            return canonical_key(self.__IGRAPH.copy(), colors)
+            return self._bliss_key
+        elif method == "nauty":
+            return self._nauty_key
         else:
             raise ValueError(
                 f"Unknown method for `get_canonical_key`: {method}"
             )
+
+    @cached_property
+    def _bliss_key(self) -> str:
+        colors = self.get_igcolor(return_str=False)
+        return canonical_key(self.__IGRAPH.copy(), colors)
+
+    @cached_property
+    def _nauty_key(self) -> str:
+        colors = self.get_igcolor(return_str=False)
+        return canonical_key_nauty(self.natoms, self.P, colors)
 
     @cached_property
     @override
@@ -716,6 +751,41 @@ def _subgraph_edges(
     return igraph.subgraph_edges(active_bonds, delete_vertices=False)
 
 
+def subgraph_isomorphisms_between(
+    pattern: BondGraph,
+    target: BondGraph,
+    *,
+    backend: Backend = "igraph",
+    algorithm: Algorithm | None = "lad",
+    induced: bool = True,
+    only_number_color: bool = False,
+) -> np.ndarray:
+    """Return ``(n_match, n_pattern)`` target indices of every embedding.
+
+    Vertex colours combine the atomic number and the coordination number
+    (see :func:`graphatoms.system.subiso.node_colors`); with
+    ``only_number_color`` they are the atomic number alone.
+    """
+    if backend != "igraph" and algorithm == "lad":
+        algorithm = "vf2"  # LAD is igraph-only; keep the default usable
+    kw = {}
+    if backend == "igraph":
+        kw = {
+            "target_graph": target.get_igraph(),
+            "pattern_graph": pattern.get_igraph(),
+        }
+    return subgraph_isomorphisms(
+        target.P,
+        target.numbers if only_number_color else target.node_colors,
+        pattern.P,
+        pattern.numbers if only_number_color else pattern.node_colors,
+        backend=backend,
+        algorithm=algorithm,
+        induced=induced,
+        **kw,
+    )
+
+
 def match(
     pattern: BondGraph,
     pattern4match: BondGraph,  # big graph
@@ -723,22 +793,29 @@ def match(
     return_match_target: bool = True,
     only_number_color: bool = False,
     only_count: bool = False,
+    *,
+    backend: Backend = "igraph",
+    induced: bool = True,
 ) -> int | None | np.ndarray:
     """Match two pattern by subisomorphisms algorithm.
 
     Args:
         pattern (AtomsPattern): the target pattern(small).
         pattern4match (AtomsPattern): the pattern(big) for matching.
-        algorithm (Literal["lad", "vf2"], optional): the algorithm of use.
-            VF2 is optimal when max(nodes) < 10^3 and attach more attr.
-            LAD is optimal when max(nodes) > 10^4 and sparse graph.
-                Defaults to "lad".
+        algorithm (Literal["lad", "vf2"], optional): the igraph algorithm.
+            Other backends always use VF2.  See the README benchmark for
+            timings. Defaults to "lad".
         return_match_target (bool, optional): wether return matched
             indexes for target pattern. Defaults to True.
         only_number_color (bool, optional): wether only color
             by numbers. Defaults to False.
         only_count (bool, optional): wether only return matching number.
             Defaults to False.
+        backend: ``"igraph"``, ``"rustworkx"``, ``"networkx"`` or
+            ``"rdkit"``.  All return the same matches.
+        induced: Require induced subgraphs (default).  ``False`` also
+            accepts embeddings with extra target bonds among the matched
+            atoms (monomorphisms).
 
     Returns:
         int | None | np.ndarray:
@@ -749,59 +826,38 @@ def match(
     """
     cls: type = BondGraph
     msg = "The `{:s}` must be a `BondGraph` instance."
-    assert isinstance(pattern, cls), msg.format("pattern")
-    assert isinstance(pattern4match, cls), msg.format("pattern4match")
-    assert algorithm in ["lad", "vf2"], "algorithm must be lad or vf2."
+    if not isinstance(pattern, cls):
+        raise TypeError(msg.format("pattern"))
+    if not isinstance(pattern4match, cls):
+        raise TypeError(msg.format("pattern4match"))
+    if pattern.natoms > pattern4match.natoms:
+        raise ValueError(
+            f"Pattern(N={pattern.natoms}) is too big !!! "
+            f"Target(N={pattern4match.natoms})."
+        )
 
-    graph: IGraph = getattr(pattern4match, f"_{cls.__name__}__IGRAPH")
-    graph_small: IGraph = getattr(pattern, f"_{cls.__name__}__IGRAPH")
-    if only_number_color:
-        color, color_small = pattern4match.numbers, pattern.numbers
-    else:
-        color = getattr(pattern4match, f"_{cls.__name__}__COLOR")
-        color_small = getattr(pattern, f"_{cls.__name__}__COLOR")
-        color_small = np.vectorize(hash)(color_small)
-        color = np.vectorize(hash)(color)
-    assert color.shape[0] >= color_small.shape[0], (
-        f"Pattern(N={color_small.shape[0]}) is "
-        f"too big !!! Target(N={color.shape[0]})."
+    rows = subgraph_isomorphisms_between(
+        pattern,
+        pattern4match,
+        backend=backend,
+        algorithm=algorithm,
+        induced=induced,
+        only_number_color=only_number_color,
     )
-
-    if not np.all(np.isin(color_small, color)):
-        out = []
-    elif algorithm == "lad":
-        out = graph.get_subisomorphisms_lad(
-            pattern=graph_small,
-            domains=[
-                np.argwhere(color == color_small[i]).flatten()
-                for i in range(len(color_small))
-            ],
-            induced=True,
-            # time_limit=2,
-        )
-    elif algorithm == "vf2":
-        out = graph.get_subisomorphisms_vf2(
-            other=graph_small,
-            color1=color,
-            color2=color_small,
-        )
-    else:
-        raise RuntimeError("Impossible !!!")
-
-    if len(out) == 0:
+    if len(rows) == 0:
         return None
-    rows = np.asarray(out, dtype=int)  # (n_match, n_pattern) target indices
     if only_count:
         # Count on this layout: the target layout below stores pattern
         # indices, which `matchmode2nmatch` cannot count.
         return matchmode2nmatch(rows)
     if not return_match_target:
         return rows
-    result = -np.ones(shape=(len(rows), len(color)), dtype=int)
+    n_pattern = rows.shape[1]
+    result = -np.ones(shape=(len(rows), pattern4match.natoms), dtype=int)
     result[
-        np.column_stack([np.arange(len(rows))] * len(color_small)),
+        np.column_stack([np.arange(len(rows))] * n_pattern),
         rows,
-    ] = np.arange(len(color_small), dtype=int)
+    ] = np.arange(n_pattern, dtype=int)
     return result
 
 
@@ -825,12 +881,54 @@ def matchmode2nmatch(matchmode: np.ndarray) -> int:
 
 
 def canonical_key(g: IGraph, colors: list[int] | np.ndarray) -> str:
+    """BLISS canonical key of a vertex-coloured graph."""
     perm = np.asarray(g.canonical_permutation(color=colors))
     gc = g.permute_vertices(perm.tolist())
-    n = gc.vcount()
+    edges = np.asarray(gc.get_edgelist(), dtype=np.int64).reshape(-1, 2)
+    return _hash_canonical_form(edges, gc.vcount(), np.asarray(colors)[perm])
+
+
+def canonical_key_nauty(
+    n: int, pair: np.ndarray, colors: list[int] | np.ndarray
+) -> str:
+    """nauty canonical key of a vertex-coloured graph (needs ``pynauty``).
+
+    The vertex colouring is passed to nauty as an ordered partition sorted by
+    colour value, so equal colourings give equal keys.  The digest uses the
+    same encoding as :func:`canonical_key` but a different labelling, so the
+    two keys are not interchangeable.
+    """
+    try:
+        import pynauty
+    except ImportError as e:
+        raise ImportError(
+            "method='nauty' needs `pip install graphatoms[nauty]`."
+        ) from e
+    c = np.asarray(colors, dtype=np.int64)
+    p = np.asarray(pair, dtype=np.int64).reshape(-1, 2)
+    if n == 0:
+        return _hash_canonical_form(p, 0, c)
+    adjacency: dict[int, list[int]] = {i: [] for i in range(n)}
+    for i, j in p.tolist():
+        adjacency[i].append(j)
+    uniq, inv = np.unique(c, return_inverse=True)
+    partition = [
+        set(np.flatnonzero(inv == k).tolist()) for k in range(len(uniq))
+    ]
+    graph = pynauty.Graph(
+        n, directed=False, adjacency_dict=adjacency, vertex_coloring=partition
+    )
+    lab = np.asarray(pynauty.canon_label(graph), dtype=np.int64)
+    # `lab[k]` is the input vertex placed at canonical position `k`.
+    pos = np.empty(n, dtype=np.int64)
+    pos[lab] = np.arange(n)
+    return _hash_canonical_form(pos[p], n, c[lab])
+
+
+def _hash_canonical_form(edges: np.ndarray, n: int, colors: np.ndarray) -> str:
+    """Hash a canonically labelled graph and its permuted colours."""
     nbits = n * (n - 1) // 2
     nbytes = (nbits + 7) // 8
-    edges = np.asarray(gc.get_edgelist(), dtype=np.int64)
     # The key hashes the little-endian `np.packbits` image of the upper
     # triangle bitmap followed by the permuted colours. Instead of one dense
     # (n(n-1)/2)-byte bit array, only the set bytes are computed and the
@@ -854,6 +952,5 @@ def canonical_key(g: IGraph, colors: list[int] | np.ndarray) -> str:
         sel = slice(bounds[k], bounds[k + 1])
         buf[pos[sel] - b0] = val[sel]
         h.update(buf.tobytes())
-    cnew = np.asarray(colors[perm], dtype=int)
-    h.update(cnew.tobytes())
+    h.update(np.asarray(colors, dtype=int).tobytes())
     return h.hexdigest()

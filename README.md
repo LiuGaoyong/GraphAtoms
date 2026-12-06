@@ -28,11 +28,14 @@ safety.
   dictionaries.
 - **Chemical graph analysis**: bond perception, neighbour lists, hop
   distances, chordless cycles, connected components, Weisfeiler–Lehman
-  hashes, canonical keys (BLISS) and SMARTS extraction.
+  hashes, canonical keys (BLISS, optional nauty) and SMARTS extraction.
 - **Structure matching**: pattern-to-system matching
-  (`BondGraph.get_match_mode`) and system-to-system equivalence via coloured
-  graph isomorphism or **ITLEE** — Invariant and Tolerant Local Environment
-  Equivalence (Williams, 2024).
+  (`BondGraph.get_match_mode`) with igraph, rustworkx, networkx or RDKit
+  subgraph isomorphism, and system-to-system equivalence via coloured graph
+  isomorphism, **ITLEE** — Invariant and Tolerant Local Environment
+  Equivalence (Williams, 2024) — or ASE/pymatgen structure matchers.
+- **Symmetry and sites**: spglib symmetry datasets and adsorption site
+  enumeration through pymatgen `AdsorbateSiteFinder` or acat.
 - **Geometry tooling**: minimum image convention, rotation, sphere sampling
   and distance/bond/neighbour construction.
 - **Thermochemistry**: gas-phase enthalpy, entropy and free energy from
@@ -124,8 +127,97 @@ same_geometry = system.is_equivalent(
 
 `method="graph"` compares the coloured bond graph (hash bucket first, then
 igraph isomorphism). `method="itlee"` compares equal-sized coloured point
-clouds under rotation, translation and atom permutation. For
-pattern-to-system queries, use `BondGraph.get_match_mode`.
+clouds under rotation, translation and atom permutation. `method="ase"` and
+`method="pymatgen"` compare the 3D structures with ASE's
+`SymmetryEquivalenceCheck` or pymatgen's `StructureMatcher` (periodic) /
+`HungarianOrderMatcher` (molecules and clusters); pass their tolerances with
+`geometry_kwargs={...}`. For pattern-to-system queries, use
+`BondGraph.get_match_mode`.
+
+### Canonical keys
+
+```python
+system.get_canonical_key("bliss")  # igraph BLISS (default)
+system.get_canonical_key(
+    "nauty"
+)  # nauty, needs `pip install graphatoms[nauty]`
+system.get_canonical_key("weisfeiler_lehman")  # fast hash, can collide
+```
+
+`bliss` and `nauty` are exact canonical labellings of the graph coloured by
+atomic number and coordination number: two systems get the same key exactly
+when their coloured graphs are isomorphic. The two methods produce different
+strings, so do not mix them in one database. Database keys use `bliss`.
+
+### Subgraph isomorphism backends
+
+`get_match_mode(pattern, backend=...)` finds every embedding of a pattern
+(for example a cut-out from `Cluster.select`) in a system. Atoms are coloured
+by **atomic number and coordination number together** (`Z * 256 + CN`), so a
+surface atom only matches a surface atom of the same element and CN.
+`only_number_color=True` colours by `Z` alone.
+
+| `backend`   | Install                         | Algorithm           |
+|-------------|---------------------------------|---------------------|
+| `igraph`    | included (default)              | LAD (default) or VF2 |
+| `rustworkx` | `pip install graphatoms[rustworkx]` | VF2 (Rust)      |
+| `networkx`  | `pip install graphatoms[networkx]`  | VF2 (pure Python) |
+| `rdkit`     | included                        | `GetSubstructMatches` |
+
+All backends return the same rows in the same order. `induced=True`
+(default) requires an induced subgraph: no extra bond may exist between
+matched atoms. `induced=False` returns monomorphisms. The RDKit backend
+stores the colours as isotope labels on unsanitized dummy atoms, so it works
+for metals as well as molecules. The low-level function is
+`graphatoms.system.subiso.subgraph_isomorphisms`.
+
+Benchmark (`uv run python benchmarks/bench_subiso.py`), colours = Z + CN,
+times in ms, median of up to 5 runs. macOS arm64, Python 3.12.12,
+igraph 1.0.0, rustworkx 0.18.1, networkx 3.6.1, rdkit 2026.3.5:
+
+| System | N | Pattern | k | Induced | Matches | igraph-lad | igraph-vf2 | rustworkx | networkx | rdkit |
+|---|---|---|---|---|---|---|---|---|---|---|
+| CO/Pt(111) 4x4x4 | 66 | CO + Pt shell | 12 | yes | 6 | 0.30 | 1.28 | 0.68 | 77.62 | 1.23 |
+| CO/Pt(111) 4x4x4 | 66 | CO + Pt shell | 12 | no | 6 | 0.26 | 1.00 | 0.20 | 48.97 | 0.64 |
+| CO/Pt(111) 8x8x4 | 258 | CO + Pt shell | 12 | yes | 6 | 0.81 | 4.18 | 0.43 | 304.66 | 2.34 |
+| CO/Pt(111) 8x8x4 | 258 | CO + Pt shell | 12 | no | 6 | 1.01 | 4.56 | 0.55 | 166.50 | 2.17 |
+| Pt octahedron 7 | 231 | Pt(111) site | 10 | yes | 48 | 2.06 | 2.20 | 3.83 | 27.66 | 1.51 |
+| Pt octahedron 7 | 231 | Pt(111) site | 10 | no | 48 | 2.23 | 2.50 | 3.31 | 82.41 | 1.58 |
+| Pt octahedron 9 | 489 | Pt(111) site | 10 | yes | 48 | 3.63 | 4.00 | 9.43 | 32.63 | 3.39 |
+| Pt octahedron 9 | 489 | Pt(111) site | 10 | no | 48 | 3.63 | 3.63 | 6.33 | 94.13 | 3.20 |
+| Pt octahedron 12 | 1156 | Pt(111) site | 10 | yes | 336 | 163.87 | 13.15 | 27.17 | 186.08 | 9.98 |
+| Pt octahedron 12 | 1156 | Pt(111) site | 10 | no | 336 | 142.27 | 9.00 | 17.94 | 135.74 | 5.84 |
+
+In short: igraph LAD and rustworkx are fastest on slabs with a small,
+distinctive pattern; RDKit and igraph VF2 are fastest when many atoms share
+the pattern colours (large clusters); networkx is 10-300x slower and is
+meant as a reference.
+
+### Symmetry and adsorption sites
+
+```python
+from graphatoms.geometry import (
+    find_sites_acat,  # pip install graphatoms[acat]
+    find_sites_pymatgen,
+    get_equivalent_atoms,
+    get_symmetry_dataset,
+)
+
+dataset = get_symmetry_dataset(atoms)  # spglib: space group, operations
+labels = get_equivalent_atoms(atoms)  # symmetry class per atom
+sites = find_sites_pymatgen(atoms)  # every ontop/bridge/hollow site
+sites = find_sites_acat(atoms, surface="fcc111")  # ontop/bridge/fcc/hcp
+```
+
+Both site finders return `AdsorptionSite(kind, position, indices, normal)`;
+`indices` are the surface atoms forming the site. On Pt(111) 4x4 both give
+16 ontop and 48 bridge sites on the same atoms, and acat's 16 fcc + 16 hcp
+equal pymatgen's 32 hollows. `find_sites_pymatgen(symm_reduce=0.01)` keeps
+one site per symmetry class. acat 2.0.3 calls `np.in1d`, which NumPy 2
+removed; graphatoms adds the alias only while acat runs. acat cluster sites
+(`kind="cluster"`) need `asap3`, which is not installed by default.
+spglib treats slabs and clusters as fully periodic cells including the
+vacuum, so it only finds symmetry the box allows.
 
 ### Storage
 
@@ -239,8 +331,18 @@ Runtime dependencies:
 - pyyaml >= 6.0
 - tomli-w
 - typing-extensions
+- spglib >= 2
 
-Optional: `pip install graphatoms[snappy]` for snappy compression.
+Optional extras:
+
+| Extra       | Adds            | Used for                                   |
+|-------------|-----------------|--------------------------------------------|
+| `snappy`    | python-snappy   | faster compression                         |
+| `rustworkx` | rustworkx       | `backend="rustworkx"` subgraph matching    |
+| `networkx`  | networkx        | `backend="networkx"` subgraph matching     |
+| `nauty`     | pynauty         | `get_canonical_key("nauty")` (no Windows build) |
+| `acat`      | acat            | `find_sites_acat`                          |
+| `all`       | all of the above |                                           |
 
 ## Development
 

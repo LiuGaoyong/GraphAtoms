@@ -72,8 +72,57 @@ upgrading. Databases written by 3.x must be migrated (see below).
 - Validation errors in models raise `ValueError` (wrapped by pydantic in
   `ValidationError`) instead of `AssertionError`.
 - Arrays stored in models are copied and read-only.
+- `get_match_mode(algorithm="vf2")` now returns induced subgraph matches,
+  like `"lad"` always did; pass `induced=False` for the old (monomorphism)
+  behaviour. `match()`/`get_match_mode()` raise `TypeError`/`ValueError`
+  instead of `AssertionError` for bad inputs.
+- `SysGraph.smarts` is canonical: the same adsorbate gives the same string
+  regardless of atom order, so stored values differ from 3.x.
+- ITLEE matching on periodic systems (`get_match_mode(use_itlee=True)`)
+  unwraps every candidate across the cell boundary; counts change (see
+  Fixes).
+
+### Added
+
+- `graphatoms.system.subiso.subgraph_isomorphisms` and the `backend=`
+  / `induced=` arguments of `match()`/`get_match_mode()`: subgraph
+  isomorphism with igraph (LAD/VF2), rustworkx, networkx or RDKit, all
+  returning identical rows. Vertex colours are `Z * 256 + CN`
+  (`BondGraph.node_colors`). README has a benchmark.
+- `get_canonical_key("nauty")` via the optional `pynauty`.
+- `geometry.ase_equivalent`, `geometry.pymatgen_equivalent` and
+  `is_equivalent(method="ase" | "pymatgen", geometry_kwargs=...)`.
+- `geometry.get_symmetry_dataset` / `get_equivalent_atoms` (spglib).
+- `geometry.find_sites_pymatgen` / `find_sites_acat` returning
+  `AdsorptionSite` records.
+- `geometry.itlee_check_rows`: batched ITLEE check of many aligned clouds.
+- Extras `rustworkx`, `networkx`, `nauty`, `acat`, `all`; `spglib` is now a
+  declared dependency (it was only installed through pymatgen).
+
+### Performance
+
+- ITLEE filtering of subgraph matches is one batched SVD instead of one
+  call per match: 63.9 -> 26.4 ms (Pt(111) 8x8x4, 384 matches), 6.1 ->
+  3.6 ms (Pt octahedron 9), 147.6 -> 116.3 ms (octahedron 12, dominated by
+  LAD). Matched rows are identical; RMSD agrees to 1e-12.
+- Matching colours are cached integers instead of `np.vectorize(hash)` over
+  strings on every call; BLISS keys are cached per object (byte-identical to
+  before, so database keys do not change).
 
 ### Fixes
+
+- The SQLite backend never closed its connections: ASE's
+  `managed_connection()` uses `sqlite3.Connection` as a context manager,
+  which commits but does not close. Python 3.13 reports this as
+  `ResourceWarning`, which failed CI.
+- ITLEE matching ignored periodic images, so clusters crossing the cell
+  boundary looked distorted: the 32 equivalent top sites of a Pt(111) 4x4x4
+  slab got 1-8 matches each, now 19 each.
+- The ITLEE permutation search recursed once per atom and raised
+  `RecursionError` above ~1000 atoms; it is now iterative and visits
+  candidates in the same order.
+- `SysGraph.smarts` depended on the atom order (9 different strings for 10
+  permutations of the same CH3OH/Pt(111) system).
 
 - Per-axis periodicity is kept: `to_ase()` returned `pbc=True` on all axes
   for slabs, and bonds were inferred across the vacuum.

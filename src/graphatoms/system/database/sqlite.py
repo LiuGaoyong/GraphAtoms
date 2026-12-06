@@ -51,7 +51,9 @@ class AseSqliteDB(DatabaseABC):
         self.__path = path
         # `managed_connection` creates the schema on first use. Only the ids
         # are needed here, so query them directly instead of unpacking rows.
-        with self.__connect().managed_connection() as con:
+        # Enter the database first: on its own, `managed_connection` opens a
+        # bare `sqlite3.Connection` whose context manager never closes it.
+        with self.__connect() as db, db.managed_connection() as con:
             cur = con.execute("SELECT unique_id FROM systems")
             self.__keys: set[str] = {str(r[0]) for r in cur.fetchall()}
 

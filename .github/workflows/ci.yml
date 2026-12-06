@@ -6,6 +6,9 @@ on:
   pull_request:
   workflow_call: # reused by publish.yml
 
+permissions:
+  contents: read
+
 env:
   # The CERNET mirror in pyproject.toml is for local use in China only.
   UV_DEFAULT_INDEX: https://pypi.org/simple
