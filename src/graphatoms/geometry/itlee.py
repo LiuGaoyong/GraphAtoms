@@ -1,4 +1,4 @@
-"""Invariant and Tolerant Local Environment Equivalence (ITLEE).
+r"""Invariant and Tolerant Local Environment Equivalence (ITLEE).
 
 This module implements the geometric equivalence criterion proposed by
 Williams (2024), *Off-lattice kinetic Monte Carlo methods and the Fe-H
@@ -36,6 +36,7 @@ __all__ = [
     "ITLIEEResult",
     "delta_from_energy_error",
     "itlee_check_permutation",
+    "itlee_check_rows",
     "itlee_equiv",
     "max_safe_delta",
 ]
@@ -320,71 +321,92 @@ def _match_permutation(
         order: list[int],
         depth: int,
     ) -> np.ndarray | None:
-        if exhausted[0]:
-            return None
-        if depth == len(order):
-            permutation = np.empty(n, dtype=int)
-            for i, j in zip(assigned_ref, assigned_cur, strict=True):
-                permutation[i] = j
-            result = _result_from_permutation(
-                ref,
-                cur,
-                permutation,
-                delta,
-                ambiguous=False,
-                allow_reflection=allow_reflection,
-            )
-            return permutation if result.is_valid else None
+        """Depth-first search with an explicit stack.
 
-        i = order[depth]
-        for j in candidates[depth]:
-            if used[j]:
-                continue
-            ok = True
-            for ii, jj in zip(assigned_ref, assigned_cur, strict=True):
-                if abs(d_ref[i, ii] - d_cur[j, jj]) > threshold:
-                    ok = False
-                    break
-            if not ok:
-                continue
+        Visits candidates in exactly the order of the former recursive
+        version, so the first valid permutation is the same, but the depth
+        is no longer limited by Python's recursion limit.
+        """
+        # `cursor[d]` is the next candidate position to try at depth d.
+        # Entering depth d + 1 means one assignment was pushed at depth d;
+        # going back to depth d pops it again.
+        cursor = [0] * (len(order) + 1)
 
-            branches[0] += 1
-            if branches[0] > max_branches:
-                exhausted[0] = True
+        def pop() -> None:
+            used[assigned_cur.pop()] = False
+            assigned_ref.pop()
+
+        d = depth
+        while True:
+            if exhausted[0]:
                 return None
-
-            assigned_ref.append(i)
-            assigned_cur.append(j)
-            used[j] = True
-            # Partial Procrustes pruning once we have four non-coplanar points.
-            if len(assigned_ref) >= 4:
-                partial = _result_from_permutation(
-                    ref[assigned_ref],
-                    cur[assigned_cur],
-                    np.arange(len(assigned_ref), dtype=int),
+            if d == len(order):
+                permutation = np.empty(n, dtype=int)
+                permutation[assigned_ref] = assigned_cur
+                result = _result_from_permutation(
+                    ref,
+                    cur,
+                    permutation,
                     delta,
                     ambiguous=False,
                     allow_reflection=allow_reflection,
                 )
-                if partial.l2 > delta + 1e-12:
-                    assigned_ref.pop()
-                    assigned_cur.pop()
-                    used[j] = False
+                if result.is_valid:
+                    # Leave the caller's lists as they were passed in.
+                    for _ in range(d - depth):
+                        pop()
+                    return permutation
+                d -= 1
+                pop()
+                continue
+
+            i = order[d]
+            cands = candidates[d]
+            advanced = False
+            while cursor[d] < len(cands):
+                j = cands[cursor[d]]
+                cursor[d] += 1
+                if used[j]:
                     continue
-            found = search(
-                assigned_ref,
-                assigned_cur,
-                used,
-                candidates,
-                order,
-                depth + 1,
-            )
-            assigned_ref.pop()
-            assigned_cur.pop()
-            used[j] = False
-            if found is not None:
-                return found
-        return None
+                if np.any(
+                    np.abs(d_ref[i, assigned_ref] - d_cur[j, assigned_cur])
+                    > threshold
+                ):
+                    continue
+
+                branches[0] += 1
+                if branches[0] > max_branches:
+                    exhausted[0] = True
+                    return None
+
+                assigned_ref.append(i)
+                assigned_cur.append(j)
+                used[j] = True
+                # Partial Procrustes pruning once we have four points.
+                if len(assigned_ref) >= 4:
+                    partial = _result_from_permutation(
+                        ref[assigned_ref],
+                        cur[assigned_cur],
+                        np.arange(len(assigned_ref), dtype=int),
+                        delta,
+                        ambiguous=False,
+                        allow_reflection=allow_reflection,
+                    )
+                    if partial.l2 > delta + 1e-12:
+                        assigned_ref.pop()
+                        assigned_cur.pop()
+                        used[j] = False
+                        continue
+                advanced = True
+                break
+            if advanced:
+                d += 1
+                cursor[d] = 0
+            elif d == depth:
+                return None
+            else:
+                d -= 1
+                pop()
 
     for anchor_cur in anchor_candidates:
         candidates: list[list[int]] = []
@@ -502,6 +524,85 @@ def itlee_check_permutation(
         allow_reflection=allow_reflection,
     )
     return result if result.is_valid else None
+
+
+def itlee_check_rows(
+    ref_positions: ArrayLike,
+    cur_positions: ArrayLike,
+    delta: float,
+    *,
+    allow_reflection: bool = False,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Vectorised :func:`itlee_check_permutation` for many aligned clouds.
+
+    Row ``r`` of ``cur_positions`` is compared with ``ref_positions`` under
+    the identity mapping, exactly as ``itlee_check_permutation(ref,
+    cur[r], arange(k), delta)`` would do (colours must be checked by the
+    caller).  All rows are fitted in one batched SVD.
+
+    Args:
+        ref_positions: Reference cloud, shape ``(k, 3)``.
+        cur_positions: Candidate clouds, shape ``(m, k, 3)``.
+        delta: L2 tolerance (Angstrom).
+        allow_reflection: Allow improper rotations.
+
+    Returns:
+        tuple[np.ndarray, np.ndarray]: ``valid`` (bool, ``(m,)``) and
+        ``rmsd`` (float, ``(m,)``).
+    """
+    ref = _as_positions(ref_positions, "ref_positions")
+    cur = np.asarray(cur_positions, dtype=float)
+    if cur.ndim != 3 or cur.shape[1:] != ref.shape:
+        raise ValueError(
+            f"cur_positions must have shape (m, {len(ref)}, 3), "
+            f"got {cur.shape}."
+        )
+    if delta <= 0:
+        raise ValueError("delta must be positive.")
+    m, k = cur.shape[:2]
+    if m == 0:
+        return np.zeros(0, dtype=bool), np.zeros(0)
+    if k == 0:
+        return np.ones(m, dtype=bool), np.zeros(m)
+
+    # Ambiguity warning, as in the scalar version (r_min of both clouds).
+    r_ref = _min_positive_pair_distance(ref)
+    if k >= 2:
+        diff = cur[:, :, None, :] - cur[:, None, :, :]
+        d = np.linalg.norm(diff, axis=-1)
+        d[:, np.arange(k), np.arange(k)] = np.inf
+        r_cur = d.reshape(m, -1).min(axis=1)
+        r_cur = np.where(r_cur > 1e-12, r_cur, 0.0)
+    else:
+        r_cur = np.full(m, np.inf)
+    r_min = np.minimum(r_ref, r_cur)
+    if np.any(np.isfinite(r_min) & (delta >= r_min)):
+        warnings.warn(
+            f"delta={delta:.3f} >= r_min={float(np.min(r_min)):.3f}; "
+            "the ITLEE result is ambiguous.",
+            RuntimeWarning,
+            stacklevel=2,
+        )
+
+    ref_c = ref - ref.mean(axis=0)
+    cur_mean = cur.mean(axis=1, keepdims=True)
+    cur_c = cur - cur_mean
+    cross = np.einsum("mki,kj->mij", cur_c, ref_c)
+    u, _, vt = np.linalg.svd(cross)
+    rotation = np.swapaxes(vt, 1, 2) @ np.swapaxes(u, 1, 2)
+    if not allow_reflection:
+        flip = np.linalg.det(rotation) < 0
+        if np.any(flip):
+            vt = vt.copy()
+            vt[flip, -1, :] *= -1.0
+            rotation[flip] = np.swapaxes(vt[flip], 1, 2) @ np.swapaxes(
+                u[flip], 1, 2
+            )
+    fitted = np.einsum("mki,mji->mkj", cur_c, rotation)
+    distances = np.linalg.norm(ref_c[None] - fitted, axis=-1)
+    l2 = np.linalg.norm(distances, axis=1)
+    rmsd = np.sqrt(np.mean(distances**2, axis=1))
+    return l2 <= delta + 1e-12, rmsd
 
 
 def itlee_equiv(

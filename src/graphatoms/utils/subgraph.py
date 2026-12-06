@@ -1,9 +1,12 @@
+from typing import Literal
+
 import array_api_extra as xpx
 
 from graphatoms.arrayapi import Array, ArrayNamespace, get_namespace
 
 
 def maybe_num_nodes(edge_index: Array, num_nodes: int | None = None) -> int:
+    """Return ``num_nodes`` or infer it as ``max(edge_index) + 1``."""
     if num_nodes is not None:
         return num_nodes
     xp: ArrayNamespace = get_namespace(edge_index)
@@ -11,6 +14,7 @@ def maybe_num_nodes(edge_index: Array, num_nodes: int | None = None) -> int:
 
 
 def index_to_mask(index: Array, size: int) -> Array:
+    """Return a boolean mask of length ``size`` that is True at ``index``."""
     xp: ArrayNamespace = get_namespace(index)
     mask = xp.zeros((size,), dtype=bool)
     return xpx.at(mask, index).set(True)  # type: ignore
@@ -22,8 +26,8 @@ def map_index(
     max_index: int | Array | None = None,
     inclusive: bool = False,
 ) -> tuple[Array, Array | None]:
-    r"""Maps indices in :obj:`src` to the positional value of their
-    corresponding occurrence in :obj:`index`.
+    r"""Map indices in :obj:`src` to their position in :obj:`index`.
+
     Indices must be strictly non-negative.
 
     This implementation uses only Array API standard functions, making it
@@ -61,9 +65,9 @@ def map_index(
         max_val = xp.max(xp.stack([xp.max(src), xp.max(index)]))
         max_index = int(max_val)  # scalar integer
     else:
-        max_index = int(max_index)  # convert if it's a 0‑D array
+        max_index = int(max_index)  # convert if it's a 0-D array
 
-    # 3. Build lookup table via direct indexing (hash‑map style)
+    # 3. Build lookup table via direct indexing (hash-map style)
     assoc = xp.full((max_index + 1,), -1, dtype=src.dtype)
     assoc[index] = xp.arange(index.shape[0], dtype=src.dtype)  # type: ignore
 
@@ -92,13 +96,20 @@ def subgraph(
     num_nodes: int | None = None,
     *,
     return_edge_mask: bool = False,
+    edge_layout: Literal["2xE", "Ex2"] | None = None,
 ) -> tuple[Array, Array | None, Array | None]:
-    r"""Returns the induced subgraph of :obj:`(edge_index, edge_attr)`
-    containing the nodes in :obj:`subset`.
+    r"""Return the induced subgraph of the nodes in :obj:`subset`.
+
+    The subgraph is taken from :obj:`(edge_index, edge_attr)`.
 
     Args:
         subset (LongTensor, BoolTensor or [int]): The nodes to keep.
-        edge_index (LongTensor): The edge indices.
+        edge_index (LongTensor): The edge indices, either ``(2, E)`` or
+            ``(E, 2)``. The result keeps the input layout.
+        edge_layout ("2xE" | "Ex2", optional): Layout of ``edge_index``.
+            When None it is inferred from the shape, which is impossible for a
+            ``(2, 2)`` array (two edges); that case raises ``ValueError``, so
+            pass the layout explicitly when the edge count may be 2.
         edge_attr (Tensor, optional): Edge weights or multi-dimensional
             edge features. (default: :obj:`None`)
         relabel_nodes (bool, optional): If set to :obj:`True`, the resulting
@@ -131,12 +142,21 @@ def subgraph(
                 True,  True,  True,  False, False]))
     """
     xp: ArrayNamespace = get_namespace(edge_index)
-    assert 2 in xp.shape(edge_index), "edge_index must be 2D"  # type: ignore
-    if xp.shape(edge_index)[0] != 2:  # type: ignore
+    shape = tuple(edge_index.shape)
+    if len(shape) != 2 or 2 not in shape:
+        raise ValueError(f"edge_index must be (2, E) or (E, 2), got {shape}.")
+    if edge_layout is None:
+        if shape == (2, 2):
+            raise ValueError(
+                "edge_index has shape (2, 2), so its layout is ambiguous; "
+                'pass edge_layout="2xE" or edge_layout="Ex2".'
+            )
+        edge_layout = "2xE" if shape[0] == 2 else "Ex2"
+    elif edge_layout not in ("2xE", "Ex2"):
+        raise ValueError(f"Unknown edge_layout {edge_layout!r}.")
+    _CONVERT = edge_layout == "Ex2"
+    if _CONVERT:
         edge_index = edge_index.T
-        _CONVERT = True
-    else:
-        _CONVERT = False
 
     if isinstance(subset, (list, tuple)):
         subset = xp.asarray(subset, dtype=xp.int64)
@@ -168,26 +188,3 @@ def subgraph(
         return edge_index, edge_attr, edge_mask  # type: ignore
     else:
         return edge_index, edge_attr, None
-
-
-if __name__ == "__main__":
-    import numpy as xp
-
-    edge_index = xp.array(
-        [
-            [0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6],
-            [1, 0, 2, 1, 3, 2, 4, 3, 5, 4, 6, 5],
-        ]
-    )
-    edge_attr = xp.array([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12])
-    subset = xp.array([3, 4, 5])
-    edge_index, edge_attr, edge_mask = subgraph(
-        subset,  # type: ignore
-        edge_index,  # type: ignore
-        edge_attr,  # type: ignore
-        relabel_nodes=True,
-        return_edge_mask=True,
-    )
-    print(edge_index)
-    print(edge_attr)
-    print(edge_mask)
