@@ -50,7 +50,12 @@ def test_slab_pbc_survives_to_ase() -> None:
 
 def _unique_bonds(atoms: Atoms) -> int:
     m = bond_list(atoms).tocoo()
-    return len({tuple(sorted(p)) for p in zip(m.row.tolist(), m.col.tolist())})
+    return len(
+        {
+            tuple(sorted(p))
+            for p in zip(m.row.tolist(), m.col.tolist(), strict=False)
+        }
+    )
 
 
 def test_slab_bonds_do_not_cross_vacuum() -> None:
@@ -114,7 +119,7 @@ def test_only_count_with_default_target_layout() -> None:
     pattern = Cluster.select(
         system, sub_idxs=np.array([corner]), movefixtag=np.array([0])
     )
-    expected = int(np.sum(system.CN == system.CN.min()))
+    expected = int(np.sum(system.CN.min() == system.CN))
     assert system.get_match_mode(pattern, only_count=True) == expected
     assert (
         system.get_match_mode(
@@ -184,3 +189,54 @@ def test_igraph_roundtrip_keeps_atom_tags() -> None:
     assert back.is_fix is not None
     np.testing.assert_array_equal(back.is_fix, g.is_fix)
     assert back.to_ase().constraints
+
+
+# --- update_adsorption ------------------------------------------------------
+def _slab_and_co():
+    from ase.build import fcc111
+
+    slab = System.from_ase(fcc111("Pt", (4, 4, 4), vacuum=10.0))
+    top = int(np.argmax(slab.positions[:, 2]))
+    co = molecule("CO")
+    co.translate(slab.positions[top] + [0.0, 0.0, 1.9])
+    return slab, co, top
+
+
+def test_update_adsorption_bonds_the_adsorbate() -> None:
+    slab, co, top = _slab_and_co()
+    new = slab.update_adsorption(co)
+    n = slab.natoms
+    assert new.natoms == n + 2
+    np.testing.assert_allclose(new.positions[:n], slab.positions)
+    bonds = {tuple(sorted(p)) for p in new.P.tolist()}
+    c = n + co.get_chemical_symbols().index("C")
+    assert (n, n + 1) in bonds  # C-O
+    assert (top, c) in bonds  # Pt-C
+    # Every old slab bond is kept.
+    assert {tuple(sorted(p)) for p in slab.P.tolist()} <= bonds
+
+
+def test_update_adsorption_recomputes_distance() -> None:
+    slab, co, _ = _slab_and_co()
+    slab = slab.model_copy(
+        update={"distance": slab.get_bond_distance_from_positions()}
+    )
+    new = slab.update_adsorption(co)
+    assert new.distance is not None
+    np.testing.assert_allclose(
+        new.distance, new.get_bond_distance_from_positions()
+    )
+
+
+def test_update_adsorption_keeps_fixed_coordination() -> None:
+    slab, co, top = _slab_and_co()
+    sub = np.array(sorted({top, *slab.get_neighbors(np.array([top])).tolist()}))
+    cluster = Cluster.select(
+        slab, sub_idxs=sub, movefixtag=np.where(sub == top, 0, -1)
+    )
+    new = cluster.update_adsorption(co)
+    assert cluster.is_fix is not None
+    fixed = np.flatnonzero(cluster.is_fix)
+    # Fixed atoms keep the coordination of the full system.
+    np.testing.assert_array_equal(new.CN[fixed], cluster.CN[fixed])
+    assert new.natoms == cluster.natoms + 2

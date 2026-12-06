@@ -81,6 +81,22 @@ upgrading. Databases written by 3.x must be migrated (see below).
 - ITLEE matching on periodic systems (`get_match_mode(use_itlee=True)`)
   unwraps every candidate across the cell boundary; counts change (see
   Fixes).
+- `h5py` and `hydra-core` are optional: install `graphatoms[hdf5]` for
+  `get_db(format="hdf5")` / `AseH5DB`, and `graphatoms[hydra]` for
+  `parse_bonds={"method": "pymatgen", ...}`. Both are in `all`. Without
+  them the package still imports; using the feature raises `ImportError`
+  naming the extra.
+- More input checks raise `ValueError` (or `TypeError`/`ImportError`)
+  instead of `AssertionError`, and they no longer disappear under
+  `python -O`: `convert_to`/`convert_from`/`read`/`write` with an unknown
+  format, `compress`/`hash` with an unknown format or algorithm, `find_mic`
+  and `rotate` with wrongly shaped vectors, `Cluster.select` with a
+  `movefixtag` of the wrong length, `analysis_site`, `chordless_cycles`,
+  `matchmode2nmatch`, `SysGraph.from_igraph` without position attributes,
+  and the `BondGraph`/`System` validators.
+- `BondGraph` rejects `pair` indices outside `[0, natoms)`. They used to be
+  accepted and silently added vertices to the igraph view.
+- `ase`, `pyarrow` and `pandas` have lower bounds (`>=3.28`, `>=21`, `>=2`).
 
 ### Added
 
@@ -108,6 +124,21 @@ upgrading. Databases written by 3.x must be migrated (see below).
 - Matching colours are cached integers instead of `np.vectorize(hash)` over
   strings on every call; BLISS keys are cached per object (byte-identical to
   before, so database keys do not change).
+- `SysGraph.update_adsorption()` infers bonds once instead of twice: 8.2 ->
+  5.0 ms (Pt(111) 6x6x4 + CO), 4.7 -> 2.4 ms (12-atom cluster). The result
+  is field-for-field identical.
+- `BondGraph.connected_components` groups atoms with one stable sort
+  instead of one scan per component: 12.1 -> 1.2 ms for 2744 separate water
+  molecules (0.65 -> 0.10 ms for 216). Same arrays in the same order.
+- The `BondGraph` validator no longer builds an igraph object to check that
+  the graph is simple; `_canonicalize_pair` already guarantees it. Model
+  construction (`System.from_dict`) goes 6.4 -> 4.2 ms (Au octahedron, 2736
+  atoms) and 29.8 -> 20.0 ms (10425 atoms).
+- `get_distance_signature` builds and groups the per-bond strings with
+  NumPy: 24.9 -> 16.5 ms (2736 atoms), 107 -> 70 ms (10425 atoms). The
+  signature is byte-identical (checked on the ASE g2 set and a Pt slab with
+  CO at 0, 2 and 4 digits: 447 comparisons).
+  Numbers from `benchmarks/bench_bondgraph.py`, best of 5.
 
 ### Fixes
 
@@ -201,6 +232,16 @@ it stays usable for very large systems; its output is unchanged.
 - Dependencies: removed `scikit-learn` (unused) and `tomli`; declared
   `joblib`, `omegaconf` and `annotated-types`, which were imported but not
   declared; `python-snappy` is the `snappy` extra.
-- CI runs Ruff, Pyright and pytest (Python 3.12 and 3.13); publishing
-  depends on it. pytest no longer ignores `RuntimeWarning`.
+- CI runs Ruff, Pyright and pytest (Python 3.12 and 3.13, on Linux and
+  macOS); publishing depends on it. The Linux/3.12 job prints a coverage
+  report (no threshold). pytest no longer ignores `RuntimeWarning`.
+- Ruff also checks docstrings (`D`, Google style), bugbear (`B`), blind
+  `except` (`BLE`), simplifications (`SIM`), Ruff-specific rules (`RUF`) and
+  `assert` in the package (`S101`). The remaining `assert`s are marked as
+  type narrowing or internal invariants.
+- `system/graph.py` drops about 220 lines of commented-out converters; the
+  ITLEE match helpers moved to `system/itlee_match.py` (`match_itlee` is
+  still importable from `system.graph`). Test functions that lived inside
+  `utils/bytestool.py`, `utils/rdutils.py` and `system/graph.py` moved to
+  `tests/` and `benchmarks/`.
 - `AGENTS.md` documents the conventions for coding agents.

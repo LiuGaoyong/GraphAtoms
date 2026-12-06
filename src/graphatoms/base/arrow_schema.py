@@ -120,7 +120,7 @@ def _get_list_type(
     sub_type = get_args(field_type)[0]
     if _is_optional(sub_type):
         # pyarrow lists can have null elements in them
-        sub_type = list(set(get_args(sub_type)) - {type(None)})[0]
+        sub_type = next(iter(set(get_args(sub_type)) - {type(None)}))
     return pa.list_(_get_pyarrow_type(sub_type, metadata, settings))
 
 
@@ -203,9 +203,8 @@ def _is_optional(field_type: type[Any]) -> bool:
     return type(None) in get_args(field_type)
 
 
-# noqa: PLR0911 - ignore until a refactoring can reduce the number of
 # return statements.
-def _get_pyarrow_type(  # noqa: PLR0911
+def _get_pyarrow_type(
     field_type: type[Any],
     metadata: list[Any],
     settings: Settings,
@@ -274,7 +273,7 @@ def _get_pyarrow_schema[BaseModelType: BaseModel](
                 field_type = cast(type[Any], types_under_union[0])
 
             pa_field = _get_pyarrow_type(field_type, metadata, settings)
-        except Exception as err:  # noqa: BLE001 - ignore blind exception
+        except Exception as err:
             raise SchemaCreationError(
                 f"Error processing field {name}: {field_type}, {err}"
             ) from err
@@ -385,7 +384,7 @@ def get_pyarrow_schema(
                     f = field(serialized_name, tp, nullable=nullable)
                     fields.append(f)
                     continue
-                except Exception:
+                except Exception:  # noqa: BLE001 - fall back to the generic path
                     pass
         try:
             pa_field = _get_pyarrow_type(
@@ -395,7 +394,7 @@ def get_pyarrow_schema(
             )
             f = field(serialized_name, pa_field, nullable=nullable)
             fields.append(f)
-        except Exception as err:  # noqa: BLE001 - ignore blind exception
+        except Exception as err:
             raise SchemaCreationError(
                 f"Error processing field {name}: {field_type}, {err}"
             ) from err

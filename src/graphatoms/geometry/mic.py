@@ -60,7 +60,6 @@ def wrap_positions(
         wrapped.
 
     Example:
-
     >>> from ase.geometry import wrap_positions
     >>> wrap_positions([[-0.1, 1.01, -0.5]],
     ...                [[1, 0, 0], [0, 1, 0], [0, 0, 4]],
@@ -69,7 +68,7 @@ def wrap_positions(
     """
     np: ArrayNamespace = get_namespace(complete_cell, positions)  # type: ignore
     linalg: LinalgNamespace | None = getattr(np, "linalg", None)
-    assert linalg is not None and isinstance(linalg, LinalgNamespace), (
+    assert linalg is not None and isinstance(linalg, LinalgNamespace), (  # noqa: S101 - type narrowing
         f"ArrayNamespace({np}) does not have linalg attribute."
     )
     cell = complete_cell
@@ -104,15 +103,16 @@ def wrap_positions(
 # 通用函数
 def naive_find_mic(v: Array, complete_cell: Array) -> tuple[Array, Array]:
     """Finds the minimum-image representation of vector(s) v.
+
     Safe to use for (pbc.all() and (norm(v_mic) < 0.5 * min(cell.lengths()))).
     Can otherwise fail for non-orthorhombic cells.
     Described in:
     W. Smith, "The Minimum Image Convention in Non-Cubic MD Cells", 1989,
-    http://citeseerx.ist.psu.edu/viewdoc/summary?doi=10.1.1.57.1696."""
-
+    http://citeseerx.ist.psu.edu/viewdoc/summary?doi=10.1.1.57.1696.
+    """
     np: ArrayNamespace = get_namespace(complete_cell, v)  # type: ignore
     linalg: LinalgNamespace | None = getattr(np, "linalg", None)
-    assert linalg is not None and isinstance(linalg, LinalgNamespace), (
+    assert linalg is not None and isinstance(linalg, LinalgNamespace), (  # noqa: S101 - type narrowing
         f"ArrayNamespace({np}) does not have linalg attribute."
     )
 
@@ -127,12 +127,14 @@ def general_find_mic(
     minkowski_rcell: Array,
     pbc: bool | Array = True,
 ) -> tuple[Array, Array]:
-    """Finds the minimum-image representation of vector(s) v. Using the
-    Minkowski reduction the algorithm is relatively slow but safe for any cell.
+    """Finds the minimum-image representation of vector(s) v.
+
+    Using the Minkowski reduction the algorithm is relatively slow but safe
+    for any cell.
     """
     np: ArrayNamespace = get_namespace(minkowski_rcell, v)
     linalg: LinalgNamespace | None = getattr(np, "linalg", None)
-    assert linalg is not None and isinstance(linalg, LinalgNamespace), (
+    assert linalg is not None and isinstance(linalg, LinalgNamespace), (  # noqa: S101 - type narrowing
         f"ArrayNamespace({np}) does not have linalg attribute."
     )
     if isinstance(pbc, bool):
@@ -152,7 +154,7 @@ def general_find_mic(
     # Get Voronoi-relevant vectors.
     # Pre-pend (0, 0, 0) to resolve issue #772
     hkls = np.asarray(
-        [(0, 0, 0)] + list(itertools.product(*ranges)), dtype=rcell.dtype
+        [(0, 0, 0), *list(itertools.product(*ranges))], dtype=rcell.dtype
     )
     vrvecs = np.matmul(hkls, rcell)
 
@@ -172,19 +174,23 @@ def find_mic(
     minkowski_rcell: Array,
     pbc: bool | Array = True,
 ) -> tuple[Array, Array]:
-    """Finds the minimum-image representation of vector(s) v using either one
-    of two find mic algorithms depending on the given cell, v and pbc."""
+    """Finds the minimum-image representation of vector(s) v.
+
+    Picks one of two algorithms depending on the given cell, v and pbc.
+    """
     np: ArrayNamespace = get_namespace(minkowski_rcell, v)
     linalg: LinalgNamespace | None = getattr(np, "linalg", None)
-    assert linalg is not None and isinstance(linalg, LinalgNamespace), (
+    assert linalg is not None and isinstance(linalg, LinalgNamespace), (  # noqa: S101 - type narrowing
         f"ArrayNamespace({np}) does not have linalg attribute."
     )
     if v.ndim == 1:
-        assert v.shape[0] == 3, f"Invalid vector shape: {v.shape}."
+        if v.shape[0] != 3:
+            raise ValueError(f"Invalid vector shape: {v.shape}.")
         v, single = np.reshape(v, (-1, 3)), True
     else:
         single = False
-    assert v.ndim == 2 and v.shape[1] == 3, f"Invalid vector shape: {v.shape}."
+    if v.ndim != 2 or v.shape[1] != 3:
+        raise ValueError(f"Invalid vector shape: {v.shape}.")
 
     cell = minkowski_rcell
     if isinstance(pbc, bool):
@@ -205,7 +211,7 @@ def find_mic(
     else:
         vmin = np.asarray(v, copy=True)
         vlen = linalg.vector_norm(vmin, axis=1, ord=2)  # L2 norm
-    assert vmin is not None and vlen is not None, "vmin or vlen are None."
+    assert vmin is not None and vlen is not None, "vmin or vlen are None."  # noqa: S101 - type narrowing
 
     if single:
         vmin = vmin[0]

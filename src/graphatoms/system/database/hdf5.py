@@ -2,14 +2,26 @@
 
 from collections.abc import Iterator, Mapping
 from pathlib import Path
-from typing import Any, override
+from typing import TYPE_CHECKING, Any, override
 
-import h5py
 from ase import Atoms
 
 from graphatoms.system import SysGraph
 
 from .abc import DatabaseABC
+
+if TYPE_CHECKING:
+    import h5py
+
+
+def _h5py():
+    try:
+        import h5py
+    except ImportError as err:
+        raise ImportError(
+            "The HDF5 database needs h5py: pip install graphatoms[hdf5]"
+        ) from err
+    return h5py
 
 
 class AseH5DB(DatabaseABC):
@@ -37,6 +49,7 @@ class AseH5DB(DatabaseABC):
                 so existing data is never truncated by accident.
             use_positions_uuid: Include positions in the record key.
         """
+        h5py = _h5py()
         super().__init__(append=append, use_positions_uuid=use_positions_uuid)
         path = Path(path)
         if not path.name.endswith(".h5"):
@@ -50,7 +63,8 @@ class AseH5DB(DatabaseABC):
                 pass
         self.__path = path
 
-    def __open(self, mode: str = "r") -> h5py.File:
+    def __open(self, mode: str = "r") -> "h5py.File":
+        h5py = _h5py()
         if mode == "r":
             return h5py.File(
                 self.__path, "r", libver="latest", swmr=True, locking=False
@@ -59,9 +73,10 @@ class AseH5DB(DatabaseABC):
 
     @staticmethod
     def __read_group(group: Any) -> Atoms:
-        if not isinstance(group, h5py.Group):
+        if not isinstance(group, _h5py().Group):
             raise TypeError(f"Expected an HDF5 group, got {type(group)}.")
-        dct = {k: group[k][()] for k in group.keys()}  # type: ignore[index]
+        # h5py types `.keys()` as str; plain iteration is untyped.
+        dct = {k: group[k][()] for k in group.keys()}  # type: ignore[index]  # noqa: SIM118
         return SysGraph.from_dict(dct).to_ase()
 
     @override
@@ -77,7 +92,7 @@ class AseH5DB(DatabaseABC):
     @override
     def __iter__(self) -> Iterator[str]:
         with self.__open() as f:
-            data = [str(i) for i in f.keys()]
+            data = [str(i) for i in f]
         return iter(data)
 
     @override
@@ -91,7 +106,10 @@ class AseH5DB(DatabaseABC):
     @override
     def allthing(self) -> Mapping[str, Atoms]:
         with self.__open() as f:
-            return {key: self.__read_group(f[key]) for key in f.keys()}
+            return {
+                key: self.__read_group(f[key])
+                for key in f.keys()  # noqa: SIM118 - typed as str
+            }
 
     @override
     def _save(self, key: str, value: SysGraph) -> None:

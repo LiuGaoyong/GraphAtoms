@@ -1,4 +1,3 @@
-# ruff: noqa: D100, D101, D102, D103, D104
 import numpy as np
 import pytest
 from ase.cluster import Octahedron
@@ -199,7 +198,7 @@ class Test_MatchTolerance:
         assert matching.shape == (48, len(system))
         matching0 = np.asarray(
             [
-                np.vectorize(lambda x: np.argwhere(row == x).item())(
+                np.vectorize(lambda x, row=row: np.argwhere(row == x).item())(
                     np.arange(len(cluster))
                 )
                 for row in matching

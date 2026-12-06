@@ -39,11 +39,12 @@ jobs:
       - run: uv run pyright
 
   test:
-    name: Pytest (py${{ matrix.python-version }})
-    runs-on: ubuntu-latest
+    name: Pytest (${{ matrix.os }}, py${{ matrix.python-version }})
+    runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
+        os: [ubuntu-latest, macos-latest]
         python-version: ["3.12", "3.13"]
     steps:
       - uses: actions/checkout@v7
@@ -52,4 +53,11 @@ jobs:
           enable-cache: true
           python-version: ${{ matrix.python-version }}
       - run: uv sync # lock pins a local mirror; re-resolve against PyPI
-      - run: uv run pytest -o addopts="-rf"
+      - name: Pytest with coverage report (no threshold)
+        if: matrix.os == 'ubuntu-latest' && matrix.python-version == '3.12'
+        run: >-
+          uv run pytest -o addopts="-rf"
+          --cov=graphatoms --cov-report=term-missing:skip-covered
+      - name: Pytest
+        if: matrix.os != 'ubuntu-latest' || matrix.python-version != '3.12'
+        run: uv run pytest -o addopts="-rf"

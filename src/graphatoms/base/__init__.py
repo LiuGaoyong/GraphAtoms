@@ -6,8 +6,8 @@ from graphatoms.base.arrow_schema import get_pyarrow_schema
 
 __all__ = [
     "NDArray",
-    "numpy_validator",
-    "get_pyarrow_schema",
-    "OurFrozenModel",
     "OurBaseModel",
+    "OurFrozenModel",
+    "get_pyarrow_schema",
+    "numpy_validator",
 ]

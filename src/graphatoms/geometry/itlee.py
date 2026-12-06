@@ -1,4 +1,4 @@
-"""Invariant and Tolerant Local Environment Equivalence (ITLEE).
+r"""Invariant and Tolerant Local Environment Equivalence (ITLEE).
 
 This module implements the geometric equivalence criterion proposed by
 Williams (2024), *Off-lattice kinetic Monte Carlo methods and the Fe-H

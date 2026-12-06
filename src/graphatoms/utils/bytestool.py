@@ -13,6 +13,7 @@ from typing import Annotated, Any
 
 from numpy.random import choice
 from pydantic import Field, validate_call
+import contextlib
 
 try:
     import bz2
@@ -41,15 +42,16 @@ class __CompressorAndDecompressor:
     """The Compressor and Decompressor."""
 
     @validate_call
-    def __init__(  # noqa: D107
+    def __init__(
         self,
         format: str = "snappy",
         compresslevel: Annotated[int, Field(ge=0, le=9)] = 0,
     ) -> None:
-        assert format in SUPPORTED_COMPRESS_FORMATS, (
-            f"Invalid format: {format}. Only "
-            f"{SUPPORTED_COMPRESS_FORMATS} are available."
-        )
+        if format not in SUPPORTED_COMPRESS_FORMATS:
+            raise ValueError(
+                f"Invalid format: {format}. Only "
+                f"{SUPPORTED_COMPRESS_FORMATS} are available."
+            )
         if format == "z":
             self.__func_compress: Callable[..., bytes] = partial(
                 zlib.compress,
@@ -63,20 +65,26 @@ class __CompressorAndDecompressor:
             )
             self.__func_decompress: Callable[..., bytes] = gzip.decompress
         elif format == "bz2":
-            assert bz2 is not None, "bz2 is not available."
+            if bz2 is None:
+                raise ImportError("bz2 is not available in this Python.")
             self.__func_compress: Callable[..., bytes] = partial(
                 bz2.compress,
                 compresslevel=compresslevel if compresslevel != 0 else 9,
             )
             self.__func_decompress: Callable[..., bytes] = bz2.decompress
         elif format == "snappy":
-            assert snappy is not None, "snappy is not available."
+            if snappy is None:
+                raise ImportError(
+                    "snappy compression needs python-snappy: "
+                    "pip install graphatoms[snappy]"
+                )
             self.__func_compress: Callable[..., bytes] = snappy.compress
             self.__func_decompress: Callable[..., bytes] = partial(
                 snappy.uncompress, decoding=None
             )  # type: ignore
         else:
-            assert lzma is not None, "lzma is not available."
+            if lzma is None:
+                raise ImportError("lzma is not available in this Python.")
             self.__func_compress: Callable[..., bytes] = partial(
                 lzma.compress,
                 format=lzma.FORMAT_XZ if format == "xz" else lzma.FORMAT_ALONE,
@@ -144,10 +152,11 @@ def hash(
     Returns:
         bytes | str: The output value
     """
-    assert algo in SUPPORTED_HASHLIB_FORMATS, (
-        f"Invalid algorithm: {algo}. Only "
-        f"{SUPPORTED_HASHLIB_FORMATS} are available."
-    )
+    if algo not in SUPPORTED_HASHLIB_FORMATS:
+        raise ValueError(
+            f"Invalid algorithm: {algo}. Only "
+            f"{SUPPORTED_HASHLIB_FORMATS} are available."
+        )
     if not isinstance(value, bytes):
         value = value.encode("utf-8")  # type: ignore
     h = hashlib.new(algo)
@@ -169,7 +178,7 @@ def hash_string(value: bytes | str, algo: str = "blake2b") -> str:
     """
     if not isinstance(value, bytes):
         value = value.encode("utf-8")  # type: ignore
-    assert isinstance(value, bytes), "The `value` must be bytes."
+    assert isinstance(value, bytes), "The `value` must be bytes."  # noqa: S101 - type narrowing
     return hashlib.blake2b(
         value,
         digest_size=16,
@@ -219,33 +228,10 @@ def atomic_write(target: Path, writer: Callable[[Path], Any]) -> None:
         os.replace(tmp, target)
         _fsync_dir(target.parent)
     except Exception:
-        try:
+        with contextlib.suppress(FileNotFoundError):
             tmp.unlink()
-        except FileNotFoundError:
-            pass
         raise
 
 
 def atomic_write_text(target: Path, text: str, encoding="utf-8") -> None:
     atomic_write(target, lambda p: p.write_text(text, encoding=encoding))
-
-
-#######################################################################
-#                                   Test
-#######################################################################
-
-
-def test_compress_decompress() -> None:
-    for fmt in SUPPORTED_COMPRESS_FORMATS:
-        data = random_string(1000)
-        compressed = compress(data, fmt, "utf-8")
-        data0 = decompress(compressed, fmt)
-        assert data == data0.decode("utf-8")
-        result = hash_string(data)
-        print(len(result), result)
-    lst = list(string.ascii_letters + string.digits)
-    print(len(lst))
-
-
-if __name__ == "__main__":
-    test_compress_decompress()

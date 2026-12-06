@@ -22,15 +22,13 @@ from graphatoms.geometry.compare import ase_equivalent, pymatgen_equivalent
 from graphatoms.geometry.inner_outer import check_atoms_is_inner
 from graphatoms.geometry.itlee import (
     ITLIEEResult,
-    itlee_check_rows,
     itlee_equiv,
 )
 from graphatoms.system.atoms import Box, Energetics, Matter, Structure
+from graphatoms.system.itlee_match import match_itlee
 from graphatoms.system.bonds import (
     BondGraph,
     _subgraph_edges,
-    matchmode2nmatch,
-    subgraph_isomorphisms_between,
 )
 from graphatoms.system.subiso import Backend
 from graphatoms.utils import rdutils
@@ -38,6 +36,8 @@ from graphatoms.utils.bytestool import hash_string
 
 
 class GasMixin(OurFrozenModel):
+    """Marks a gas-phase species through its sticking coefficient."""
+
     sticking: float | None = Field(default=None, gt=0.0, le=1.0, strict=True)
 
     @property
@@ -50,6 +50,8 @@ class GasMixin(OurFrozenModel):
 
 
 class AtomTag(OurFrozenModel):
+    """Per-atom boolean tags (adsorbate, outer, core, fixed)."""
+
     is_adsorbate: Annotated[NDArray, numpy_validator(bool)] | None = None
     is_outer: Annotated[NDArray, numpy_validator(bool)] | None = None
     is_core: Annotated[NDArray, numpy_validator(bool)] | None = None
@@ -57,7 +59,7 @@ class AtomTag(OurFrozenModel):
 
     @model_validator(mode="after")
     def __check_atoms(self) -> Self:
-        for k in AtomTag.__pydantic_fields__.keys():
+        for k in AtomTag.__pydantic_fields__:
             v = getattr(self, k, None)
             if v is not None and len(v) != self.natoms:
                 raise ValueError(
@@ -262,25 +264,30 @@ class SysGraph(BondGraph, Structure, AtomTag, GasMixin):
             )
         self._check_distance_digits(distance_digits)
         quantized = np.round(self.distance.astype("float64"), distance_digits)
-        colour = np.asarray(self.get_igcolor(return_str=True))
-        per_atom: list[list[str]] = [[] for _ in range(self.natoms)]
-        for (i, j), d in zip(self.P, quantized, strict=True):
-            # Fixed width: concatenating variable width floats is ambiguous
-            # ("1.2" + "3.4" vs "1.23" + "4"). The bond's element pair is part
-            # of the text, so swapping the lengths of a C-O and a C-H bond
-            # changes the signature.
-            a, b = sorted((str(colour[int(i)]), str(colour[int(j)])))
-            text = f"{a}~{b}:{d:08.{distance_digits}f}"
-            per_atom[int(i)].append(text)
-            per_atom[int(j)].append(text)
-        return hash_string(
-            "\n".join(
-                sorted(
-                    f"{colour[k]}#" + "|".join(sorted(items))
-                    for k, items in enumerate(per_atom)
-                )
-            )
-        )
+        colour = np.asarray(self.get_igcolor(return_str=True)).astype(str)
+        i, j = self.P[:, 0].astype(np.intp), self.P[:, 1].astype(np.intp)
+        ci, cj = colour[i], colour[j]
+        swap = ci > cj  # codepoint order, same as Python `sorted` on str
+        lo, hi = np.where(swap, cj, ci), np.where(swap, ci, cj)
+        # Fixed width: concatenating variable width floats is ambiguous
+        # ("1.2" + "3.4" vs "1.23" + "4"). The bond's element pair is part of
+        # the text, so swapping the lengths of a C-O and a C-H bond changes
+        # the signature.
+        dist = np.char.mod(f"%08.{distance_digits}f", quantized)
+        text = np.char.add(np.char.add(np.char.add(lo, "~"), hi), ":")
+        text = np.char.add(text, dist).astype(object)
+        # Each bond text belongs to both of its atoms; group them per atom
+        # with one sort on (atom, text) instead of per-bond list appends.
+        owner = np.concatenate([i, j])
+        texts = np.concatenate([text, text])
+        order = np.lexsort((texts, owner))
+        owner, texts = owner[order], texts[order]
+        bounds = np.searchsorted(owner, np.arange(self.natoms + 1))
+        lines = [
+            f"{colour[k]}#" + "|".join(texts[bounds[k] : bounds[k + 1]])
+            for k in range(self.natoms)
+        ]
+        return hash_string("\n".join(sorted(lines)))
 
     @override
     def get_canonical_key(
@@ -588,7 +595,7 @@ class SysGraph(BondGraph, Structure, AtomTag, GasMixin):
         max_branches: int = 200_000,
         backend: Backend = "igraph",
         induced: bool = True,
-    ) -> int | None | np.ndarray | list[tuple[np.ndarray, float]]:
+    ) -> int | np.ndarray | list[tuple[np.ndarray, float]] | None:
         """Match two pattern by subisomorphisms algorithm.
 
         Args:
@@ -606,6 +613,8 @@ class SysGraph(BondGraph, Structure, AtomTag, GasMixin):
                 by numbers. Defaults to False.
             only_count (bool, optional): wether only return matching number.
                 Defaults to False.
+            use_itlee (bool, optional): Filter graph matches by ITLEE
+                geometric equivalence. Defaults to False.
             tolerance (float | None, optional): ITLEE L2 tolerance in
                 Angstrom. ``None`` or ``0`` keeps the exact behaviour;
                 negative values raise ``ValueError``.
@@ -717,16 +726,15 @@ class SysGraph(BondGraph, Structure, AtomTag, GasMixin):
             is_fix = np.zeros(len(gas), dtype=bool)
             dct["is_fix"] = np.append(self.is_fix, is_fix)
 
-        obj = self.from_dict(dct, parse_bonds=parse_bonds)
-        if self.distance is not None and obj.pair is not None:
-            # Keep the field alive so that `update_geometry` recomputes it for
-            # the rebonded structure instead of silently dropping it.
-            obj = obj.from_dict(
-                {
-                    **obj.to_dict(),
-                    "distance": obj.get_bond_distance_from_positions(),
-                }
-            )
+        # `update_geometry` below drops the bond attributes and infers them
+        # again from these positions, so the intermediate object is built
+        # without bonds; inferring them here too would only be thrown away.
+        obj = self.from_dict(dct, parse_bonds=None)
+        if self.distance is not None:
+            # Only the presence of `distance` matters: it tells
+            # `update_geometry` to recompute it for the new bond list.  The
+            # placeholder holds one value per (absent) bond.
+            obj = obj.model_copy(update={"distance": np.empty(0, "float32")})
         return obj.update_geometry(
             obj.positions,
             parse_bonds=parse_bonds,
@@ -753,6 +761,7 @@ class SysGraph(BondGraph, Structure, AtomTag, GasMixin):
             exclude_energetics: Energy, forces and frequencies describe the
                 old geometry, so they are dropped by default. Pass False to
                 keep them.
+            **kwargs: Ignored; accepted for signature compatibility.
         """
         dct = self.to_dict(
             exclude_bond_attibutes=True,
@@ -767,16 +776,17 @@ class SysGraph(BondGraph, Structure, AtomTag, GasMixin):
             dct,
             parse_bonds=parse_bonds,
         ).model_copy(deep=deep)
-        assert new.coordination is None
+        assert new.coordination is None  # noqa: S101 - type narrowing
         new_dct = new.to_dict()
         if self.distance is not None and new.pair is not None:
             # `distance` is derived from `positions`, so it is excluded above
             # and recomputed here instead of being carried over stale.
             new_dct["distance"] = new.get_bond_distance_from_positions()
         if self.coordination is not None:
-            assert self.is_fix is not None and self.nfix != 0, (
-                "The number of fixed atoms is 0. Please provide `is_fix`."
-            )
+            if self.is_fix is None or self.nfix == 0:
+                raise ValueError(
+                    "The number of fixed atoms is 0. Please provide `is_fix`."
+                )
             new_dct["coordination"] = np.where(self.is_fix, self.CN, new.CN)
         return self.from_dict(new_dct)
 
@@ -795,9 +805,9 @@ class SysGraph(BondGraph, Structure, AtomTag, GasMixin):
     ) -> Self:
         if parse_bonds is not None and len(parse_bonds) == 0:
             parse_bonds = None
-        if parse_atoms_is_outer_or_not:
-            assert parse_bonds is not None, (
-                "parse_bonds must be provided "  #
+        if parse_atoms_is_outer_or_not and parse_bonds is None:
+            raise ValueError(
+                "parse_bonds must be provided "
                 "when parse_atoms_is_outer_or_not is True"
             )
         dct = {k: v for k, v in data.items()}
@@ -826,7 +836,7 @@ class SysGraph(BondGraph, Structure, AtomTag, GasMixin):
                 dct["order"] = order
         else:
             pair = obj.P
-        assert isinstance(pair, np.ndarray)
+        assert isinstance(pair, np.ndarray)  # noqa: S101 - type narrowing
         if pair.size == 0:
             pair = None
 
@@ -962,10 +972,13 @@ class SysGraph(BondGraph, Structure, AtomTag, GasMixin):
         }
         # for atom attribute
         df = graph.get_vertex_dataframe()
-        assert len(df.columns) >= 4, df.columns
-        assert "numbers" in df.columns, df.columns
         R_KEYS = [f"positions_{k}" for k in "xyz"]
-        assert all(k in df.columns for k in R_KEYS), df.columns  # type: ignore
+        missing = [k for k in ["numbers", *R_KEYS] if k not in df.columns]
+        if missing:
+            raise ValueError(
+                f"The igraph vertices lack the attributes {missing}; "
+                f"got {list(df.columns)}."
+            )
         dct["numbers"] = df["numbers"].to_numpy()
         dct["positions"] = df[R_KEYS].to_numpy()
         per_atom = set(AtomTag.__pydantic_fields__) | {"coordination"}
@@ -973,7 +986,11 @@ class SysGraph(BondGraph, Structure, AtomTag, GasMixin):
             dct[k] = df[k].to_numpy()
         # for bond attribute
         df = graph.get_edge_dataframe()
-        assert len(df.columns) >= 2, df.columns
+        if len(df.columns) < 2:
+            raise ValueError(
+                "The igraph edge table has too few columns: "
+                f"{list(df.columns)}."
+            )
         pair = df[df.columns[:2]].to_numpy()
         attrs = {
             k: df[k].to_numpy()
@@ -992,7 +1009,7 @@ class SysGraph(BondGraph, Structure, AtomTag, GasMixin):
         for i, k in enumerate("xyz"):
             df_atoms[f"positions_{k}"] = self.positions[:, i]
         for k, v in [("coordination", self.coordination)] + [
-            (k, getattr(self, k)) for k in AtomTag.__pydantic_fields__.keys()
+            (k, getattr(self, k)) for k in AtomTag.__pydantic_fields__
         ]:
             if v is not None:
                 df_atoms[k] = v
@@ -1032,495 +1049,4 @@ class SysGraph(BondGraph, Structure, AtomTag, GasMixin):
     @classmethod
     def SUPPORTED_CONVERT_FORMATS(cls) -> Sequence[str]:
         # result = ("ase", "pygdata", "igraph", "networkx", "rustworkx")
-        return tuple(super().SUPPORTED_CONVERT_FORMATS()) + ("ase", "igraph")
-
-
-def _get_subisomorphisms(
-    pattern: BondGraph,
-    target: BondGraph,
-    only_number_color: bool,
-    algorithm: Literal["lad", "vf2"],
-    backend: Backend,
-    induced: bool,
-) -> np.ndarray:
-    """Return subgraph isomorphism mappings for the given colours."""
-    return subgraph_isomorphisms_between(
-        pattern,
-        target,
-        backend=backend,
-        algorithm=algorithm,
-        induced=induced,
-        only_number_color=only_number_color,
-    )
-
-
-def _filter_matches_by_itlee(
-    pattern: SysGraph,
-    target: SysGraph,
-    matches: list[list[int]] | np.ndarray,
-    tolerance: float,
-    *,
-    allow_reflection: bool,
-) -> list[tuple[np.ndarray, float]]:
-    """Keep graph embeddings whose geometry passes the ITLEE criterion."""
-    if not hasattr(pattern, "positions") or not hasattr(target, "positions"):
-        raise TypeError(
-            "tolerance requires SysGraph-like objects with positions."
-        )
-    n_pattern = len(pattern.numbers)
-    rows = np.asarray(matches, dtype=int)
-    if rows.size == 0:
-        return []
-    rows = rows.reshape(-1, n_pattern)
-    tree = _bond_tree(pattern)
-    ref_positions = _unwrapped_positions(
-        pattern, np.arange(n_pattern)[None], tree
-    )[0]
-    cur_positions = _unwrapped_positions(target, rows, tree)
-    # Rows come from a coloured subgraph search, but the colours may be the
-    # relaxed (element-only) ones, so the element check is still needed.
-    same_z = np.all(target.numbers[rows] == pattern.numbers[None], axis=1)
-    valid, rmsd = itlee_check_rows(
-        ref_positions,
-        cur_positions,
-        tolerance,
-        allow_reflection=allow_reflection,
-    )
-    keep = np.flatnonzero(valid & same_z)
-    return [(rows[i].copy(), float(rmsd[i])) for i in keep]
-
-
-def _bond_tree(pattern: BondGraph) -> list[tuple[int, int]]:
-    """Return ``(parent, child)`` pattern vertex pairs in BFS order.
-
-    The edges form a spanning forest of the pattern bond graph.  Roots of
-    later components get ``parent = 0``.
-    """
-    g = pattern.get_igraph()
-    seen = np.zeros(pattern.natoms, dtype=bool)
-    tree: list[tuple[int, int]] = []
-    for root in range(pattern.natoms):
-        if seen[root]:
-            continue
-        vids, _, parents = g.bfs(root)
-        for v in vids:
-            seen[v] = True
-            if v != 0:
-                p = parents[v]
-                tree.append((0 if p == v else int(p), int(v)))
-    return tree
-
-
-def _unwrapped_positions(
-    obj: SysGraph, rows: np.ndarray, tree: list[tuple[int, int]]
-) -> np.ndarray:
-    """Return ``(n_rows, k, 3)`` positions of each row as one compact cluster.
-
-    For periodic systems the atoms are placed one bond at a time along
-    ``tree`` (see :func:`_bond_tree`): each child takes the minimum image of
-    its bond to the already placed parent.  A matched cluster that crosses
-    the cell boundary therefore stays in one piece, as long as each bond is
-    shorter than half the cell.
-    """
-    raw = np.asarray(obj.positions, dtype=float)[rows]
-    if not obj.is_periodic or not tree:
-        return raw
-    out = raw.copy()
-    cell, pbc = obj.ase_cell, obj.ase_pbc
-    for parent, child in tree:
-        delta, _ = find_mic(
-            raw[:, child] - out[:, parent],
-            cell,
-            pbc=pbc,  # type: ignore[arg-type]
-        )
-        out[:, child] = out[:, parent] + delta
-    return out
-
-
-def _build_match_result(
-    matches: list[np.ndarray],
-    n_target: int,
-    n_pattern: int,
-    *,
-    return_match_target: bool,
-) -> np.ndarray:
-    rows = np.asarray(matches, dtype=int)
-    if rows.size == 0:
-        return np.empty((0, n_target if return_match_target else n_pattern))
-    rows = rows.reshape(-1, n_pattern)
-    if not return_match_target:
-        return rows
-    result = -np.ones(shape=(len(rows), n_target), dtype=int)
-    result[
-        np.column_stack([np.arange(len(rows))] * n_pattern),
-        rows,
-    ] = np.arange(n_pattern, dtype=int)
-    return result
-
-
-def match_itlee(
-    pattern: SysGraph,  # small graph
-    pattern4match: SysGraph,  # big graph
-    algorithm: Literal["lad", "vf2"] = "lad",
-    return_match_target: bool = True,
-    only_number_color: bool = False,
-    only_count: bool = False,
-    *,
-    tolerance: float | None = None,
-    other_tolerance: float | None = None,
-    verify_exact: bool = True,
-    relax_coordination: bool = True,
-    allow_reflection: bool = False,
-    return_metrics: bool = False,
-    max_branches: int = 200_000,
-    backend: Backend = "igraph",
-    induced: bool = True,
-) -> int | None | np.ndarray | list[tuple[np.ndarray, float]]:
-    """Match two pattern by subisomorphisms algorithm.
-
-    Args:
-        pattern (SysGraph): the target pattern(small).
-        pattern4match (SysGraph): the pattern(big) for matching.
-        algorithm (Literal["lad", "vf2"], optional): the igraph algorithm;
-            other backends always use VF2.  Defaults to "lad".
-        backend: Graph library for the subgraph search.
-        induced: Require induced subgraphs. Defaults to True.
-        return_match_target (bool, optional): wether return matched
-            indexes for target pattern. Defaults to True.
-        only_number_color (bool, optional): wether only color
-            by numbers. Defaults to False.
-        only_count (bool, optional): wether only return matching number.
-            Defaults to False.
-        tolerance (float | None, optional): ITLEE L2 tolerance in Angstrom.
-            ``None`` or ``0`` keeps the exact behaviour; negative values
-            raise ``ValueError``.
-        other_tolerance (float | None, optional): second tolerance; the
-            effective value is ``min(tolerance, other_tolerance)``.
-        verify_exact (bool, optional): verify exact candidates with ITLEE
-            before falling back to the element-only colour pass.
-        relax_coordination (bool, optional): retry with element-only
-            colours when the CN-coloured pass has no valid candidate.
-        allow_reflection (bool, optional): allow improper rotations.
-        return_metrics (bool, optional): return ``(mapping, rmsd)`` pairs;
-            the mapping is a ``(n_pattern,)`` array of target indices.
-        max_branches (int, optional): ITLEE search branch cap.  It is
-            accepted for API symmetry; the current checker does not search.
-
-    Returns:
-        int | None | np.ndarray | list[tuple[np.ndarray, float]]:
-            If only_count is True, the result is the integer.
-            Otherwise, the result is None when no matching found.
-                If matched, a (N_match, N_pattern)
-                shape numpy.ndarray will be outputed.
-            If ``return_metrics`` is True, a list of ``(mapping, rmsd)``
-            tuples is returned instead.
-    """
-    cls: type = BondGraph
-    msg = "The `{:s}` must be a `BondGraph` instance."
-    if not isinstance(pattern, cls):
-        raise TypeError(msg.format("pattern"))
-    if not isinstance(pattern4match, cls):
-        raise TypeError(msg.format("pattern4match"))
-    n_pattern = len(pattern.numbers)
-    n_target = len(pattern4match.numbers)
-    if n_target < n_pattern:
-        raise ValueError(
-            f"Pattern(N={n_pattern}) is too big !!! Target(N={n_target})."
-        )
-
-    def search(number_only: bool) -> np.ndarray:
-        return _get_subisomorphisms(
-            pattern,
-            pattern4match,
-            number_only,
-            algorithm,
-            backend,
-            induced,
-        )
-
-    delta: float | None = None
-    if tolerance is not None:
-        if float(tolerance) < 0:
-            raise ValueError("tolerance must be non-negative.")
-        if float(tolerance) > 0:
-            delta = (
-                float(tolerance)
-                if other_tolerance is None
-                else min(float(tolerance), float(other_tolerance))
-            )
-            if delta <= 0:
-                raise ValueError("tolerance must be positive.")
-
-    if delta is None:
-        out = search(only_number_color)
-        if len(out) == 0:
-            return None
-        if only_count:
-            # Count on the (n_match, n_pattern) layout; the target layout
-            # stores pattern indices, which `matchmode2nmatch` cannot count.
-            return matchmode2nmatch(np.asarray(out, dtype=int))
-        return _build_match_result(
-            [np.asarray(row, dtype=int) for row in out],
-            n_target,
-            n_pattern,
-            return_match_target=return_match_target,
-        )
-
-    # (is_exact, colour by atomic number only)
-    passes: list[tuple[bool, bool]] = [(True, only_number_color)]
-    if (not only_number_color) and relax_coordination:
-        passes.append((False, True))
-
-    metrics: list[tuple[np.ndarray, float]] = []
-    for is_exact, number_only in passes:
-        out = search(number_only)
-        if len(out) == 0:
-            continue
-        if (not is_exact) or verify_exact or return_metrics:
-            metrics = _filter_matches_by_itlee(
-                pattern,
-                pattern4match,
-                out,
-                delta,
-                allow_reflection=allow_reflection,
-            )
-        else:
-            metrics = [
-                (np.asarray(row, dtype=int), float("nan")) for row in out
-            ]
-        if len(metrics) > 0:
-            break
-
-    if len(metrics) == 0:
-        return None
-    if return_metrics:
-        return metrics
-    matches = [mapping for mapping, _ in metrics]
-    if only_count:
-        return matchmode2nmatch(np.asarray(matches, dtype=int))
-    return _build_match_result(
-        matches,
-        n_target,
-        n_pattern,
-        return_match_target=return_match_target,
-    )
-
-
-# class NetworkXConverter(IGraphConverter):
-#     def to_networkx(self, *args, **kwargs) -> NXGraph:
-#         return self.to_igraph(*args, **kwargs).to_networkx()
-
-#     @classmethod
-#     def from_networkx(cls, graph: NXGraph, **kwargs) -> Self:
-#         return cls.from_igraph(graph=Graph.from_networkx(graph), **kwargs)
-
-
-# class RustworkXConverter(IGraphConverter):
-#     def to_rustworkx(self) -> RXGraph:
-#         graph = self.to_igraph()
-#         # Ref: https://github.com/igraph/python-igraph/blob/main/src/igraph/io/libraries.py#L1-L70
-#         G = RXGraph(
-#             multigraph=False,
-#             attrs={x: graph[x] for x in graph.attributes()},
-#         )
-#         G.add_nodes_from([v.attributes() for v in graph.vs])
-#         G.add_edges_from((e.source, e.target, e.attributes())
-#                           for e in graph.es)
-#         return G
-
-#     @classmethod
-#     def from_rustworkx(cls, graph: RXGraph, **kwargs) -> Self:
-#         df_nodes = DataFrame(graph.nodes())
-#         source, target = np.asarray(graph.edge_list(), dtype=int).T
-#         df_edges0 = DataFrame({"i": source, "j": target})
-#         df_edges1 = DataFrame(graph.edges())
-#         df_edges = pd_concat(
-#             [df_edges0, df_edges1],
-#             ignore_index=True,
-#             axis="columns",
-#         )
-#         df_edges.columns = list(df_edges0.columns) + list(df_edges1.columns)
-#         igraph = Graph.DataFrame(df_edges, False, df_nodes, True)
-#         for k, v in graph.attrs.items():  # attr is dict type
-#             if k in cls.__pydantic_fields__ and v is not None:
-#                 igraph[k] = v
-#         return cls.from_igraph(graph=igraph, **kwargs)
-
-
-# class PyTorchGeometricConverter(Base):
-#     @classmethod
-#     def from_pygdata(cls, data: DataPyG, **kwargs) -> Self:
-#         assert data.pos is not None and "numbers" in data.keys()
-#         dct: dict[str, Any] = {
-#             "positions": data.pos.numpy(force=True),
-#             "pair": (
-#                 data.edge_index.numpy(force=True).T
-#                 if data.edge_index is not None
-#                 else None
-#             ),
-#         } | {
-#             k: data[k].numpy(force=True)
-#             if isinstance(data[k], torch.Tensor)
-#             else data[k]
-#             for k in set(cls.__pydantic_fields__.keys()) & set(data.keys())
-#             if k not in ("positions", "pair")
-#         }
-#         return cls.from_dict(dct, **kwargs)
-
-#     def to_pygdata(self) -> DataPyG:
-#         #  UserWarning: The given NumPy array is not writable, and
-#         #   PyTorch does not support non-writable tensors. This means
-#         #   writing to this tensor will result in undefined behavior.
-#         #   You may want to copy the array to protect its data or make it
-#         #   writable before converting it to a tensor. This type of warning
-#         #   will be suppressed for the rest of this program. (Triggered
-#         #       internally at /pytorch/torch/csrc/utils/tensor_numpy.cpp:203.)
-#         with warnings.catch_warnings():
-#             warnings.filterwarnings("ignore", category=UserWarning)
-#             conn = np.column_stack([self.source, self.target])
-#             result = DataPyG(
-#                 pos=torch.from_numpy(self.positions),
-#                 edge_index=torch.from_numpy(conn.astype(int).T),
-#             )
-#             for k, v in self.to_dict(
-#                 mode="python",
-#                 exclude_none=True,
-#                 exclude_computed_fields=True,
-#                 exclude={"positions", "pair"},
-#                 numpy_ndarray_compatible=True,
-#                 numpy_convert_to_list=False,
-#             ).items():
-#                 if isinstance(v, np.ndarray):
-#                     dtype_name: str = v.dtype.name
-#                     if dtype_name.startswith("uint"):
-#                         if dtype_name != "uint8":
-#                             d = dtype_name[1:]
-#                             v = v.astype(d)
-#                     result[k] = torch.from_numpy(v)
-#                 elif np.isscalar(v) or isinstance(v, list | tuple):
-#                     result[k] = v
-#                 else:
-#                     raise TypeError(f"{k}(type={type(v)}: {v}")
-#         result.validate(raise_on_error=True)
-#         return result
-
-#     def get_active_subgraph(self, k: ArrayLike) -> Self:
-#         """Return the edge subgraph only active nodes included."""
-#         data = self.to_pygdata()
-#         na, nb = data.num_nodes, data.num_edges
-#         if na is None or na == 0:
-#             # raise KeyError(f"Got zero node PyG Data object: {data}")
-#             return self
-#         elif nb is None or nb == 0:
-#             # raise KeyError(f"Got zero edge PyG Data object: {data}")
-#             return self
-#         elif data.edge_index is None:
-#             return self
-#         else:
-#             i, j = data.edge_index.numpy(force=True)
-#             subset = self.get_index(k=k, n=na)
-#             mask = torch.from_numpy(np.isin(i, subset) & np.isin(j, subset))
-#             subpygdata = data.edge_subgraph(mask)  # shallow copy
-#             return self.from_pygdata(data=subpygdata)
-
-#     def get_edge_subgraph(self, k: ArrayLike) -> Self:
-#         data = self.to_pygdata()
-#         n = data.num_edges
-#         if n is None or n == 0:
-#             # raise KeyError(f"Got zero edge PyG Data object: {data}")
-#             return self
-#         else:
-#             subset = torch.from_numpy(self.get_mask_or_index(k=k, n=n))
-#             subpygdata = data.edge_subgraph(subset)  # shallow copy
-#             return self.from_pygdata(data=subpygdata)
-
-#     def get_induced_subgraph(self, k: ArrayLike) -> Self:
-#         data = self.to_pygdata()
-#         n = data.num_nodes
-#         if n is None or n == 0:
-#             # raise KeyError(f"Got zero node PyG Data object: {data}")
-#             return self
-#         else:
-#             subset = torch.from_numpy(self.get_mask_or_index(k=k, n=n))
-#             subpygdata = data.subgraph(subset)  # shallow copy
-#             return self.from_pygdata(data=subpygdata)
-
-#     def get_k_hop_subgraph(self, k: ArrayLike, num_hops: int = 1) -> Self:
-#         k_hop_neighbor = self.get_k_hop_neighbor(k, num_hops=num_hops)
-#         if k_hop_neighbor.size == 0:
-#             raise KeyError(
-#                 "The number of nodes or edges is zero. Input: self="
-#                 f"{repr(self)}, k={repr(k)}, num_hops={repr(num_hops)}."
-#             )
-#         else:
-#             return self.get_k_hop_subgraph(k_hop_neighbor)
-
-#     def get_k_hop_neighbor(self, k: ArrayLike,
-#               num_hops: int = 1) -> np.ndarray:
-#         data = self.to_pygdata()
-#         n = data.num_nodes
-#         if data.edge_index is None or n is None or n == 0:
-#             # raise KeyError("Unsupported: PyG.Data without edge.")
-#             # raise KeyError(f"Got zero node PyG Data object: {data}")
-#             return np.asarray([], dtype=int)
-#         else:
-#             subset, _, _, _ = k_hop_subgraph(
-#                 torch.from_numpy(self.get_index(k=k, n=n)),
-#                 num_hops=num_hops,
-#                 edge_index=data.edge_index,
-#                 relabel_nodes=False,
-#                 num_nodes=n,
-#                 directed=False,
-#             )
-#             return subset.numpy(force=True).astype(int)
-
-
-# if __name__ == "__main__":
-def test_benchmark_convert() -> None:
-    from collections import defaultdict
-    from time import perf_counter
-
-    from ase.cluster import Octahedron
-    from pandas import DataFrame
-
-    result = defaultdict(dict)
-    for n in [8, 12, 16, 20, 25, 32]:
-        # [344, 1156, 2736, 5340, 10425, 21856]
-        obj = SysGraph.from_ase(Octahedron("Au", n))
-        result[n]["natoms"] = len(obj.numbers)
-        for mode in (
-            "ASE",
-            # "PyGData",
-            "IGraph",
-            # "RustworkX",
-            # "NetworkX",
-        ):
-            t0 = perf_counter()
-            for _ in range(10):
-                _obj = obj.convert_to(mode.lower())  # type: ignore
-                obj.convert_from(_obj, mode.lower())
-            result[n][f"{mode}(ms)"] = (perf_counter() - t0) * 1000 / 10
-    df = DataFrame(result).T
-    df["natoms"] = df["natoms"].astype(int)
-    print("\n", df)
-    ###########################################################################
-    #  "Only To"  ASE(ms)  PyGData(ms)  IGraph(ms)  RustworkX(ms)  NetworkX(ms)
-    # 8      344  0.05555      0.21208     3.69529        5.84161      10.37565
-    # 12    1156  0.08168      0.28180     5.46619       15.39528      30.21391
-    # 16    2736  0.15297      0.57349    10.00264       29.72876      68.21798
-    # 20    5340  0.27284      0.92302    15.50519       53.65532     126.72180
-    # 25   10425  0.52049      1.56988    30.62596      127.98179     293.56670
-    # 32   21856  1.07051      3.15097    61.55693      217.29759     534.46987
-    #  ms/natoms  0.00007      0.00026     0.00463        0.01224       0.02626
-    #  natoms/ms    13697         3900         215             81            40
-    ###########################################################################
-    #  "From/To"  ASE(ms)  PyGData(ms)  IGraph(ms)  RustworkX(ms)  NetworkX(ms)
-    # 8      344  0.21315      0.39355     8.11748       13.46136      17.93142
-    # 12    1156  0.19550      0.46889    19.78003       35.43563      55.59955
-    # 16    2736  0.20679      0.63878    42.61782       75.81725     126.79931
-    # 20    5340  0.21546      0.97900    80.73528      244.69746     313.01750
-    # 25   10425  0.24309      1.57129   172.54592      287.59963     524.07426
-    # 32   21856  0.32291      3.65045   339.27791      601.12843    1182.83410
-    #  ms/natoms  0.00016      0.00038     0.01725        0.03307       0.05157
-    #  natoms/ms     6364         2626          58             30            19
-    ###########################################################################
+        return (*tuple(super().SUPPORTED_CONVERT_FORMATS()), "ase", "igraph")

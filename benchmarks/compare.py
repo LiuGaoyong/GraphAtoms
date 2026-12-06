@@ -95,7 +95,7 @@ def _run(src: str, out: str, large: bool) -> None:
     subprocess.run(cmd, env=env, check=True)
 
 
-def main() -> int:  # noqa: D103
+def main() -> int:
     parser = argparse.ArgumentParser(description="Compare two source trees")
     parser.add_argument("trees", nargs="*", help="two src directories")
     parser.add_argument("--large", action="store_true")

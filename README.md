@@ -227,7 +227,9 @@ from pathlib import Path
 from graphatoms.system import SysGraph
 from graphatoms.system.database import get_db
 
-db = get_db(format="hdf5", path=Path("systems.h5"))
+db = get_db(
+    format="hdf5", path=Path("systems.h5")
+)  # pip install graphatoms[hdf5]
 db.add(SysGraph.from_ase(atoms, parse_bonds={"method": "raw"}))
 
 for key in db:
@@ -310,7 +312,7 @@ coefficient and ideal-gas thermodynamics. All of them accept
 Runtime dependencies:
 
 - Python >= 3.12
-- ase
+- ase >= 3.28
 - arrayff >= 0.0.1
 - pymatgen > 2023.6
 - rdkit >= 2025
@@ -318,15 +320,13 @@ Runtime dependencies:
 - scipy >= 1.10
 - array-api-compat >= 1.10
 - array-api-extra >= 0.11
-- pyarrow
-- pandas
+- pyarrow >= 21
+- pandas >= 2
 - igraph >= 0.11
-- h5py >= 3.16
 - numpydantic
 - pydantic >= 2.10
 - annotated-types
 - joblib
-- hydra-core >= 1.1
 - omegaconf >= 2.1
 - pyyaml >= 6.0
 - tomli-w
@@ -342,6 +342,8 @@ Optional extras:
 | `networkx`  | networkx        | `backend="networkx"` subgraph matching     |
 | `nauty`     | pynauty         | `get_canonical_key("nauty")` (no Windows build) |
 | `acat`      | acat            | `find_sites_acat`                          |
+| `hdf5`      | h5py            | `get_db(format="hdf5")` / `AseH5DB`        |
+| `hydra`     | hydra-core      | `parse_bonds={"method": "pymatgen", ...}` |
 | `all`       | all of the above |                                           |
 
 ## Development

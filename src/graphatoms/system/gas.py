@@ -143,7 +143,7 @@ class Gas(System):
 
     @cached_property
     def geometry_type(self) -> IDEAL_GAS_GEOMETRY_OPTIONS:
-        """ "monatomic", "linear" or "nonlinear", independent of atom order."""
+        """Return "monatomic", "linear" or "nonlinear", independent of order."""
         if self.natoms == 1:
             return "monatomic"
         centered = self.positions - self.positions.mean(axis=0)

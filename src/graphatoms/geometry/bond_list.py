@@ -77,7 +77,7 @@ def bond_list(
         )
         deq = COV_R[atoms.numbers[i]] + COV_R[atoms.numbers[j]]
         deq = deq * multiply_factor + plus_factor
-        mask = np.logical_and(1e-3 < d, d < deq)
+        mask = np.logical_and(d > 1e-3, d < deq)
         edges = np.column_stack([i[mask], j[mask]])
     elif method == "pymatgen":
         nn = str(cfg.get("_target_", "")).split(".")[-1]

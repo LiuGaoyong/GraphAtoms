@@ -79,13 +79,18 @@ def _canonicalize_pair(pair: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
 
 
 class BondGraph(Matter, OurFrozenModel):
+    """Atoms plus an undirected bond list and optional coordination."""
+
     coordination: Annotated[NDArray, numpy_validator("uint8")] | None = None
     pair: Annotated[NDArray, numpy_validator("int32", (-1, 2))] | None = None
 
     @pydantic.model_validator(mode="after")
     def __check_atoms_and_bonds(self) -> Self:
-        if self.coordination is not None:
-            assert len(self.coordination) == self.natoms, (
+        if (
+            self.coordination is not None
+            and len(self.coordination) != self.natoms
+        ):
+            raise ValueError(
                 "Invalid shape for `coordination`: Len(coordination)="
                 f"{len(self.coordination)} but natoms={self.natoms}."
             )
@@ -98,32 +103,39 @@ class BondGraph(Matter, OurFrozenModel):
                 object.__setattr__(self, "pair", normalized)
                 self._after_pair_canonicalized(take)
         if self.nbonds != 0:
-            assert isinstance(self.pair, np.ndarray), (
+            assert isinstance(self.pair, np.ndarray), (  # noqa: S101 - type narrowing
                 "The `pair` should be a numpy array if nbonds > 0."
             )
-            assert self.pair.ndim == 2 and self.pair.shape[1] == 2, (
-                "The `pair` should be a 2D array with shape (nbonds, 2)."
-                f"But we got {self.pair.shape} instead."
-            )
+            if self.pair.ndim != 2 or self.pair.shape[1] != 2:
+                raise ValueError(
+                    "The `pair` should be a 2D array with shape (nbonds, 2)."
+                    f" But we got {self.pair.shape} instead."
+                )
+            if self.pair.min() < 0 or self.pair.max() >= self.natoms:
+                raise ValueError(
+                    "The `pair` holds atom indices outside "
+                    f"[0, {self.natoms}): min={self.pair.min()}, "
+                    f"max={self.pair.max()}."
+                )
             if np.any(self.pair[:, 0] == self.pair[:, 1]):
                 raise ValueError(
                     "The `pair` should not contain self-loop bonds. It "
                     "is typically caused by the structure is periodic "
                     "and contains too less atoms (bulk? surface? etc). "
                 )
-            for k in BondGraph.__pydantic_fields__.keys():
-                if k in Matter.__pydantic_fields__.keys():
-                    continue
-                elif k == "coordination":
+            for k in BondGraph.__pydantic_fields__:
+                if k in Matter.__pydantic_fields__ or k == "coordination":
                     continue
                 else:
                     v = getattr(self, k, None)
-                    if v is not None:
-                        assert v.shape[0] == self.nbonds, (
+                    if v is not None and v.shape[0] != self.nbonds:
+                        raise ValueError(
                             f"Invalid shape for `{k}`: Len({k})="
                             f"{len(v)} but nbonds={self.nbonds}."
                         )
-            assert self.__IGRAPH.is_simple(), "The graph should be simple."
+            # `_canonicalize_pair` leaves unique (min, max) rows and
+            # self-loops are rejected above, so the graph is simple without
+            # building an igraph object here.
         return self
 
     def _after_pair_canonicalized(self, take: np.ndarray) -> None:
@@ -181,7 +193,7 @@ class BondGraph(Matter, OurFrozenModel):
         edges = np.column_stack([self.source, self.target])
         g = IGraph(n=self.natoms, edges=edges, directed=True)
         # use directed graph for compatibility of full neighbor list
-        assert not g.has_multiple(), "This graph has multiple edges."
+        assert not g.has_multiple(), "This graph has multiple edges."  # noqa: S101 - internal invariant
         return g.as_undirected()  # make sure it is undirected
 
     @cached_property
@@ -275,7 +287,7 @@ class BondGraph(Matter, OurFrozenModel):
         *,
         backend: Backend = "igraph",
         induced: bool = True,
-    ) -> int | None | np.ndarray:
+    ) -> int | np.ndarray | None:
         """Match two pattern by subisomorphisms algorithm.
 
         Args:
@@ -299,12 +311,12 @@ class BondGraph(Matter, OurFrozenModel):
                     If matched, a (N_match, N_pattern)
                     shape numpy.ndarray will be outputed.
         """
-        assert not self.check_induced_graph(), (
-            "Only non-CN instance of BondGraph can call this method."
-        )
-        assert pattern.check_induced_graph(), (
-            "Only has-CN instance can be set as pattern."
-        )
+        if self.check_induced_graph():
+            raise ValueError(
+                "Only non-CN instance of BondGraph can call this method."
+            )
+        if not pattern.check_induced_graph():
+            raise ValueError("Only has-CN instance can be set as pattern.")
         return match(
             pattern=pattern,
             pattern4match=self,
@@ -421,10 +433,16 @@ class BondGraph(Matter, OurFrozenModel):
             list[np.ndarray]: A list of unique index arrays, one for each
                 connected component, sorted from largest to smallest.
         """
-        labels = self.__get_connected_components[1]
+        labels = np.asarray(self.__get_connected_components[1])
         n: int = self.connected_components_number
-        result = [np.unique(np.where(labels == i)) for i in range(n)]
-        return sorted(result, reverse=True, key=lambda x: len(x))
+        # One stable sort instead of one `labels == i` scan per component:
+        # members of each component stay in ascending index order.
+        order = np.argsort(labels, kind="stable")
+        bounds = np.cumsum(np.bincount(labels, minlength=n))[:-1]
+        result = np.split(order, bounds)
+        # Same tie-breaking as before: `sorted` is stable, so equal-sized
+        # components keep their label order.
+        return sorted(result, reverse=True, key=len)
 
     @cached_property
     def connected_components_biggest(self) -> np.ndarray:
@@ -466,7 +484,7 @@ class BondGraph(Matter, OurFrozenModel):
         if atomcolor is None:
             atomcolor = self.numbers
         igcolor = np.asarray(atomcolor, dtype=str)
-        assert len(igcolor) == self.natoms
+        assert len(igcolor) == self.natoms  # noqa: S101 - internal invariant
         if distance is None:
             # Python `sorted` on str orders by code point, like `np.sort` on
             # a numpy str array, so the labels match the per-atom version.
@@ -491,7 +509,7 @@ class BondGraph(Matter, OurFrozenModel):
         quantized = np.round(
             np.asarray(distance, dtype="float64"), distance_digits
         )
-        assert len(quantized) == self.nbonds, (
+        assert len(quantized) == self.nbonds, (  # noqa: S101 - internal invariant
             f"The `distance` should have {self.nbonds} values, "
             f"but {len(quantized)} got."
         )
@@ -695,11 +713,13 @@ def chordless_cycles(
     else:
         batch = _batch
     batch = np.asarray(batch, dtype=int)
-    assert np.all(np.isin(batch, _batch))
-    assert max_ncore in (3, 4, 5, 6), (
-        f"Invalid max_ncore value: {max_ncore}."
-        " Only 3, 4, 5 and 6 are supported here."
-    )
+    if not np.all(np.isin(batch, _batch)):
+        raise ValueError("`batch` contains invalid atom indices.")
+    if max_ncore not in (3, 4, 5, 6):
+        raise ValueError(
+            f"Invalid max_ncore value: {max_ncore}."
+            " Only 3, 4, 5 and 6 are supported here."
+        )
     nbr = igraph.neighborhood(batch, order=batch_nbr_order, mindist=0)
     if len(nbr) == 0:
         # Same error as the former `reduce(np.append, nbr)` on no batch atoms.
@@ -746,7 +766,8 @@ def _subgraph_edges(
     if active.dtype in (bool, np.bool_):
         active = np.arange(n)[active]
     active = np.asarray(active, dtype=int)
-    assert np.all(np.isin(active, np.arange(n)))
+    if not np.all(np.isin(active, np.arange(n))):
+        raise ValueError("`active` contains invalid atom indices.")
     active_bonds = igraph.es.select(_within=active)
     return igraph.subgraph_edges(active_bonds, delete_vertices=False)
 
@@ -796,7 +817,7 @@ def match(
     *,
     backend: Backend = "igraph",
     induced: bool = True,
-) -> int | None | np.ndarray:
+) -> int | np.ndarray | None:
     """Match two pattern by subisomorphisms algorithm.
 
     Args:
@@ -869,7 +890,8 @@ def matchmode2nmatch(matchmode: np.ndarray) -> int:
         return max([len(np.unique(row)) for row in u.T])
 
     """
-    assert matchmode.ndim == 2, "matchmode must be 2D."
+    if matchmode.ndim != 2:
+        raise ValueError("matchmode must be 2D.")
     if matchmode.size == 0:
         return 0
     s = np.sort(matchmode, axis=1)
@@ -891,7 +913,7 @@ def canonical_key(g: IGraph, colors: list[int] | np.ndarray) -> str:
 def canonical_key_nauty(
     n: int, pair: np.ndarray, colors: list[int] | np.ndarray
 ) -> str:
-    """nauty canonical key of a vertex-coloured graph (needs ``pynauty``).
+    """Nauty canonical key of a vertex-coloured graph (needs ``pynauty``).
 
     The vertex colouring is passed to nauty as an ordered partition sorted by
     colour value, so equal colourings give equal keys.  The digest uses the

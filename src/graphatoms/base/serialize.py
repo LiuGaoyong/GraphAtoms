@@ -1,4 +1,4 @@
-# ruff: noqa: D100 D102 E501
+# ruff: noqa: E501
 import json
 import tomllib
 from collections.abc import Mapping, Sequence
@@ -53,14 +53,9 @@ class PydanticConvertFactoryMixin(pydantic.BaseModel):
                     if np.isscalar(v1):
                         pass
                     elif isinstance(v1, list | tuple):
-                        assert isinstance(
+                        assert isinstance(  # noqa: S101 - type narrowing
                             np.asarray(list(v1)).flat[0], np.str_
                         ), "Only list[str] is supported."
-                    else:
-                        assert isinstance(v1, np.ndarray) or (
-                            "Only numpy array or scalar is supported. "
-                            f"But got `{type(v0)}` for {k}."
-                        )
             if numpy_convert_to_list:
                 for k, v in result.items():
                     if isinstance(v, np.ndarray):
@@ -68,12 +63,12 @@ class PydanticConvertFactoryMixin(pydantic.BaseModel):
         else:
             jsonstr: str = self.to_str(**kwargs)
             result: dict[str, Any] = json.loads(jsonstr)
-            assert isinstance(result, dict), "Only dict is supported."
+            assert isinstance(result, dict), "Only dict is supported."  # noqa: S101 - type narrowing
             for k, v in result.items():
                 if isinstance(v, str | float | int | bool):
                     pass
                 elif isinstance(v, list | tuple):
-                    assert k == "hashes", "Only hashes is supported."
+                    assert k == "hashes", "Only hashes is supported."  # noqa: S101 - internal invariant
                     result[k] = str(v)
                 else:
                     raise ValueError(
@@ -148,14 +143,15 @@ class PydanticConvertFactoryMixin(pydantic.BaseModel):
     def SUPPORTED_CONVERT_FORMATS(cls) -> Sequence[str]:
         fmts = bytesutils.SUPPORTED_COMPRESS_FORMATS
         result = tuple(f"bytes-{i}" for i in fmts)
-        return result + ("bytes", "str", "dict")
+        return (*result, "bytes", "str", "dict")
 
     @pydantic.validate_call
     def convert_to(self, format="bytes", **kw) -> Any:
-        assert format in self.SUPPORTED_CONVERT_FORMATS(), (
-            f"Invalid format: {format}. Only "
-            f"{self.SUPPORTED_CONVERT_FORMATS()} are available."
-        )
+        if format not in self.SUPPORTED_CONVERT_FORMATS():
+            raise ValueError(
+                f"Invalid format: {format}. Only "
+                f"{self.SUPPORTED_CONVERT_FORMATS()} are available."
+            )
         if format.startswith("bytes"):
             if format == "bytes":
                 kw["compressformat"] = None
@@ -166,10 +162,11 @@ class PydanticConvertFactoryMixin(pydantic.BaseModel):
     @classmethod
     @pydantic.validate_call
     def convert_from(cls, data: Any, format="bytes", **kw) -> Self:
-        assert format in cls.SUPPORTED_CONVERT_FORMATS(), (
-            f"Invalid format: {format}. Only "
-            f"{cls.SUPPORTED_CONVERT_FORMATS()} are available."
-        )
+        if format not in cls.SUPPORTED_CONVERT_FORMATS():
+            raise ValueError(
+                f"Invalid format: {format}. Only "
+                f"{cls.SUPPORTED_CONVERT_FORMATS()} are available."
+            )
         if format.startswith("bytes"):
             if format == "bytes":
                 kw["compressformat"] = None
@@ -439,6 +436,8 @@ class __Pickle(PydanticConvertFactoryMixin):
 
 
 class PydanticIoFactoryMixin(__Json, __Toml, __Yaml, __Npz, __Pickle):
+    """Read and write models as json, toml, yaml, npz or pickle files."""
+
     @classmethod
     def SUPPORTED_IO_FORMATS(cls) -> Sequence[str]:
         return ("json", "toml", "yaml", "yml", "npz", "pickle", "pkl")
@@ -447,10 +446,11 @@ class PydanticIoFactoryMixin(__Json, __Toml, __Yaml, __Npz, __Pickle):
     @pydantic.validate_call
     def __get_format(cls, fname: pydantic.FilePath | pydantic.NewPath) -> str:
         format: str = fname.name.split(".")[-1].lower()
-        assert format in cls.SUPPORTED_IO_FORMATS(), (
-            f"Invalid format: {format}. Only "
-            f"{cls.SUPPORTED_IO_FORMATS()} are available."
-        )
+        if format not in cls.SUPPORTED_IO_FORMATS():
+            raise ValueError(
+                f"Invalid format: {format}. Only "
+                f"{cls.SUPPORTED_IO_FORMATS()} are available."
+            )
         if format in ("yml", "yaml"):
             format = "yaml"
         elif format == "json":
@@ -494,6 +494,7 @@ class PydanticIoFactoryMixin(__Json, __Toml, __Yaml, __Npz, __Pickle):
             allow_pickle: Pickle files can run arbitrary code when loaded, so
                 ``.pkl``/``.pickle`` files are refused unless this is True.
                 Only enable it for files you created or trust.
+            **kwargs: Passed to the format-specific ``read_<format>``.
         """
         format = cls.__get_format(fname)
         if format == "pickle" and not allow_pickle:

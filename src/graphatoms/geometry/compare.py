@@ -18,7 +18,7 @@ from typing import Protocol
 import numpy as np
 from ase import Atoms
 
-__all__ = ["ase_equivalent", "as_atoms", "pymatgen_equivalent"]
+__all__ = ["as_atoms", "ase_equivalent", "pymatgen_equivalent"]
 
 
 class _HasAse(Protocol):
@@ -67,7 +67,8 @@ def ase_equivalent(
     """Whether two periodic structures are symmetry equivalent (ASE).
 
     Args:
-        a, b: Structures to compare; both need a periodic cell.
+        a: First structure; needs a periodic cell.
+        b: Second structure; needs a periodic cell.
         angle_tol: Cell angle tolerance in degrees.
         ltol: Relative cell length tolerance.
         stol: Site tolerance, relative to the average atomic distance.

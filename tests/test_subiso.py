@@ -152,7 +152,7 @@ def test_molecules_agree() -> None:
 
 
 def test_cn_colour_separates_surface_sites(systems) -> None:
-    system, sub = systems["Pt-octa-vertex"]
+    system, _sub = systems["Pt-octa-vertex"]
     vertex = int(np.argmin(system.CN))
     pattern = Cluster.select(
         system, sub_idxs=np.array([vertex]), movefixtag=np.array([0])
@@ -162,7 +162,7 @@ def test_cn_colour_separates_surface_sites(systems) -> None:
         pattern, only_count=True, only_number_color=True
     )
     # Z+CN keeps only the atoms with the lowest CN; Z alone takes every Pt.
-    assert by_z_cn == int(np.sum(system.CN == system.CN.min()))
+    assert by_z_cn == int(np.sum(system.CN.min() == system.CN))
     assert by_z_cn < by_z == system.natoms
 
 

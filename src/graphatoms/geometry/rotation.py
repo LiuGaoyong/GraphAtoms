@@ -40,11 +40,8 @@ def rotate(
         center = points.mean(axis=0)
     else:
         center = np.asarray(center, dtype=float)
-    assert (
-        isinstance(center, np.ndarray)
-        and center.ndim == 1
-        and center.shape[0] == 3
-    ), "Center must be a 3D vector."
+    if center.ndim != 1 or center.shape[0] != 3:
+        raise ValueError("Center must be a 3D vector.")
 
     return rotation.apply(points - center) + center
 
@@ -88,7 +85,7 @@ def kabsch(
         raise ValueError("Arrays must be of 2D arrays.")
     if A.shape[-1] != 3 or B.shape[-1] != 3:
         raise ValueError("Array elements must be 3D vectors.")
-    assert isinstance(A, np.ndarray) and isinstance(B, np.ndarray)
+    assert isinstance(A, np.ndarray) and isinstance(B, np.ndarray)  # noqa: S101 - type narrowing
 
     # find mean/centroid
     centroid_A: np.ndarray = np.mean(A, axis=0)
@@ -97,8 +94,8 @@ def kabsch(
     # subtract mean
     # NOTE: doing A -= centroid_A will modifiy input!
     A, B = A - centroid_A, B - centroid_B
-    assert np.all(np.abs(np.mean(A, axis=0)) < 1e-5)
-    assert np.all(np.abs(np.mean(B, axis=0)) < 1e-5)
+    assert np.all(np.abs(np.mean(A, axis=0)) < 1e-5)  # noqa: S101 - internal invariant
+    assert np.all(np.abs(np.mean(B, axis=0)) < 1e-5)  # noqa: S101 - internal invariant
 
     with catch_warnings():
         filterwarnings("ignore", category=UserWarning)

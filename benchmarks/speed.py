@@ -9,7 +9,7 @@ from graphatoms.system import System
 
 
 @pytest.mark.parametrize("n", range(3, 20))
-def test_speed(n: int) -> None:  # noqa: D103
+def test_speed(n: int) -> None:
     print()
     start = perf_counter()
     a = Octahedron("Cu", n)
@@ -22,7 +22,6 @@ def test_speed(n: int) -> None:  # noqa: D103
     with TemporaryDirectory() as tmpdir:
         for fmt in ("npz", "pickle"):
             fname = Path(tmpdir) / f"test.{fmt}"
-            sys.to_dict
             sys.write(fname, exclude_bond_attibutes=True)
             print(
                 f"Write {fmt} file {fname} with size "  #

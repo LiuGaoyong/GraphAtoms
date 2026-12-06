@@ -38,13 +38,15 @@ def get_sdf_str(
     source = np.asarray(source, dtype=int)
     target = np.asarray(target, dtype=int)
     numbers = np.asarray(numbers, dtype=int)
-    assert numbers.ndim == source.ndim == target.ndim == 1
-    assert source.shape[0] == target.shape[0]
+    if not numbers.ndim == source.ndim == target.ndim == 1:
+        raise ValueError("numbers, source and target must be 1D arrays.")
+    if source.shape[0] != target.shape[0]:
+        raise ValueError("source and target must have the same length.")
     if order is None:
         order = np.zeros_like(source)
     else:
         order = np.vectorize(_handle_with_bond_order)(order)
-    assert isinstance(order, np.ndarray), (type(order), order)
+    assert isinstance(order, np.ndarray), (type(order), order)  # noqa: S101 - type narrowing
     n_atoms = numbers.shape[0]
     _bonds = np.sort(np.column_stack([source, target]), axis=1)
     _idx = _bonds[:, 0] * n_atoms + _bonds[:, 1]
@@ -53,7 +55,11 @@ def get_sdf_str(
     target = target[i]
     order = order[i]
     n_bonds = source.shape[0]
-    assert all(i != 0 for i in (n_atoms, n_bonds)), (n_atoms, n_bonds)
+    if n_atoms == 0 or n_bonds == 0:
+        raise ValueError(
+            f"Need at least one atom and one bond, got {n_atoms} atoms "
+            f"and {n_bonds} bonds."
+        )
     na, nb = np.array(np.log10([n_atoms, n_bonds]) + 1, dtype=int)
     if geometry is None:
         geometry = np.random.rand(n_atoms, 3)
@@ -220,7 +226,10 @@ def get_rdmol(
                 order=order,
             )
     else:
-        assert isinstance(geometry, np.ndarray), (type(geometry), geometry)
+        if not isinstance(geometry, np.ndarray):
+            raise ValueError(
+                "geometry must be given when source or target is None."
+            )
         return _get_rdmol_without_bonds(
             numbers=numbers,
             geometry=geometry,
@@ -276,9 +285,10 @@ def get_smiles(
                 order=order,
             )
     else:
-        assert geometry is not None, (
-            "Geomtry cannot be None when source or target is None."
-        )
+        if geometry is None:
+            raise ValueError(
+                "geometry must be given when source or target is None."
+            )
         rdmol = _get_rdmol_without_bonds(
             numbers=numbers,
             geometry=geometry,
@@ -332,47 +342,3 @@ def get_atomic_sasa(rdmol: RDMol) -> list[float]:
     rdmol = rdmol.__copy__()  # copy the rdmol object
     rdFreeSASA.CalcSASA(rdmol, rdFreeSASA.classifyAtoms(rdmol))
     return [float(a.GetProp("SASA")) for a in rdmol.GetAtoms()]
-
-
-#######################################################################
-#                                   Test
-#######################################################################
-
-
-def test_get_adjacency() -> None:  # noqa: D103
-    print("CO2", _get_adjacency(smiles2rdmol("O=C=O")))
-    print("H2O", _get_adjacency(smiles2rdmol("O")))
-    print("C6H6", _get_adjacency(smiles2rdmol("c1ccccc1")))
-
-
-def test_get_smiles() -> None:  # noqa: D103
-    for bonds in [
-        [(0, 2), (0, 1)],
-        [(0, 2), (1, 0)],
-        [(0, 2), (1, 0), (0, 1)],
-    ]:
-        numbers = np.array([8, 1, 1])
-        source = np.array([i[0] for i in bonds])
-        target = np.array([i[1] for i in bonds])
-        order = np.ones(len(bonds)) * 1.0
-        result = get_smiles(
-            numbers=numbers, source=source, target=target, order=order
-        )
-        print(result)
-        assert result == Chem.CanonSmiles("[H]-O-[H]")
-
-
-def test_smiles_benzene():  # noqa: D103
-    numbers = np.array([6, 6, 6, 6, 6, 6, 1, 1, 1, 1, 1, 1])
-    source = np.array([0, 1, 2, 3, 4, 5, 0, 1, 2, 3, 4, 5])
-    target = np.array([1, 2, 3, 4, 5, 0, 6, 7, 8, 9, 10, 11])
-    order = np.ones_like(source) * 1.5001
-    smi = get_smiles(
-        numbers=numbers,
-        order=order,
-        source=source,
-        target=target,
-    )
-    assert smi == Chem.CanonSmiles("c1ccccc1")
-    rdmol = smiles2rdmol(smi)
-    print(rdmol2ase(rdmol))

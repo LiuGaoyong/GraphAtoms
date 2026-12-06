@@ -51,6 +51,7 @@ class Cluster(SysGraph):
         Args:
             system (System): the given system.
             core (np.ndarray): the core atoms' index of site.
+            *args: Ignored.
             method (str | Literal["hop", "distance"], optional):
                 The select method. Defaults to "distance".
             max_moved_threshold (float | int, optional): Atoms within this
@@ -60,6 +61,7 @@ class Cluster(SysGraph):
                 distance/hop (and beyond ``max_moved_threshold``) are kept but
                 fixed. Defaults to 15.0 Angstrom for "distance" and 3 hops for
                 "hop".
+            **kwargs: Ignored.
 
         Note: (for move_fix_tag)
             if negative, then it is fixed atoms.
@@ -111,8 +113,8 @@ class Cluster(SysGraph):
         For `movefixtag`:
 
         Args:
-            sys (System): the given system.
-            hop (np.ndarray): the site hop infomation.
+            system (System): the given system.
+            core (np.ndarray): the core atoms' index of site.
             env_hop (int, optional): The environment hop layer
                 which is fixed atoms. Defaults to 1.
             max_moved_hop (int, optional): The maximum hop atoms which
@@ -120,8 +122,8 @@ class Cluster(SysGraph):
         """
         kidxs = cls.get_index(core, system.numbers.shape[0])
         hop: np.ndarray = system.get_hop_distance(kidxs)
-        assert len(hop) == system.natoms, "hop != natoms"
-        assert np.all(hop[kidxs] == 0), "hop[kidxs] != 0"
+        assert len(hop) == system.natoms, "hop != natoms"  # noqa: S101 - internal invariant
+        assert np.all(hop[kidxs] == 0), "hop[kidxs] != 0"  # noqa: S101 - internal invariant
         idxs = np.where(hop <= int(max_moved_hop + env_hop))[0]
         hop = hop[idxs].astype(int)
         tag = np.where(hop > max_moved_hop, -hop, hop)
@@ -161,8 +163,8 @@ class Cluster(SysGraph):
         d2[i, j] = d
         d1 = np.min(d2, axis=0)
         d1[kidxs] = 0
-        assert d1.shape == (system.natoms,), "len(d1) != natoms"
-        assert np.allclose(d1[kidxs], 0), "d1[kidxs] != 0"
+        assert d1.shape == (system.natoms,), "len(d1) != natoms"  # noqa: S101 - internal invariant
+        assert np.allclose(d1[kidxs], 0), "d1[kidxs] != 0"  # noqa: S101 - internal invariant
         idxs = np.unique(np.where(d1 <= float(env_distance)))
         hop = np.round(d1[idxs]).astype(int)
         tag = np.where(d1[idxs] > max_moved_distance, -hop, hop)
@@ -212,7 +214,11 @@ class Cluster(SysGraph):
             dct = dct | dct_eng  # type: ignore
 
         if movefixtag is not None:
-            assert len(movefixtag) == len(idxs), "Invalid movefixtag."
+            if len(movefixtag) != len(idxs):
+                raise ValueError(
+                    f"Invalid movefixtag: got {len(movefixtag)} values for "
+                    f"{len(idxs)} selected atoms."
+                )
             is_core: np.ndarray = movefixtag == 0
             is_fix: np.ndarray = movefixtag < 0
             if "is_fix" in dct:

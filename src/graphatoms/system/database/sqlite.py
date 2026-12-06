@@ -131,6 +131,6 @@ class AseSqliteDB(DatabaseABC):
                     if v is not None
                 }
                 db.write(row, data=data, key_value_pairs=kv)
-            assert db.connection is not None
+            assert db.connection is not None  # noqa: S101 - type narrowing
             db.connection.commit()
         self.__keys.update(key for key, _ in items)

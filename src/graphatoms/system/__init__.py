@@ -16,8 +16,8 @@ from graphatoms.system.graph import SysGraph
 from graphatoms.system.system import System
 
 __all__ = [
-    "Box",
     "BondGraph",
+    "Box",
     "Cluster",
     "Energetics",
     "Gas",

@@ -29,6 +29,8 @@ __all__ = ["Box", "Energetics", "Structure"]
 
 
 class Box(OurFrozenModel):
+    """Simulation cell and periodic boundary flags."""
+
     cell: Annotated[NDArray, numpy_validator(float, (3, 3))] | None = None
     pbc: Annotated[NDArray, numpy_validator(bool, (3,))] | None = None
 
@@ -185,11 +187,11 @@ class Energetics(OurFrozenModel):
         """
         if self.natoms <= 1:
             return True  # A single atom must be a minima.
-        elif self.energy is None:
-            return False
-        elif self.fmax is None:
-            return False
-        elif self.fmax > abs(float(fmax)):
+        elif (
+            self.energy is None
+            or self.fmax is None
+            or self.fmax > abs(float(fmax))
+        ):
             return False
         elif only_force:
             return True
@@ -217,13 +219,12 @@ class Energetics(OurFrozenModel):
         """
         if self.natoms <= 1:
             return False  # A single atom cannot be a transition state.
-        elif self.energy is None:
-            return False
-        elif self.fmax is None:
-            return False
-        elif self.fmax > abs(float(fmax)):
-            return False
-        elif self.frequencies is None:
+        elif (
+            self.energy is None
+            or self.fmax is None
+            or self.fmax > abs(float(fmax))
+            or self.frequencies is None
+        ):
             return False
         else:
             return self._check_freqs(self.frequencies, fqmin)
@@ -415,6 +416,8 @@ class Matter(OurFrozenModel):
 
 
 class Structure(Matter, Box, Energetics):
+    """Atoms with positions, an optional cell and energetics."""
+
     positions: Annotated[NDArray, numpy_validator(float, (-1, 3))]
 
     @model_validator(mode="after")
@@ -455,7 +458,7 @@ class Structure(Matter, Box, Energetics):
     @classmethod
     def SUPPORTED_CONVERT_FORMATS(cls) -> Sequence[str]:
         result = super().SUPPORTED_CONVERT_FORMATS()
-        return tuple(result) + ("ase", "pymatgen")
+        return (*tuple(result), "ase", "pymatgen")
 
     @staticmethod
     def _ase2dct(atoms: Atoms, **kw) -> dict[str, Any]:
@@ -538,6 +541,7 @@ class Structure(Matter, Box, Energetics):
             exclude_energetics: Energy, forces and frequencies describe the
                 old geometry, so they are dropped by default (same as
                 ``SysGraph.update_geometry``). Pass False to keep them.
+            **kwargs: Ignored; accepted so subclasses can share the call.
         """
         pos = np.asarray(new_positions, dtype=float).reshape(self.natoms, 3)
         update: dict[str, Any] = {"positions": pos}

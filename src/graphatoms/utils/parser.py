@@ -1,7 +1,6 @@
 import warnings
 from typing import Any
 
-from hydra.utils import instantiate
 from omegaconf import DictConfig, OmegaConf
 
 
@@ -20,9 +19,20 @@ def hydra_parse(cfg: DictConfig, cls: type, debug: bool = False, **kw) -> Any:
     if debug:
         print("=" * 64, "\nCONFIG:")
         print(OmegaConf.to_yaml(cfg))
+    try:
+        from hydra.utils import instantiate
+    except ImportError as err:
+        raise ImportError(
+            "Building objects from a config needs hydra-core: "
+            "pip install graphatoms[hydra]"
+        ) from err
     syscfg = OmegaConf.to_container(cfg, resolve=True)
     with warnings.catch_warnings():
         warnings.filterwarnings("ignore", category=FutureWarning)
         datamodule = instantiate(syscfg, **kw)
-    assert isinstance(datamodule, cls)
+    if not isinstance(datamodule, cls):
+        raise TypeError(
+            f"The config built a {type(datamodule).__name__}, "
+            f"expected {cls.__name__}."
+        )
     return datamodule

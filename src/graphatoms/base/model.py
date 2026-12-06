@@ -1,4 +1,3 @@
-# ruff: noqa: D100 D102
 from abc import abstractmethod
 from collections.abc import Mapping, Sequence
 from functools import cached_property
@@ -128,9 +127,7 @@ class OurBaseModel(PydanticFactoryMixin, _IndexMaskMixin):
                     isinstance(v0, Real)
                     and isinstance(v1, Real)
                     and abs(v0 - v1) > 1e-9  # type: ignore
-                ):
-                    return False
-                elif v0 != v1:
+                ) or v0 != v1:
                     return False
                 else:
                     continue
@@ -142,8 +139,8 @@ class OurBaseModel(PydanticFactoryMixin, _IndexMaskMixin):
                 if not v0.__eq__(v1):
                     return False
             elif type0 is np.ndarray:
-                assert isinstance(v0, np.ndarray)
-                assert isinstance(v1, np.ndarray)
+                assert isinstance(v0, np.ndarray)  # noqa: S101 - type narrowing
+                assert isinstance(v1, np.ndarray)  # noqa: S101 - type narrowing
                 if v0.shape != v1.shape:
                     return False
                 if np.all(v0 == v1):

@@ -4,8 +4,8 @@ from graphatoms.arrayapi.compat import get_namespace
 from graphatoms.arrayapi.typing import Array, ArrayNamespace, LinalgNamespace
 
 __all__ = [
-    "get_namespace",
+    "Array",
     "ArrayNamespace",
     "LinalgNamespace",
-    "Array",
+    "get_namespace",
 ]

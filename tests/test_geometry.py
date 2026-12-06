@@ -6,7 +6,7 @@ from omegaconf import DictConfig, OmegaConf
 from graphatoms.geometry import bond_list, check_atom_is_inner
 
 
-def test_inner_octahedron() -> None:  # noqa: D103
+def test_inner_octahedron() -> None:
     atoms = Octahedron("Cu", 3, 1)
     m = bond_list(atoms)
     m = (m + m.T).tocsr()  # symmetric view: all neighbours of each atom
@@ -41,7 +41,7 @@ def test_inner_octahedron() -> None:  # noqa: D103
         ("pymatgen", "EconNN"),
     ],
 )
-def test_bond_list(method: str, name: str) -> None:  # noqa: D103
+def test_bond_list(method: str, name: str) -> None:
     if method == "pymatgen":
         cfg = {"_target_": f"pymatgen.core.local_env.{name:s}"}
     elif method == "raw":

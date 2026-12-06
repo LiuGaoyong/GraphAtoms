@@ -103,7 +103,7 @@ def _setup(name: str, inp: _Inputs) -> Callable[[], object]:
     raise ValueError(f"Unknown scenario: {name}")
 
 
-def main() -> None:  # noqa: D103
+def main() -> None:
     parser = argparse.ArgumentParser(description="GraphAtoms benchmark")
     parser.add_argument(
         "--sizes", type=int, nargs="+", default=sorted(SIZES), choices=SIZES

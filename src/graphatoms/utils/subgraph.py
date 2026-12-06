@@ -6,6 +6,7 @@ from graphatoms.arrayapi import Array, ArrayNamespace, get_namespace
 
 
 def maybe_num_nodes(edge_index: Array, num_nodes: int | None = None) -> int:
+    """Return ``num_nodes`` or infer it as ``max(edge_index) + 1``."""
     if num_nodes is not None:
         return num_nodes
     xp: ArrayNamespace = get_namespace(edge_index)
@@ -13,6 +14,7 @@ def maybe_num_nodes(edge_index: Array, num_nodes: int | None = None) -> int:
 
 
 def index_to_mask(index: Array, size: int) -> Array:
+    """Return a boolean mask of length ``size`` that is True at ``index``."""
     xp: ArrayNamespace = get_namespace(index)
     mask = xp.zeros((size,), dtype=bool)
     return xpx.at(mask, index).set(True)  # type: ignore
@@ -24,8 +26,8 @@ def map_index(
     max_index: int | Array | None = None,
     inclusive: bool = False,
 ) -> tuple[Array, Array | None]:
-    r"""Maps indices in :obj:`src` to the positional value of their
-    corresponding occurrence in :obj:`index`.
+    r"""Map indices in :obj:`src` to their position in :obj:`index`.
+
     Indices must be strictly non-negative.
 
     This implementation uses only Array API standard functions, making it
@@ -63,9 +65,9 @@ def map_index(
         max_val = xp.max(xp.stack([xp.max(src), xp.max(index)]))
         max_index = int(max_val)  # scalar integer
     else:
-        max_index = int(max_index)  # convert if it's a 0‑D array
+        max_index = int(max_index)  # convert if it's a 0-D array
 
-    # 3. Build lookup table via direct indexing (hash‑map style)
+    # 3. Build lookup table via direct indexing (hash-map style)
     assoc = xp.full((max_index + 1,), -1, dtype=src.dtype)
     assoc[index] = xp.arange(index.shape[0], dtype=src.dtype)  # type: ignore
 
@@ -96,8 +98,9 @@ def subgraph(
     return_edge_mask: bool = False,
     edge_layout: Literal["2xE", "Ex2"] | None = None,
 ) -> tuple[Array, Array | None, Array | None]:
-    r"""Returns the induced subgraph of :obj:`(edge_index, edge_attr)`
-    containing the nodes in :obj:`subset`.
+    r"""Return the induced subgraph of the nodes in :obj:`subset`.
+
+    The subgraph is taken from :obj:`(edge_index, edge_attr)`.
 
     Args:
         subset (LongTensor, BoolTensor or [int]): The nodes to keep.

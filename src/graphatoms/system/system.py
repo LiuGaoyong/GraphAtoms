@@ -8,10 +8,13 @@ from graphatoms.utils.bytestool import hash_string
 
 
 class System(SysGraph):
+    """A full system: a ``SysGraph`` without stored coordination."""
+
     @model_validator(mode="after")
     def __some_keys_should_be_none(self) -> Self:
         msg = "The `{:s}` should be None for " + f"{self.__class__.__name__}."
-        assert self.coordination is None, msg.format("coordination")
+        if self.coordination is not None:
+            raise ValueError(msg.format("coordination"))
         return self
 
     def get_site_core(
@@ -37,16 +40,20 @@ def analysis_site(
     max_ncore: int = 3,
 ) -> np.ndarray:
     """A helper function for analysis of `graphatoms.system.System`."""
-    assert sys.pair is not None, "Please run analysis first on the System."
-    assert sys.is_outer is not None, "Please run analysis first on the System."
-    assert 0 <= max_ncore <= 6, "max_ncore must be greater than or equal to 0."
+    if sys.pair is None or sys.is_outer is None:
+        raise ValueError("Please run analysis first on the System.")
+    if not 0 <= max_ncore <= 6:
+        raise ValueError(f"max_ncore must be in [0, 6], got {max_ncore}.")
     if active is None:
         active = sys.is_outer
     else:
         active0 = sys.is_outer
-        assert active.shape == active0.shape
+        if active.shape != active0.shape:
+            raise ValueError(
+                f"`active` has shape {active.shape}, expected {active0.shape}."
+            )
         active = active & active0
-    assert isinstance(active, np.ndarray)
+    assert isinstance(active, np.ndarray)  # noqa: S101 - type narrowing
     natoms = len(sys)
     is_active = np.asarray(active, dtype=bool)
     singles = np.flatnonzero(is_active)

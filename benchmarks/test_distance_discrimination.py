@@ -1,4 +1,3 @@
-# ruff: noqa: D100, D101, D102, D103, D104
 """Benchmark: how well the distance-aware keys tell similar structures apart?
 
 Variants compared:
@@ -165,7 +164,7 @@ def report_false_splits() -> None:
                 continue
             split = key(base, method, use) != key(jittered, method, use)
             shown = use if use is not None else 0
-            print(f"  {label:>10} {shown:6d} {str(split):>7}")
+            print(f"  {label:>10} {shown:6d} {split!s:>7}")
 
     print("\n   bin edge (digits=2 => grid 0.01 A), lengths 0.0002 A apart:")
     for value in (1.2349, 1.2351):

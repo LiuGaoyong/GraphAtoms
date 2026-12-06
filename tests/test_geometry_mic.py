@@ -19,12 +19,12 @@ from graphatoms.geometry import mic as this_geometry
 def test_array_api(test_arr: np.ndarray, function_name: str) -> None:
     lst: list[ArrayNamespace] = [np]  # type: ignore
     try:
-        import torch  # type: ignore  # noqa: F401
+        import torch  # type: ignore
     except ImportError:
         torch = None
     try:
-        import jax  # type: ignore  # noqa: F401
-        import jax.numpy as jnp  # type: ignore  # noqa: F401
+        import jax  # type: ignore
+        import jax.numpy as jnp  # type: ignore
     except ImportError:
         jnp, jax = None, None
     if jax is not None:

@@ -129,7 +129,7 @@ def _brute_force_pairs(
     rmax = 2 * COV_R[atoms.numbers].max() * multiply_factor + plus_factor
     i, j, d = neighbor_list("ijd", atoms, float(rmax) + 3.0)
     deq = COV_R[atoms.numbers[i]] + COV_R[atoms.numbers[j]]
-    ok = (1e-3 < d) & (d < deq * multiply_factor + plus_factor)
+    ok = (d > 1e-3) & (d < deq * multiply_factor + plus_factor)
     return {
         (int(a), int(b)) for a, b in zip(i[ok], j[ok], strict=True) if a < b
     }
@@ -180,7 +180,7 @@ def test_bond_list_large_multiply_factor_keeps_long_bonds(
 
 
 # --- canonical_key: sparse bitmap vs dense reference -------------------------
-def _canonical_key_dense(g, colors) -> str:  # noqa: ANN001
+def _canonical_key_dense(g, colors) -> str:
     """Former implementation with the dense n(n-1)/2 bitmap."""
     perm = np.asarray(g.canonical_permutation(color=colors))
     gc = g.permute_vertices(perm.tolist())

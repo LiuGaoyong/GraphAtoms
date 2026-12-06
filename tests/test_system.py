@@ -1,4 +1,3 @@
-# ruff: noqa: D100, D101, D102, D103, D104
 import random
 import warnings
 from pathlib import Path
@@ -208,7 +207,7 @@ class Test_Container:
                 v1, v2 = getattr(system, k), getattr(system, k)
                 if callable(v1):
                     continue
-                msg = f"{k:<35s}: {str(id(v1) == id(v2)):5s} {id(v1)}={id(v2)}"
+                msg = f"{k:<35s}: {id(v1) == id(v2)!s:5s} {id(v1)}={id(v2)}"
                 if np.isscalar(v1):
                     print(f"{msg} value={v1}")
                 else:
@@ -234,9 +233,9 @@ class Test_Container:
         assert matching.shape == (48, len(system))
         matching0 = np.asarray(
             [
-                np.vectorize(lambda x: np.argwhere(matched_indxs == x).item())(
-                    np.arange(len(clst))
-                )
+                np.vectorize(
+                    lambda x, m=matched_indxs: np.argwhere(m == x).item()
+                )(np.arange(len(clst)))
                 for matched_indxs in matching
             ]
         )

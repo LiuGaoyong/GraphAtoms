@@ -70,7 +70,7 @@ def check_atom_is_inner(  # noqa: D417
             shape=(p1.shape[0], p2.shape[0]),
             dtype=bool,
         )
-        assert mask.shape == (len(mesh), len(idxs_neighbor))
+        assert mask.shape == (len(mesh), len(idxs_neighbor))  # noqa: S101 - internal invariant
         mask_array = mask.sum(axis=1, dtype=bool)
         # set is_inner
         return bool(np.sum(mask_array) == len(mesh))
@@ -145,10 +145,7 @@ def check_atoms_is_inner(
             )
     else:
         periodic = np.asarray(pbc, dtype=bool).reshape(3) & nonzero
-    if periodic.any():
-        full = _complete_cell(cell_array, periodic)
-    else:
-        full = None
+    full = _complete_cell(cell_array, periodic) if periodic.any() else None
 
     # Directed neighbour pairs (i, j), j != i, one entry per distinct j,
     # grouped by i in ascending order.
@@ -219,10 +216,7 @@ def _complete_cell(cell: np.ndarray, periodic: np.ndarray) -> np.ndarray:
     basis = full[periodic]
     _, _, vt = np.linalg.svd(basis, full_matrices=True)
     complement = vt[len(basis) :]
-    k = 0
-    for row in np.flatnonzero(~periodic):
-        full[row] = complement[k]
-        k += 1
+    full[np.flatnonzero(~periodic)] = complement[: int((~periodic).sum())]
     return full
 
 
