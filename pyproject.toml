@@ -8,7 +8,7 @@ Repository = "https://github.com/LiuGaoyong/GraphAtoms"
 Issues = "https://github.com/LiuGaoyong/GraphAtoms/issues/"
 [project]
 name = "graphatoms"
-version = "3.1.1"
+version = "4.0.0"
 readme = "README.md"
 description = "The Chemical Core Class for Graph Theory Analysis."
 authors = [{ name = "LiuGaoyong", email = "liugaoyong_88@163.com" }]
@@ -29,7 +29,7 @@ classifiers = [
 ]
 dependencies = [
     "ase",
-    "arrayff>=0.0.1",
+    "arrayff>=0.2",
     "pymatgen>2023.6",
     "rdkit>=2025",
     "numpy>=2,<3",
@@ -144,7 +144,7 @@ benchmark = "pytest benchmarks"
 # Runtime dependencies (keep in sync with [project].dependencies).
 [tool.pixi.dependencies]
 python = ">=3.12"
-arrayff = ">=0.0.1"
+arrayff = ">=0.2"
 array-api-compat = ">=1.15.0"
 array-api-extra = ">=0.11.0"
 ase = ">=3.28.0"
