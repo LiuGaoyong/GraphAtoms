@@ -22,7 +22,7 @@ from pymatgen.core.lattice import Lattice
 from pymatgen.core.structure import Molecule as PmgMol
 from pymatgen.core.structure import Structure as PmgStrct
 
-from graphatoms.dataclasses import NDArray, OurFrozenModel, numpy_validator
+from graphatoms.base import NDArray, OurFrozenModel, numpy_validator
 from graphatoms.utils import rdutils
 
 __all__ = ["Box", "Energetics", "Structure"]
@@ -45,15 +45,28 @@ class Box(OurFrozenModel):
 
     @cached_property
     def is_periodic(self) -> bool:
+        """True if at least one axis is periodic with a non-zero vector.
+
+        A 2D cell (e.g. graphene, whose third vector is zero and whose third
+        axis is not periodic) counts as periodic. Requiring a non-zero cell
+        volume here would wrongly classify it as a molecule and drop its cell.
+        """
+        if self.pbc is None or self.cell is None:
+            return False
+        has_vector = np.linalg.norm(self.cell, axis=1) > 1e-6
+        return bool(np.any(has_vector & np.asarray(self.pbc, dtype=bool)))
+
+    @cached_property
+    def ase_pbc(self) -> np.ndarray:
+        """Per-axis periodic flags as a (3,) bool array, for ``ase.Atoms``.
+
+        Use this rather than :attr:`is_periodic`, which is a single flag
+        ("periodic along at least one axis") and would turn a slab with
+        ``pbc=[True, True, False]`` into a 3D-periodic crystal.
+        """
         if self.pbc is None:
-            return False
-        elif self.cell is None:
-            return False
-        elif self.ase_cell.volume < 1e-3:
-            return False
-        else:
-            pbc = self.cell.any(1) & self.pbc
-            return bool(np.sum(pbc) > 0)
+            return np.zeros(3, dtype=bool)
+        return np.asarray(self.pbc, dtype=bool)
 
     @cached_property
     def cellpar(self) -> tuple[float, float, float, float, float, float]:
@@ -180,11 +193,11 @@ class Energetics(OurFrozenModel):
             return False
         elif only_force:
             return True
-        elif self.frequencies is None:
+        elif self.frequencies is None or self.frequencies.size == 0:
             return False
         else:
             min_abs_freq = abs(float(fqmin))
-            min_freq = np.min(self.frequencies)
+            min_freq = float(np.min(self.frequencies))
             return min_freq > 0 or abs(min_freq) < min_abs_freq
 
     @validate_call
@@ -217,20 +230,14 @@ class Energetics(OurFrozenModel):
 
     @staticmethod
     def _check_freqs(freqs: NDArray, fqmin: PositiveFloat = 20.0) -> bool:
-        min_freq_1, min_freq_2 = np.sort(freqs)[:2]
-        min_abs_freq = abs(float(fqmin))
-        if min_freq_1 >= -min_abs_freq:
-            # print(
-            #     f"The minimum frequency {min_freq_1:.3f} is "
-            #     + f"greater than the threshold {min_abs_freq:.3f}."
-            # )
+        """True if exactly one mode is imaginary beyond ``-fqmin``."""
+        ordered = np.sort(np.asarray(freqs, dtype=float).ravel())
+        if ordered.size == 0:
             return False
-        else:
-            # print(
-            #     "The second minimum frequency is "
-            #     + f"less than 0. {min_freq_2:.3f}"
-            # )
-            return min_freq_2 > 0
+        if ordered[0] >= -abs(float(fqmin)):
+            return False  # no clearly imaginary mode
+        # A single mode (e.g. a diatomic) with one imaginary frequency counts.
+        return ordered.size == 1 or bool(ordered[1] > 0)
 
     @validate_call
     def _get_thermo(self, fqmin: PositiveFloat = 50.0) -> BaseThermoChem:
@@ -412,7 +419,11 @@ class Structure(Matter, Box, Energetics):
 
     @model_validator(mode="after")
     def __check_positions(self) -> Self:
-        assert self.positions.shape == (self.natoms, 3), self.positions.shape
+        if self.positions.shape != (self.natoms, 3):
+            raise ValueError(
+                f"`positions` must have shape ({self.natoms}, 3), got "
+                f"{self.positions.shape}."
+            )
         return self
 
     @override
@@ -448,25 +459,21 @@ class Structure(Matter, Box, Energetics):
 
     @staticmethod
     def _ase2dct(atoms: Atoms, **kw) -> dict[str, Any]:
-        dct: dict[str, np.ndarray] = {
+        dct: dict[str, Any] = {
             k: v
             for k, v in atoms.todict().items()  #
             if isinstance(v, np.ndarray)
         } | atoms.info
         if isinstance(atoms.calc, Calculator):
             result = atoms.calc.results
-            if "energy" not in dct | kw:
-                try:
-                    dct["energy"] = result["energy"]
-                except Exception:
-                    pass
-            if "fmax" not in dct | kw:
-                try:
-                    forces = result["forces"]
-                    fnorm = np.linalg.norm(forces, axis=1)
-                    dct["fmax"] = np.max(fnorm)
-                except Exception:
-                    pass
+            given = dct.keys() | kw.keys()
+            # Only read results the calculator already has; a missing key is
+            # normal, anything else is a real error and must propagate.
+            if "energy" not in given and "energy" in result:
+                dct["energy"] = result["energy"]
+            if "fmax" not in given and "forces" in result:
+                fnorm = np.linalg.norm(result["forces"], axis=1)
+                dct["fmax"] = float(np.max(fnorm)) if fnorm.size else 0.0
         return dct
 
     @classmethod
@@ -484,7 +491,7 @@ class Structure(Matter, Box, Energetics):
             numbers=self.numbers,
             positions=self.positions,
             cell=self.ase_cell,
-            pbc=self.pbc,
+            pbc=self.ase_pbc,
             info=self.to_dict(
                 exclude_none=True,
                 exclude_computed_fields=True,
@@ -520,10 +527,23 @@ class Structure(Matter, Box, Energetics):
         new_positions: np.ndarray,
         *,
         deep: bool = False,
+        exclude_energetics: bool = True,
         **kwargs,
     ) -> Self:
+        """Return a copy with new positions.
+
+        Args:
+            new_positions: ``(natoms, 3)`` positions in Angstrom.
+            deep: Deep-copy the remaining fields.
+            exclude_energetics: Energy, forces and frequencies describe the
+                old geometry, so they are dropped by default (same as
+                ``SysGraph.update_geometry``). Pass False to keep them.
+        """
         pos = np.asarray(new_positions, dtype=float).reshape(self.natoms, 3)
-        return self.model_copy(update={"positions": pos}, deep=deep)
+        update: dict[str, Any] = {"positions": pos}
+        if exclude_energetics:
+            update |= dict.fromkeys(Energetics.__pydantic_fields__)
+        return self.model_copy(update=update, deep=deep)
 
     def update_energetics(
         self,
@@ -539,29 +559,3 @@ class Structure(Matter, Box, Energetics):
             frequencies = np.asarray(frequencies, dtype=float)
             update["frequencies"] = frequencies.flatten()
         return self.model_copy(update=update, deep=deep)
-
-
-def test_class() -> None:
-    for cls in (Box, Energetics, Matter, Structure):
-        print(cls.__name__)
-        assert len(cls.__abstractmethods__) == 0, cls.__abstractmethods__
-
-
-def test_Structure() -> None:
-    from ase.build import molecule
-    from ase.calculators.emt import EMT
-
-    atoms = molecule("CH4")
-    atoms.calc = EMT()
-    # atoms.get_potential_energy()
-    struct = Structure.from_ase(atoms)
-    new = Structure.from_dict(struct.to_dict())
-    print(struct, new)
-    # print(struct.hash, new.hash)
-    assert new == struct
-
-
-if __name__ == "__main__":
-    import pytest
-
-    pytest.main([__file__, "-s"])

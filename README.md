@@ -147,32 +147,54 @@ Supported formats: `dict` (default), `folder`/`dir`, `hdf5`/`h5`, `sqlite`.
 Records are stored as ASE `Atoms`; rebuild a graph from a record with
 `SysGraph.from_ase()`.
 
+Every backend stores a record under `SysGraph.get_key_for_metadata()`, i.e.
+`"<formula>-<BLISS canonical key>"`, so `value in db` and `db[db.key_of(value)]`
+behave the same everywhere. `get_db()` opens existing data by default
+(`append=True`); `append=False` refuses to touch a non-empty database instead
+of truncating it. `db.add_many(values)` stores a batch in one transaction.
+
+Databases written by graphatoms 3.x used a different key; convert them once
+with:
+
+```python
+from graphatoms.system.database import migrate_keys
+
+migrate_keys("old.h5", "new.h5", format="hdf5", parse_bonds={"method": "raw"})
+```
+
 ## Module structure
 
 ```
 src/graphatoms/
 ├── arrayapi/          # array-API namespace resolution and typing
-├── dataclasses/       # Pydantic/numpydantic base models, PyArrow schemas
-├── geometry/          # bond_list, neighbor_list, distance_pairs,
-│                      # mic, rotation, sample, itlee
+├── base/              # Pydantic/numpydantic base models, serialization,
+│                      # PyArrow schemas
+├── geometry/          # bond_list, inner_outer (surface detection), mic,
+│                      # rotation, sample, itlee
 ├── system/            # core classes
 │   ├── atoms.py       # Box, Energetics, Matter, Structure
 │   ├── bonds.py       # BondGraph: graph metrics, hashes, matching
 │   ├── graph.py       # SysGraph: structure + bonds + atom tags
 │   ├── system.py      # System: full periodic/extended systems
-│   ├── sysCluster.py  # Cluster: movable/fixed regions around a site
-│   ├── sysGas.py      # Gas: ideal-gas thermochemistry
-│   └── database/      # dict, folder, HDF5, SQLite backends
+│   ├── cluster.py     # Cluster: movable/fixed regions around a site
+│   ├── gas.py         # Gas: ideal-gas thermochemistry
+│   └── database/      # memory, folder, HDF5, SQLite backends, migration
 └── utils/             # bytestool, parser (Hydra), rdutils, subgraph
+tests/                 # pytest suite (test data in tests/data/)
+benchmarks/            # performance benchmarks
 ```
 
-The public objects live in their submodules rather than the package root:
+The most used classes are re-exported from the package root:
 
 ```python
-from graphatoms.system import SysGraph, System, Cluster, Gas
+from graphatoms import SysGraph, System, Cluster, Gas
 from graphatoms.system.database import get_db
-from graphatoms.geometry import bond_list, neighbor_list, distance_pairs
+from graphatoms.geometry import bond_list, check_atoms_is_inner
 ```
+
+Neighbour lists and point-pair distances come from
+[`arrayff`](https://pypi.org/project/arrayff/) (`arrayff.neighbors`), not
+from `graphatoms.geometry`.
 
 ## Data model
 
@@ -197,48 +219,44 @@ Runtime dependencies:
 
 - Python >= 3.12
 - ase
+- arrayff >= 0.0.1
 - pymatgen > 2023.6
 - rdkit >= 2025
 - numpy >= 2, < 3
 - scipy >= 1.10
-- scikit-learn >= 1.5
 - array-api-compat >= 1.10
-- array-api-extra >= 0.10
+- array-api-extra >= 0.11
 - pyarrow
 - pandas
 - igraph >= 0.11
 - h5py >= 3.16
 - numpydantic
 - pydantic >= 2.10
+- annotated-types
+- joblib
 - hydra-core >= 1.1
+- omegaconf >= 2.1
 - pyyaml >= 6.0
 - tomli-w
 - typing-extensions
 
+Optional: `pip install graphatoms[snappy]` for snappy compression.
+
 ## Development
 
-The project is managed with [pixi](https://pixi.sh/) (or `uv`):
+Use [uv](https://docs.astral.sh/uv/) for the development environment:
 
 ```bash
-pixi install
-pixi run test        # pytest -s -vv
-pixi run benchmark  # benchmark suite
+uv sync                   # creates .venv with the dev group
+uv run ruff check .
+uv run ruff format --check .
+uv run pyright
+uv run pytest             # tests/
+uv run pytest benchmarks  # benchmark suite
 ```
 
-With `uv`:
-
-```bash
-uv sync
-uv run pytest src/tests/ -v
-uv run pytest src/tests-benchmark/ -v
-```
-
-Lint and format with Ruff:
-
-```bash
-ruff check .
-ruff format .
-```
+These are the same checks CI runs. `pixi` is only used to keep
+`pixi.lock` in sync (`pixi lock`) for the conda package build.
 
 ## Array API compatibility
 

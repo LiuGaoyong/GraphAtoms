@@ -1,5 +1,5 @@
 [build-system]
-requires = ["uv_build>=0.11.15,<0.12"]
+requires = ["uv_build>=0.11.15,<0.14"]
 build-backend = "uv_build"
 
 [project.urls]
@@ -12,7 +12,7 @@ version = "3.1.1"
 readme = "README.md"
 description = "The Chemical Core Class for Graph Theory Analysis."
 authors = [{ name = "LiuGaoyong", email = "liugaoyong_88@163.com" }]
-license-files = ["src/LICENSE"]
+license-files = ["LICENSE"]
 license = "GPL-3.0-or-later"
 requires-python = ">=3.12"
 keywords = [
@@ -34,38 +34,41 @@ dependencies = [
     "rdkit>=2025",
     "numpy>=2,<3",
     "scipy>=1.10,<2",
-    "scikit-learn>=1.5",
     "array-api-compat>=1.10",
-    "array_api-extra>=0.10",
+    "array-api-extra>=0.11",
     "pyarrow",
     "pandas",
     "igraph>=0.11",
     "h5py>=3.16",
     "numpydantic",
     "pydantic>=2.10",
-    "tomli; python_version < '3.11'", # use tomllib in python>=3.11
-    "tomli-w",                        # TOML writer
-    "pyyaml>=6.0",                    # YAML parser
-    "hydra-core>=1.1",                # Hydra config parser
-    "typing-extensions",
+    "annotated-types",   # pydantic constraint types (Ge, Gt)
+    "joblib",            # pickle-based serialization
+    "tomli-w",           # TOML writer
+    "pyyaml>=6.0",       # YAML parser
+    "hydra-core>=1.1",   # Hydra config parser
+    "omegaconf>=2.1",    # Hydra config objects
+    "typing-extensions", # CapsuleType on Python < 3.13
 ]
+
+[project.optional-dependencies]
+snappy = ["python-snappy>=0.7.3"] # faster data compression
 
 [dependency-groups]
 dev = [
     "ruff>=0.11",
-    "python-snappy>=0.7.3", # More Fase Data Compression
+    "pyright>=1.1.400",
+    "python-snappy>=0.7.3",
     "array-api-strict",
     "pytest>=8.3",
     "pytest-xdist",
-    "jupyterlab",
-    "chemiscope",
-    # "playwright>=1.52", # chemiscope [headless]
-    "nglview",
 ]
+notebook = ["jupyterlab", "chemiscope", "nglview"]
 
 # uv config
 [tool.uv]
 package = true
+default-groups = ["dev"]
 [[tool.uv.index]]
 url = "https://mirrors.cernet.edu.cn/pypi/web/simple" # CERNET
 # url = "https://mirrors.nju.edu.cn/pypi/web/simple" # NJU
@@ -84,25 +87,37 @@ filterwarnings = [
     "error", # All other warnings are transformed into errors.
     # ignore the following warnings that matching a regex
     # example: "ignore:function ham\(\) is deprecated:DeprecationWarning",
-    "ignore::RuntimeWarning",
     "ignore::DeprecationWarning",
     "ignore::pytest.PytestAssertRewriteWarning",
     "ignore:unclosed file.*:ResourceWarning",
 
 ]
 addopts = "--maxfail=1 -rf" # exit after 1 failures, report fail info
-testpaths = ["src/tests"]
+testpaths = ["tests"]
+pythonpath = ["tests"]
 
 # ruff config
 [tool.ruff]
 line-length = 80
 indent-width = 4
 unsafe-fixes = true
+src = ["src", "tests", "benchmarks"]
+extend-exclude = ["src/graphatoms/arrayapi/typing.py"] # vendored
 [tool.ruff.lint]
 select = ["F", "E", "W", "UP", "TID"]
 ignore = ["F722", "D100"]
 [tool.ruff.lint.pydocstyle]
 convention = "google"
+
+# pyright config
+[tool.pyright]
+include = ["src", "tests", "benchmarks"]
+exclude = ["src/graphatoms/arrayapi/typing.py", "**/__pycache__"]
+pythonVersion = "3.12"
+typeCheckingMode = "standard"
+venvPath = "."
+venv = ".venv"
+extraPaths = ["tests"]
 
 [tool.pixi.package]
 
@@ -120,36 +135,47 @@ graphatoms = { path = ".", editable = true }
 [tool.pixi.environments]
 default = { solve-group = "default" }
 dev = { features = ["dev"], solve-group = "default" }
+notebook = { features = ["dev", "notebook"], solve-group = "default" }
 
 [tool.pixi.tasks]
-test = "pytest -s -vv"
-benchmark = "pytest -s src/tests-benchmark/*.py"
+test = "pytest"
+benchmark = "pytest benchmarks"
 
+# Runtime dependencies (keep in sync with [project].dependencies).
 [tool.pixi.dependencies]
 python = ">=3.12"
-pytest = ">=8"
 arrayff = ">=0.0.1"
 array-api-compat = ">=1.15.0"
 array-api-extra = ">=0.11.0"
-array-api-strict = ">=2.5"
 ase = ">=3.28.0"
 pymatgen = ">=2026.5.4"
 rdkit = ">=2025.9.5"
-openbabel = ">=3.1.1"
-pyarrow = ">=21.0.0"
-scikit-learn = ">=1.8.0"
-python-igraph = ">=0.11.9"
 numpy = ">=2.0.0"
-pydantic = ">=2.10.0"
-numpydantic = ">=1.8.1"
-python-snappy = ">=0.7.3"
+scipy = ">=1.10"
+pyarrow = ">=21.0.0"
+pandas = "*"
+python-igraph = ">=0.11.9"
 h5py = ">=3.16"
+numpydantic = ">=1.8.1"
+pydantic = ">=2.10.0"
+annotated-types = "*"
+joblib = "*"
 tomli-w = ">=1.2.0"
-jupyterlab = ">=4.5.8"
-pytest-xdist = ">=3.8.0"
-nglview = ">=0.14.0"
-ruff = ">=0.11"
-chemiscope = ">=0.1.0"
 pyyaml = ">=6.0"
 hydra-core = ">=1.1"
+omegaconf = ">=2.1"
 typing-extensions = ">=4.12.0"
+
+[tool.pixi.feature.dev.dependencies]
+ruff = ">=0.11"
+pyright = ">=1.1.400"
+python-snappy = ">=0.7.3"
+array-api-strict = ">=2.5"
+pytest = ">=8"
+pytest-xdist = ">=3.8.0"
+openbabel = ">=3.1.1" # optional backend for pymatgen OpenBabelNN
+
+[tool.pixi.feature.notebook.dependencies]
+jupyterlab = ">=4.5.8"
+chemiscope = ">=0.1.0"
+nglview = ">=0.14.0"

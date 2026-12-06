@@ -1,4 +1,5 @@
 import json
+import warnings
 from abc import abstractmethod
 from collections.abc import Mapping, Sequence
 from functools import cached_property, reduce
@@ -7,6 +8,7 @@ from typing import Annotated, Any, Literal, Self, override
 import numpy as np
 from ase import Atoms
 from ase.constraints import FixAtoms
+from ase.geometry import find_mic
 from ase.symbols import Symbols
 from igraph import Graph as IGraph
 from pandas import DataFrame
@@ -14,9 +16,9 @@ from pydantic import Field, ValidationInfo, field_validator, model_validator
 from rdkit import Chem
 from scipy import sparse as sp
 
-from graphatoms.dataclasses import NDArray, OurFrozenModel, numpy_validator
+from graphatoms.base import NDArray, OurFrozenModel, numpy_validator
 from graphatoms.geometry import bond_list
-from graphatoms.geometry._inner_outer import check_atom_is_inner
+from graphatoms.geometry.inner_outer import check_atoms_is_inner
 from graphatoms.geometry.itlee import (
     ITLIEEResult,
     itlee_check_permutation,
@@ -50,19 +52,20 @@ class AtomTag(OurFrozenModel):
     def __check_atoms(self) -> Self:
         for k in AtomTag.__pydantic_fields__.keys():
             v = getattr(self, k, None)
-            if v is not None:
-                assert len(v) == self.natoms, (
+            if v is not None and len(v) != self.natoms:
+                raise ValueError(
                     f"Invalid shape for `{k}`: Len({k})="
                     f"{len(v)} but natoms={self.natoms}."
                 )
         if self.is_core is not None and self.is_fix is not None:
-            assert not np.any(np.isin(self.idx_core, self.idx_fix)), (
-                "Core atoms cannot be fixed. We found that CORE="
-                f"({','.join(self.idx_core)}) and FIX={','.join(self.idx_fix)}"
-                " are overlapping. Please check `is_core` and `is_fix`."
-                ""
-            )
-        assert self.nfix != self.natoms, "All atoms are fixed."
+            both = np.intersect1d(self.idx_core, self.idx_fix)
+            if both.size:
+                raise ValueError(
+                    "Core atoms cannot be fixed, but atoms "
+                    f"{both.tolist()} are in both `is_core` and `is_fix`."
+                )
+        if self.natoms and self.nfix == self.natoms:
+            raise ValueError("All atoms are fixed.")
         return self
 
     @cached_property
@@ -152,8 +155,8 @@ class SysGraph(BondGraph, Structure, AtomTag, GasMixin):
         """
         pair = info.data.get("pair")
         ninput = 0 if pair is None else len(pair)
-        if value is not None:
-            assert len(value) == ninput, (
+        if value is not None and len(value) != ninput:
+            raise ValueError(
                 f"Invalid shape for `distance`: Len(distance)="
                 f"{len(value)} but the number of bond rows is {ninput}."
             )
@@ -212,12 +215,19 @@ class SysGraph(BondGraph, Structure, AtomTag, GasMixin):
         >>> lengths = obj.get_bond_distance_from_positions()
         >>> obj = type(obj).from_dict({**obj.to_dict(), "distance": lengths})
         """
-        assert self.pair is not None, "The `pair` should not be None."
+        if self.pair is None:
+            raise ValueError("The `pair` is None, so there are no bonds.")
         delta = self.positions[self.target] - self.positions[self.source]
         if self.is_periodic:
-            cell = self.ase_cell
-            frac = cell.scaled_positions(delta)
-            delta = cell.cartesian_positions(np.asarray(frac) - np.round(frac))
+            # Naive rounding of fractional coordinates is only the minimum
+            # image for orthorhombic cells; `find_mic` is exact for any cell
+            # and leaves non-periodic axes untouched.
+            # ASE annotates `pbc` as bool but accepts a per-axis (3,) array.
+            delta, _ = find_mic(
+                delta,
+                self.ase_cell,
+                pbc=self.ase_pbc,  # type: ignore[arg-type]
+            )
         return np.linalg.norm(delta, axis=1).astype("float32")
 
     def get_distance_signature(self, distance_digits: int = 2) -> str:
@@ -245,15 +255,24 @@ class SysGraph(BondGraph, Structure, AtomTag, GasMixin):
             )
         self._check_distance_digits(distance_digits)
         quantized = np.round(self.distance.astype("float64"), distance_digits)
+        colour = np.asarray(self.get_igcolor(return_str=True))
         per_atom: list[list[str]] = [[] for _ in range(self.natoms)]
         for (i, j), d in zip(self.P, quantized, strict=True):
             # Fixed width: concatenating variable width floats is ambiguous
-            # ("1.2" + "3.4" vs "1.23" + "4").
-            text = f"{d:08.{distance_digits}f}"
+            # ("1.2" + "3.4" vs "1.23" + "4"). The bond's element pair is part
+            # of the text, so swapping the lengths of a C-O and a C-H bond
+            # changes the signature.
+            a, b = sorted((str(colour[int(i)]), str(colour[int(j)])))
+            text = f"{a}~{b}:{d:08.{distance_digits}f}"
             per_atom[int(i)].append(text)
             per_atom[int(j)].append(text)
         return hash_string(
-            "\n".join(sorted("|".join(sorted(items)) for items in per_atom))
+            "\n".join(
+                sorted(
+                    f"{colour[k]}#" + "|".join(sorted(items))
+                    for k, items in enumerate(per_atom)
+                )
+            )
         )
 
     @override
@@ -363,6 +382,14 @@ class SysGraph(BondGraph, Structure, AtomTag, GasMixin):
             return None
         if len(self) != len(other):
             return None
+        if self.is_periodic or other.is_periodic:
+            # ITLEE compares raw Cartesian point clouds. An atom wrapped to
+            # the other side of the cell moves by a lattice vector, so the
+            # same periodic structure could be reported as different.
+            raise NotImplementedError(
+                "ITLEE equivalence is not supported for periodic systems; "
+                'use method="graph" or compare a non-periodic Cluster.'
+            )
         delta = (
             float(tolerance)
             if other_tolerance is None
@@ -461,10 +488,18 @@ class SysGraph(BondGraph, Structure, AtomTag, GasMixin):
             idxs = np.unique(np.append(idxs, self.get_neighbors(idxs)))
             idxs_lst: list[int] = idxs.tolist()
             igraph: IGraph = self.get_igraph()
-            for idx in idxs_lst:
-                this_idxs = igraph.get_shortest_paths(idx, idxs_lst)
-                this_idxs = np.concatenate(this_idxs)
-                idxs = np.append(idxs, this_idxs)
+            with warnings.catch_warnings():
+                # Fragments of the adsorbate may be disconnected; igraph then
+                # warns and returns an empty path, which is the wanted result.
+                warnings.filterwarnings(
+                    "ignore",
+                    message="Couldn't reach some vertices",
+                    category=RuntimeWarning,
+                )
+                for idx in idxs_lst:
+                    this_idxs = igraph.get_shortest_paths(idx, idxs_lst)
+                    this_idxs = np.concatenate(this_idxs)
+                    idxs = np.append(idxs, this_idxs)
             subgraph: IGraph = _subgraph_edges(igraph, idxs)
             adj = sp.coo_matrix(subgraph.get_adjacency_sparse())
             source, target = adj.coords
@@ -483,12 +518,20 @@ class SysGraph(BondGraph, Structure, AtomTag, GasMixin):
             return Chem.MolToSmarts(largest_frag)  # type: ignore
 
     def get_key_for_metadata(self, use_positions_uuid: bool = False) -> str:
-        """Get the key of the value for metadata.
+        """Return the storage key ``"<formula>-<bliss key>[-<positions>]"``.
 
-        Note: Donot use_positions_uuid if you want reuse the data.
+        The key uses the BLISS canonical key, which is complete for the
+        coloured bond graph: two structures share it only if their graphs are
+        isomorphic. The WL :attr:`hash` is not used here because 3 rounds of
+        WL cannot separate some regular graphs (e.g. cyclohexane and two
+        cyclopropanes), which would make different molecules collide.
+
+        Note: Do not use ``use_positions_uuid`` if you want to reuse records
+        across geometries.
         """
         symbols: Symbols = Symbols(self.numbers)
         fml: str = symbols.get_chemical_formula("metal")
+        key = self.get_canonical_key("bliss")
         if use_positions_uuid:
             geometry: np.ndarray = self.positions
             # Round to 2 decimal places, so the max difference
@@ -497,9 +540,9 @@ class SysGraph(BondGraph, Structure, AtomTag, GasMixin):
             y = np.char.rjust(np.char.mod("%.2f", geometry[:, 1]), 20)
             z = np.char.rjust(np.char.mod("%.2f", geometry[:, 2]), 20)
             pos_str = "".join(reduce(np.char.add, [x, y, z, " \n"]))
-            return f"{fml}-{self.hash}-{hash_string(pos_str)}"
+            return f"{fml}-{key}-{hash_string(pos_str)}"
         else:
-            return f"{fml}-{self.hash}"
+            return f"{fml}-{key}"
 
     @override
     def get_match_mode(  # type: ignore
@@ -560,12 +603,16 @@ class SysGraph(BondGraph, Structure, AtomTag, GasMixin):
                 ``(mapping, rmsd)`` tuples is returned instead.
         """
         if use_itlee:
-            assert not self.check_induced_graph(), (
-                "Only non-CN instance of BondGraph can call this method."
-            )
-            assert pattern.check_induced_graph(), (
-                "Only has-CN instance can be set as pattern."
-            )
+            if self.check_induced_graph():
+                raise ValueError(
+                    "The target must be a full system (its bonds must match "
+                    "its stored coordination)."
+                )
+            if not pattern.check_induced_graph():
+                raise ValueError(
+                    "The pattern must be a cut-out with stored coordination "
+                    "(e.g. from Cluster.select)."
+                )
             return match_itlee(
                 pattern=pattern,
                 pattern4match=self,
@@ -582,6 +629,20 @@ class SysGraph(BondGraph, Structure, AtomTag, GasMixin):
                 max_branches=max_branches,
             )
         else:
+            ignored = [
+                name
+                for name, given in (
+                    ("tolerance", tolerance is not None),
+                    ("other_tolerance", other_tolerance is not None),
+                    ("return_metrics", return_metrics),
+                )
+                if given
+            ]
+            if ignored:
+                raise ValueError(
+                    f"{', '.join(ignored)} only apply to geometric matching; "
+                    "pass use_itlee=True to use them."
+                )
             return BondGraph.get_match_mode(
                 self,
                 pattern=pattern,
@@ -646,16 +707,25 @@ class SysGraph(BondGraph, Structure, AtomTag, GasMixin):
         *,
         parse_bonds: Mapping[str, Any] | None = {"method": "raw"},
         deep: bool = True,
+        exclude_energetics: bool = True,
         **kwargs,
     ) -> Self:
-        """Update the geometry of this object."""
+        """Return a copy with new positions and a re-derived bond graph.
+
+        Args:
+            new_positions: ``(natoms, 3)`` positions in Angstrom.
+            parse_bonds: How to re-infer bonds for the new geometry.
+            deep: Deep-copy the intermediate object.
+            exclude_energetics: Energy, forces and frequencies describe the
+                old geometry, so they are dropped by default. Pass False to
+                keep them.
+        """
         dct = self.to_dict(
             exclude_bond_attibutes=True,
-            exclude_energetics=True,
+            exclude_energetics=exclude_energetics,
             exclude={
                 "positions",
                 "coordination",
-                "hashes",
             },
         )
         dct["positions"] = new_positions
@@ -706,7 +776,7 @@ class SysGraph(BondGraph, Structure, AtomTag, GasMixin):
             atoms = Atoms(
                 numbers=obj.numbers,
                 positions=obj.positions,
-                pbc=obj.is_periodic,
+                pbc=obj.ase_pbc,
                 cell=obj.ase_cell,
             )
             m = sp.coo_matrix(bond_list(atoms=atoms, **parse_bonds))
@@ -734,17 +804,16 @@ class SysGraph(BondGraph, Structure, AtomTag, GasMixin):
                     "pair must be provided "  #
                     "when parse_bonds_outer is True"
                 )
+            # `MATRIX` stores each bond once; the inner/outer test needs every
+            # neighbour of each atom, so pass the symmetric matrix.
+            sym = sp.csr_matrix(obj.MATRIX + obj.MATRIX.T)
             is_outer: np.ndarray = np.logical_not(
-                [
-                    check_atom_is_inner(
-                        index=i,
-                        numbers=obj.numbers,
-                        geometry=obj.positions,
-                        adjacency_array=obj.MATRIX[i, :].reshape(1, -1),
-                        cell=obj.ase_cell,
-                    )
-                    for i in range(len(obj.numbers))
-                ]
+                check_atoms_is_inner(
+                    numbers=obj.numbers,
+                    geometry=obj.positions,
+                    adjacency_csr_symmetric=sym,
+                    cell=obj.ase_cell,
+                )
             )
             obj = obj.model_copy(update={"is_outer": is_outer})
 
@@ -827,7 +896,7 @@ class SysGraph(BondGraph, Structure, AtomTag, GasMixin):
         atoms = Atoms(
             numbers=self.numbers,
             positions=self.positions,
-            pbc=self.is_periodic,
+            pbc=self.ase_pbc,
             cell=self.ase_cell,
             info=self.to_dict(
                 exclude_none=True,
@@ -865,7 +934,8 @@ class SysGraph(BondGraph, Structure, AtomTag, GasMixin):
         assert all(k in df.columns for k in R_KEYS), df.columns  # type: ignore
         dct["numbers"] = df["numbers"].to_numpy()
         dct["positions"] = df[R_KEYS].to_numpy()
-        for k in set(df.columns[4:]) & {"is_outer", "coordination"}:
+        per_atom = set(AtomTag.__pydantic_fields__) | {"coordination"}
+        for k in set(df.columns[4:]) & per_atom:
             dct[k] = df[k].to_numpy()
         # for bond attribute
         df = graph.get_edge_dataframe()
@@ -874,7 +944,7 @@ class SysGraph(BondGraph, Structure, AtomTag, GasMixin):
         attrs = {
             k: df[k].to_numpy()
             for k in set(df.columns[2:]) & {"order", "distance"}
-            if not df[k].isnull().all()
+            if bool(df[k].notna().to_numpy().any())
         }
         # igraph stores each bond once regardless of directedness.  BondGraph
         # canonicalizes pair to upper-triangular single-direction form in its
@@ -1122,13 +1192,16 @@ def match_itlee(
         )
         if len(out) == 0:
             return None
-        result = _build_match_result(
+        if only_count:
+            # Count on the (n_match, n_pattern) layout; the target layout
+            # stores pattern indices, which `matchmode2nmatch` cannot count.
+            return matchmode2nmatch(np.asarray(out, dtype=int))
+        return _build_match_result(
             [np.asarray(row, dtype=int) for row in out],
             n_target,
             n_pattern,
             return_match_target=return_match_target,
         )
-        return matchmode2nmatch(result) if only_count else result
 
     color_pairs: list[tuple[bool, np.ndarray, np.ndarray]] = [
         (True, *exact_colors())
@@ -1167,13 +1240,14 @@ def match_itlee(
     if return_metrics:
         return metrics
     matches = [mapping for mapping, _ in metrics]
-    result = _build_match_result(
+    if only_count:
+        return matchmode2nmatch(np.asarray(matches, dtype=int))
+    return _build_match_result(
         matches,
         n_target,
         n_pattern,
         return_match_target=return_match_target,
     )
-    return matchmode2nmatch(result) if only_count else result
 
 
 # class NetworkXConverter(IGraphConverter):

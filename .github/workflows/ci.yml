@@ -1,0 +1,52 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_call: # reused by publish.yml
+
+env:
+  # The CERNET mirror in pyproject.toml is for local use in China only.
+  UV_DEFAULT_INDEX: https://pypi.org/simple
+  UV_INDEX: https://pypi.org/simple
+
+jobs:
+  lint:
+    name: Ruff
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v7
+        with:
+          enable-cache: true
+      - run: uv sync # lock pins a local mirror; re-resolve against PyPI
+      - run: uv run ruff check . --output-format github
+      - run: uv run ruff format --check .
+
+  typecheck:
+    name: Pyright
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v7
+        with:
+          enable-cache: true
+      - run: uv sync # lock pins a local mirror; re-resolve against PyPI
+      - run: uv run pyright
+
+  test:
+    name: Pytest (py${{ matrix.python-version }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.12", "3.13"]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v7
+        with:
+          enable-cache: true
+          python-version: ${{ matrix.python-version }}
+      - run: uv sync # lock pins a local mirror; re-resolve against PyPI
+      - run: uv run pytest -o addopts="-rf"

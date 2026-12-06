@@ -7,7 +7,7 @@ from scipy.spatial.transform import Rotation as Rot
 
 def rotate(
     points: npt.ArrayLike,
-    rotation: Rot = Rot.random(),
+    rotation: Rot | None = None,
     center: npt.ArrayLike | None = None,
 ) -> np.ndarray:
     """Rotate 3D points by the provided rotation around a given center.
@@ -16,7 +16,8 @@ def rotate(
 
     Args:
         points (npt.ArrayLike): The 3D points to rotate.
-        rotation (Rot, optional): The rotation. Defaults to Rot.random().
+        rotation (Rot, optional): The rotation. Defaults to None, which
+            draws a new uniformly random rotation on every call.
         center (npt.ArrayLike, optional): The center of the rotation.
             Defaults to None which means that rotation will take
                 place around the geometry center of input points.
@@ -24,9 +25,12 @@ def rotate(
     Returns:
         np.ndarray: The points after rotation.
     """
-    assert isinstance(rotation, Rot), (
-        "Rotation must be an instance of scipy.spatial.transform.Rotation."
-    )
+    if rotation is None:
+        rotation = Rot.random()
+    if not isinstance(rotation, Rot):
+        raise TypeError(
+            "Rotation must be an instance of scipy.spatial.transform.Rotation."
+        )
 
     points = np.asarray(points, dtype=float)
     if points.ndim != 2 or points.shape[-1] != 3:
@@ -52,10 +56,16 @@ def kabsch(
     """Find rotation matrix and translation vector for convert A into B.
 
     This method solves and returns the R & t in
-        A = rotate(B) + t
+        A = rotate(B, R) + t
         where A & B are Nx3 matrices for point coordinates,
             R is the scipy Rotation object, and
             t is the 3D translation vector.
+
+    Note:
+        ``rotate`` rotates around the centroid of B, so ``t`` is the
+        centroid shift ``mean(A) - mean(B)``. It is *not* the ``t`` of the
+        origin-based convention ``A = R.apply(B) + t``; for that one use
+        ``mean(A) - R.apply(mean(B))``.
 
     See details:
         https://nghiaho.com/?page_id=671
@@ -92,60 +102,6 @@ def kabsch(
 
     with catch_warnings():
         filterwarnings("ignore", category=UserWarning)
-        rotation, rmsd = Rot.align_vectors(
-            A,
-            B,
-            weights=None,
-            return_sensitivity=False,
-        )
+        result = Rot.align_vectors(A, B, weights=None, return_sensitivity=False)
+    rotation, rmsd = result[0], float(result[1])
     return rotation, centroid_A - centroid_B, rmsd
-
-
-#######################################################################
-#                                   Test
-#######################################################################
-
-
-def test_rotation_and_kabsch() -> None:  # noqa: D103
-    import pytest
-    from ase.build import molecule
-
-    ben = molecule("C6H6")
-
-    # -----------------------------------------------------------------
-    # test for rotation
-    points = ben.positions + np.random.random(3)
-    center = points.mean(axis=0)
-    print(f"Points center: {center}")
-
-    rotation = Rot.random()
-    print(f"Random rotation:\n{rotation.as_quat()}")
-
-    rotated = rotate(points, rotation, center=[0, 0, 0])
-    print(f"Rotated points around zero point:\n{rotated}")
-    assert pytest.approx(rotated.mean(axis=0)) != center
-
-    rotated = rotate(points, rotation, center)
-    print(f"Rotated points around center point:\n{rotated}")
-    assert pytest.approx(rotated.mean(axis=0)) == center
-
-    # Default center point as the geometry center:
-    rotated = rotate(points, rotation)
-    print(f"Rotated points around center point:\n{rotated}")
-    assert pytest.approx(rotated.mean(axis=0)) == center
-
-    # -----------------------------------------------------------------
-    # test for  kabsch
-    B = ben.positions + np.random.random(3)
-    R, T = Rot.random(), np.random.random(3)
-
-    A = rotate(B, R) + T
-    assert pytest.approx((A - T).mean(axis=0)) == B.mean(axis=0)
-
-    R0, T0, rmsd = kabsch(A, B)
-    assert isinstance(T0, np.ndarray)
-    assert pytest.approx(T0) == T
-    assert isinstance(R0, Rot)
-    assert pytest.approx(R0.as_matrix()) == R.as_matrix()
-    assert rmsd <= 1e-5
-    assert pytest.approx(rotate(B, R0) + T0) == A

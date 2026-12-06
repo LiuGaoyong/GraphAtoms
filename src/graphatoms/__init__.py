@@ -1,8 +1,5 @@
-# ruff: noqa
-# from .system import Cluster, Gas, System
+"""The chemical core classes for graph-theory analysis of atomistic systems."""
 
-# __all__ = [
-#     "Cluster",
-#     "Gas",
-#     "System",
-# ]
+from graphatoms.system import Cluster, Gas, SysGraph, System
+
+__all__ = ["Cluster", "Gas", "SysGraph", "System"]

@@ -1,4 +1,5 @@
-from functools import cached_property, partial, reduce
+import hashlib
+from functools import cached_property, partial
 from typing import Annotated, Literal, Self, override
 
 import numpy as np
@@ -9,12 +10,25 @@ from pandas import DataFrame
 from rdkit.Chem import Mol as RDMol  # type: ignore
 from scipy import sparse as sp
 
-from graphatoms.dataclasses import NDArray, OurFrozenModel, numpy_validator
+from graphatoms.base import NDArray, OurFrozenModel, numpy_validator
 from graphatoms.system.atoms import Matter
 from graphatoms.utils.bytestool import hash_string
 from graphatoms.utils.rdutils import get_rdmol
 
 __all__ = ["BondGraph"]
+
+
+def _hash_text(value: str) -> str:
+    """Same digest as :func:`graphatoms.utils.bytestool.hash_string`.
+
+    Used in the per-atom Weisfeiler-Lehman loop, where the
+    ``pydantic.validate_call`` wrapper of ``hash_string`` dominates the cost.
+    """
+    return hashlib.blake2b(
+        value.encode("utf-8"),
+        digest_size=16,
+        person=b"GraphAtoms",
+    ).hexdigest()
 
 
 def _canonicalize_pair(pair: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
@@ -61,17 +75,14 @@ def _canonicalize_pair(pair: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
 class BondGraph(Matter, OurFrozenModel):
     coordination: Annotated[NDArray, numpy_validator("uint8")] | None = None
     pair: Annotated[NDArray, numpy_validator("int32", (-1, 2))] | None = None
-    hashes: list[str] | None = None
 
     @pydantic.model_validator(mode="after")
     def __check_atoms_and_bonds(self) -> Self:
-        for k in ("coordination", "hashes"):
-            v = getattr(self, k, None)
-            if v is not None:
-                assert len(v) == self.natoms, (
-                    f"Invalid shape for `{k}`: Len({k})="
-                    f"{len(v)} but natoms={self.natoms}."
-                )
+        if self.coordination is not None:
+            assert len(self.coordination) == self.natoms, (
+                "Invalid shape for `coordination`: Len(coordination)="
+                f"{len(self.coordination)} but natoms={self.natoms}."
+            )
         if self.pair is not None:
             normalized, take = _canonicalize_pair(self.pair)
             if normalized.shape != self.pair.shape or not np.array_equal(
@@ -97,7 +108,7 @@ class BondGraph(Matter, OurFrozenModel):
             for k in BondGraph.__pydantic_fields__.keys():
                 if k in Matter.__pydantic_fields__.keys():
                     continue
-                elif k in ("coordination", "hashes"):
+                elif k == "coordination":
                     continue
                 else:
                     v = getattr(self, k, None)
@@ -147,8 +158,13 @@ class BondGraph(Matter, OurFrozenModel):
 
     @property
     def CN(self) -> np.ndarray:
+        """Coordination numbers as int64.
+
+        ``coordination`` is stored as uint8; it is widened here so callers can
+        do arithmetic on it (e.g. colour codes) without silent wraparound.
+        """
         if self.coordination is not None:
-            return self.coordination
+            return self.coordination.astype(np.int64)
         else:
             return self.CN_MATRIX
 
@@ -197,7 +213,14 @@ class BondGraph(Matter, OurFrozenModel):
         return break_bonds, make_bonds
 
     @cached_property
-    def nsymmetry(self) -> int:
+    def n_graph_automorphisms(self) -> int:
+        """Number of automorphisms of the element-coloured bond graph.
+
+        This counts every atom permutation that preserves the bond graph,
+        including reflections and internal rotations, so it is *not* the
+        rotational symmetry number used in thermochemistry (see
+        ``Gas.rotational_symmetry_number``).
+        """
         return self.__IGRAPH.count_automorphisms_vf2(self.numbers)
 
     def get_hop_distance(self, k: list[int] | np.ndarray) -> np.ndarray:
@@ -282,7 +305,7 @@ class BondGraph(Matter, OurFrozenModel):
     def CN_MATRIX(self) -> np.ndarray:
         m = self.MATRIX.astype(bool)
         m = sp.csr_array((m + m.T).astype(int))
-        return np.asarray(m.sum(axis=1)).astype(int)
+        return np.asarray(m.sum(axis=1)).astype(np.int64)
 
     @cached_property
     def MATRIX(self) -> sp.csr_array:
@@ -303,6 +326,19 @@ class BondGraph(Matter, OurFrozenModel):
             v0 = self.CN_MATRIX
             v1 = self.coordination
             return bool(np.any(v0 != v1))
+
+    @cached_property
+    def __NEIGHBOR_CSR(self) -> tuple[list[int], list[int]]:
+        """``(indptr, indices)`` of the symmetric adjacency as Python lists.
+
+        Row ``i`` (``indices[indptr[i]:indptr[i + 1]]``) is the sorted, unique
+        set of first neighbours of atom ``i``, i.e. ``_get_neighbors_numpy``.
+        """
+        m = sp.csr_array(self.MATRIX.astype(bool))
+        sym = sp.csr_array(m + m.T)
+        sym.sum_duplicates()
+        sym.sort_indices()
+        return sym.indptr.tolist(), sym.indices.tolist()
 
     def _get_neighbors_numpy(self, i: int) -> np.ndarray:
         """Get the first neighbors of index `i`."""
@@ -415,15 +451,24 @@ class BondGraph(Matter, OurFrozenModel):
         igcolor = np.asarray(atomcolor, dtype=str)
         assert len(igcolor) == self.natoms
         if distance is None:
+            # Python `sorted` on str orders by code point, like `np.sort` on
+            # a numpy str array, so the labels match the per-atom version.
+            colors: list[str] = igcolor.tolist()
+            indptr, indices = self.__NEIGHBOR_CSR
             return np.asarray(
                 [
-                    hash_string(
+                    _hash_text(
                         label
                         + "".join(
-                            np.sort(igcolor[self._get_neighbors_numpy(i)])
-                        ),
+                            sorted(
+                                [
+                                    colors[j]
+                                    for j in indices[indptr[i] : indptr[i + 1]]
+                                ]
+                            )
+                        )
                     )
-                    for i, label in enumerate(igcolor)
+                    for i, label in enumerate(colors)
                 ]
             )
         quantized = np.round(
@@ -440,7 +485,7 @@ class BondGraph(Matter, OurFrozenModel):
             incident[int(j)].append((int(i), text))
         return np.asarray(
             [
-                hash_string(
+                _hash_text(
                     "\x00".join(
                         [
                             label,
@@ -466,9 +511,9 @@ class BondGraph(Matter, OurFrozenModel):
     ) -> np.ndarray:
         """Iterate the weisfeiler lehman step and return the final labels.
 
-        Unlike :meth:`get_weisfeiler_lehman_hashes` this never writes the
-        ``hashes`` field, so a distance-aware run cannot poison the cached
-        topology-only hashes.
+        This is a pure function of the graph: it never touches the cached
+        topology-only :attr:`hashes`, so a distance-aware run cannot change
+        :attr:`hash`.
         """
         labels: np.ndarray = (
             np.asarray(self.__COLOR)
@@ -485,19 +530,28 @@ class BondGraph(Matter, OurFrozenModel):
             )
         return labels
 
+    @cached_property
+    def hashes(self) -> list[str]:
+        """Per-atom Weisfeiler-Lehman hashes (depth 3), computed once.
+
+        This is a derived, read-only value. It is not a model field, so it is
+        never serialized, never accepted from input data, and never written
+        back into the (frozen) model.
+        """
+        return [str(i) for i in self._weisfeiler_lehman_labels(hash_depth=3)]
+
     @pydantic.validate_call
     def get_weisfeiler_lehman_hashes(
         self,
         hash_depth: pydantic.PositiveInt = 3,
     ) -> list[str]:
         """Return hash value for each atom."""
-        result = [
+        if hash_depth == 3:
+            return list(self.hashes)
+        return [
             str(i)
             for i in self._weisfeiler_lehman_labels(hash_depth=hash_depth)
         ]
-        object.__setattr__(self, "hashes", result)
-        assert self.hashes is not None
-        return self.hashes
 
     def get_canonical_key(
         self,
@@ -505,15 +559,7 @@ class BondGraph(Matter, OurFrozenModel):
     ) -> str:
         """Return the canonical key for the system."""
         if method == "weisfeiler_lehman":
-            return hash_string(
-                ",".join(
-                    sorted(
-                        self.hashes
-                        if self.hashes is not None
-                        else self.get_weisfeiler_lehman_hashes()
-                    )
-                )
-            )
+            return hash_string(",".join(sorted(self.hashes)))
         elif method == "bliss":
             colors = self.get_igcolor(return_str=False)
             return canonical_key(self.__IGRAPH.copy(), colors)
@@ -620,16 +666,27 @@ def chordless_cycles(
         " Only 3, 4, 5 and 6 are supported here."
     )
     nbr = igraph.neighborhood(batch, order=batch_nbr_order, mindist=0)
-    nbr = np.unique(reduce(np.append, nbr))
+    if len(nbr) == 0:
+        # Same error as the former `reduce(np.append, nbr)` on no batch atoms.
+        raise TypeError("reduce() of empty iterable with no initial value")
+    nbr = np.unique(np.concatenate([np.asarray(i, dtype=int) for i in nbr]))
     g: IGraph = _subgraph_edges(igraph, nbr)
     if not g.is_simple():
         g = g.simplify()
     subisomor = partial(g.get_subisomorphisms_lad, induced=True)
+    nvertex = len(_batch)
+
+    def _mask(x: list[int]) -> np.ndarray:
+        # Equivalent to `np.isin(_batch, x)`; `_batch` is arange(nvertex).
+        m = np.zeros(nvertex, dtype=bool)
+        m[x] = True
+        return m
+
     result: dict[int, np.ndarray] = {}
     for x in subisomor(IGraph(3, [(0, 1), (1, 2), (2, 0)])):
         i = hash(tuple(sorted(x)))
         if i not in result:
-            result[i] = np.isin(_batch, x)
+            result[i] = _mask(x)
     for n, edges in [
         (4, [(0, 1), (1, 2), (2, 3), (3, 0)]),
         (5, [(0, 1), (1, 2), (2, 3), (3, 4), (4, 0)]),
@@ -641,7 +698,7 @@ def chordless_cycles(
                 if i not in result:
                     bonds = igraph.es.select(_within=x)
                     if len(bonds) == n:
-                        result[i] = np.isin(_batch, x)
+                        result[i] = _mask(x)
     return np.asarray([i for i in result.values()])
 
 
@@ -733,15 +790,19 @@ def match(
 
     if len(out) == 0:
         return None
-    elif return_match_target:
-        result = -np.ones(shape=(len(out), len(color)), dtype=int)
-        result[
-            np.column_stack([np.arange(len(out))] * len(out[0])),
-            np.asarray(out, dtype=int),
-        ] = np.arange(len(color_small), dtype=int)
-    else:
-        result: np.ndarray = np.asarray(out, dtype=int)
-    return matchmode2nmatch(result) if only_count else result
+    rows = np.asarray(out, dtype=int)  # (n_match, n_pattern) target indices
+    if only_count:
+        # Count on this layout: the target layout below stores pattern
+        # indices, which `matchmode2nmatch` cannot count.
+        return matchmode2nmatch(rows)
+    if not return_match_target:
+        return rows
+    result = -np.ones(shape=(len(rows), len(color)), dtype=int)
+    result[
+        np.column_stack([np.arange(len(rows))] * len(color_small)),
+        rows,
+    ] = np.arange(len(color_small), dtype=int)
+    return result
 
 
 def matchmode2nmatch(matchmode: np.ndarray) -> int:
@@ -768,25 +829,31 @@ def canonical_key(g: IGraph, colors: list[int] | np.ndarray) -> str:
     gc = g.permute_vertices(perm.tolist())
     n = gc.vcount()
     nbits = n * (n - 1) // 2
-    bits = np.zeros(nbits, dtype=np.uint8)
+    nbytes = (nbits + 7) // 8
     edges = np.asarray(gc.get_edgelist(), dtype=np.int64)
+    # The key hashes the little-endian `np.packbits` image of the upper
+    # triangle bitmap followed by the permuted colours. Instead of one dense
+    # (n(n-1)/2)-byte bit array, only the set bytes are computed and the
+    # packed image is streamed into the hash in fixed-size blocks, so the
+    # extra memory is O(E + block) and the digest is byte-for-byte the same.
     if edges.size:
-        i = edges[:, 0]
-        j = edges[:, 1]
-        lo = np.minimum(i, j)
-        hi = np.maximum(i, j)
-        idx = lo * n - lo * (lo + 1) // 2 + (hi - lo - 1)
-        bits[idx] = 1
-    packed = np.packbits(bits, bitorder="little").tobytes()
+        lo = np.minimum(edges[:, 0], edges[:, 1])
+        hi = np.maximum(edges[:, 0], edges[:, 1])
+        idx = np.unique(lo * n - lo * (lo + 1) // 2 + (hi - lo - 1))
+        pos, start = np.unique(idx >> 3, return_index=True)
+        bit = np.left_shift(1, idx & 7).astype(np.uint8)
+        val = np.bitwise_or.reduceat(bit, start).astype(np.uint8)
+    else:
+        pos = np.empty(0, dtype=np.int64)
+        val = np.empty(0, dtype=np.uint8)
+    h = hashlib.blake2b(digest_size=16, person=b"GraphAtoms")
+    block = 1 << 20
+    bounds = np.searchsorted(pos, np.arange(0, nbytes + block, block))
+    for k, b0 in enumerate(range(0, nbytes, block)):
+        buf = np.zeros(min(block, nbytes - b0), dtype=np.uint8)
+        sel = slice(bounds[k], bounds[k + 1])
+        buf[pos[sel] - b0] = val[sel]
+        h.update(buf.tobytes())
     cnew = np.asarray(colors[perm], dtype=int)
-    payload = packed + cnew.tobytes()
-    return hash_string(payload)
-
-
-if __name__ == "__main__":
-    g = IGraph(5, [(0, 1), (1, 2), (2, 3), (3, 4)])
-    colors = np.asarray(list(range(5)))
-    perm = [2, 0, 4, 1, 3]
-    g2 = g.permute_vertices(perm)
-    colors2 = colors[perm]
-    print(canonical_key(g, colors), canonical_key(g2, colors2))
+    h.update(cnew.tobytes())
+    return h.hexdigest()
