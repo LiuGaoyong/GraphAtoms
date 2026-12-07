@@ -13,12 +13,6 @@ coloured bond graphs. Everything is a frozen, validated
 graph metadata can be exchanged, stored and compared without losing type
 safety.
 
-> **Scope (v3)**: the application layer — CLI entry points, Hydra configs,
-> reaction network generation, KMC runners and parallel executors — now lives
-> in [RxNetGen](https://github.com/LiuGaoyong/RxNetGen). This package provides
-> the reusable chemical core: `arrayapi`, `dataclasses`, `geometry`, `system`
-> and `utils`.
-
 ## Features
 
 - **Validated graph models**: `SysGraph`, `System`, `Cluster` and `Gas` are
