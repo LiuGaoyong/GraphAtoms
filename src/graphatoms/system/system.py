@@ -1,4 +1,4 @@
-from typing import Self
+from typing import Literal, Self
 
 import numpy as np
 from pydantic import model_validator
@@ -21,12 +21,15 @@ class System(SysGraph):
         self,
         max_ncore: int = 3,
         exclude_adsorbate_atoms: bool = False,
+        *,
+        reduce_method: Literal["wl", "bliss"] = "wl",
     ) -> np.ndarray:
         """Get the site core for the adsorption process."""
         result = analysis_site(
             self,  # type: ignore
             active=self.is_outer,
             max_ncore=max_ncore,
+            reduce_method=reduce_method,
         )
         if exclude_adsorbate_atoms and self.is_adsorbate is not None:
             not_adsorbate = np.logical_not(self.is_adsorbate)
@@ -38,6 +41,8 @@ def analysis_site(
     sys: System,
     active: np.ndarray | None = None,
     max_ncore: int = 3,
+    *,
+    reduce_method: Literal["wl", "bliss"] = "wl",
 ) -> np.ndarray:
     """A helper function for analysis of `graphatoms.system.System`."""
     if sys.pair is None or sys.is_outer is None:
@@ -80,13 +85,31 @@ def analysis_site(
             max_ncore=max_ncore,  # type: ignore
             batch=active,
         )
-        result = np.vstack([result, result_2])
-    atom_hashes = sys.hashes
-    hashes = [
-        hash_string(
-            "-".join([atom_hashes[i] for i in np.flatnonzero(site)]),
+        if result_2.size:
+            result = (
+                np.vstack([result, result_2])
+                if result.size
+                else np.asarray(result_2, dtype=bool)
+            )
+    if result.size == 0:
+        return result
+    if reduce_method == "bliss":
+        from graphatoms.system.local_key import marked_core_key
+
+        hashes = [
+            marked_core_key(sys, np.flatnonzero(site)) for site in result
+        ]
+    elif reduce_method == "wl":
+        atom_hashes = sys.hashes
+        hashes = [
+            hash_string(
+                "-".join([atom_hashes[i] for i in np.flatnonzero(site)]),
+            )
+            for site in result
+        ]
+    else:
+        raise ValueError(
+            f"reduce_method must be 'wl' or 'bliss', got {reduce_method!r}."
         )
-        for site in result
-    ]
     _, idx = np.unique(hashes, return_index=True)
     return result[idx]

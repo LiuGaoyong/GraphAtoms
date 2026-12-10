@@ -13,6 +13,11 @@ from graphatoms.system.bonds import BondGraph
 from graphatoms.system.cluster import Cluster
 from graphatoms.system.gas import Gas
 from graphatoms.system.graph import SysGraph
+from graphatoms.system.local_key import (
+    SubstrateReference,
+    local_adsorption_key,
+    marked_core_key,
+)
 from graphatoms.system.system import System
 
 __all__ = [
@@ -23,6 +28,9 @@ __all__ = [
     "Gas",
     "Matter",
     "Structure",
+    "SubstrateReference",
     "SysGraph",
     "System",
+    "local_adsorption_key",
+    "marked_core_key",
 ]

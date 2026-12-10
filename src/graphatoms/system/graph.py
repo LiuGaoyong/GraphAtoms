@@ -341,6 +341,31 @@ class SysGraph(BondGraph, Structure, AtomTag, GasMixin):
             )
         raise ValueError(f"Unknown method for `get_canonical_key`: {method}")
 
+    def get_local_canonical_key(
+        self,
+        reference: Any = None,
+        *,
+        is_adsorbate: np.ndarray | int | None = None,
+        substrate_color: Literal["wl", "cn", "element"] = "wl",
+        include_hbonds: bool = True,
+        hbond_range: tuple[float, float] = (1.25, 2.20),
+        parse_bonds: Mapping[str, Any] | None = None,
+        method: Literal["bliss", "nauty"] = "bliss",
+    ) -> str:
+        """Return the local adsorbate-substrate canonical key."""
+        from graphatoms.system.local_key import local_adsorption_key
+
+        return local_adsorption_key(
+            self,
+            is_adsorbate=is_adsorbate,
+            reference=reference,
+            substrate_color=substrate_color,
+            include_hbonds=include_hbonds,
+            hbond_range=hbond_range,
+            parse_bonds=parse_bonds,
+            method=method,
+        )
+
     ###################################################
     #               Equivalence helpers
     ###################################################
