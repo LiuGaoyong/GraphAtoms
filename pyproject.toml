@@ -90,12 +90,9 @@ notebook = ["jupyterlab", "chemiscope", "nglview"]
 [tool.uv]
 package = true
 default-groups = ["dev"]
-[[tool.uv.index]]
-url = "https://mirrors.cernet.edu.cn/pypi/web/simple" # CERNET
-# url = "https://mirrors.nju.edu.cn/pypi/web/simple" # NJU
-[[tool.uv.index]]
-url = "https://pypi.org/simple" # fallback when a mirror node misses a package
-default = true
+# Keep pyproject.toml and uv.lock on official PyPI so CI and Dependabot can
+# resolve packages without hitting blocked third-party mirrors. For a local
+# mirror in China, set UV_DEFAULT_INDEX or configure ~/.config/uv/uv.toml.
 # [[tool.uv.index]]
 # name = "pytorch-cpu"
 # url = "https://mirrors.nju.edu.cn/pytorch/whl/cpu/"
