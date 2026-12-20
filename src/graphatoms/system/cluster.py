@@ -1,13 +1,24 @@
-from typing import ClassVar, Literal, Self, override
+from collections.abc import Iterable, Sequence
+from typing import Any, ClassVar, Literal, Self, override
 
 import numpy as np
-from arrayff.neighbors import distance_pairs
 from pydantic import model_validator
 
+from graphatoms.geometry.neighbors import (
+    MICKDTree,
+    SpatialNeighborIndex,
+    k_hop_neighbors,
+    mic_pairs_within,
+)
 from graphatoms.system.atoms import Energetics
-from graphatoms.system.graph import AtomTag, GasMixin, SysGraph
+from graphatoms.system.graph import (
+    AtomTag,
+    SysGraph,
+    _unwrap_periodic_cluster_positions,
+)
 from graphatoms.system.system import System
-from graphatoms.utils.subgraph import subgraph
+
+__all__ = ["Cluster"]
 
 
 class Cluster(SysGraph):
@@ -36,11 +47,16 @@ class Cluster(SysGraph):
     def from_select(
         cls,
         system: System,
-        core: np.ndarray,
+        core: np.ndarray | Sequence[int],
         *args,
         method: str | Literal["hop", "distance"] = "distance",
         max_moved_threshold: float | int | None = None,
         env_threshold: float | int | None = None,
+        workers: int = 1,
+        neighbor_ids: tuple[np.ndarray, np.ndarray] | None = None,
+        spatial_index: MICKDTree | SpatialNeighborIndex | None = None,
+        unwrap_to_core: bool = False,
+        as_isolated_cluster: bool = False,
         **kwargs,
     ) -> Self:
         """Get Cluster by select method.
@@ -50,7 +66,7 @@ class Cluster(SysGraph):
 
         Args:
             system (System): the given system.
-            core (np.ndarray): the core atoms' index of site.
+            core (np.ndarray | Sequence[int]): core atom indices of the site.
             *args: Ignored.
             method (str | Literal["hop", "distance"], optional):
                 The select method. Defaults to "distance".
@@ -61,14 +77,31 @@ class Cluster(SysGraph):
                 distance/hop (and beyond ``max_moved_threshold``) are kept but
                 fixed. Defaults to 15.0 Angstrom for "distance" and 3 hops for
                 "hop".
+            workers (int, optional): Threads for the distance MIC search.
+            neighbor_ids (tuple, optional): Prebuilt symmetric CSR adjacency
+                ``(indptr, indices)`` reused for local edge slicing in
+                :meth:`select2dct` and local k-hop BFS.
+            spatial_index (MICKDTree | SpatialNeighborIndex, optional):
+                Prebuilt spatial index for ``system`` with
+                ``cutoff >= env_threshold``, reused across many cores.
+            unwrap_to_core (bool, optional): If True and ``system`` is
+                periodic, MIC-unwrap selected coordinates around the core so
+                clusters crossing cell boundaries are continuous. Defaults to
+                False.
+            as_isolated_cluster (bool, optional): If True, unwrap coordinates
+                around the core and drop ``cell`` / ``pbc`` to produce an
+                isolated non-periodic cluster. Defaults to False.
             **kwargs: Ignored.
-
-        Note: (for move_fix_tag)
-            if negative, then it is fixed atoms.
-            if zero, then it is core atoms.
-            if positive, then it is moved atoms.
-            The absolute value of it is the distance or hop to the core atoms.
         """
+        tree: MICKDTree | None = None
+        if isinstance(spatial_index, SpatialNeighborIndex):
+            tree = spatial_index.tree
+            if neighbor_ids is None:
+                neighbor_ids = spatial_index.neighbor_csr
+        else:
+            tree = spatial_index
+        do_unwrap = bool(unwrap_to_core or as_isolated_cluster)
+
         if method == "hop":
             moved = 2 if max_moved_threshold is None else max_moved_threshold
             env = 3 if env_threshold is None else env_threshold
@@ -81,94 +114,193 @@ class Cluster(SysGraph):
                 raise ValueError(
                     "env_threshold must be >= max_moved_threshold."
                 )
-            return cls.__select_by_hop(
+            cluster = cls.__select_by_hop(
                 system,
                 core,
                 env_hop=int(env) - int(moved),
                 max_moved_hop=int(moved),
+                neighbor_ids=neighbor_ids,
             )
         elif method == "distance":
             moved = 8.0 if max_moved_threshold is None else max_moved_threshold
             env = 15.0 if env_threshold is None else env_threshold
-            return cls.__select_by_distance(
+            cluster = cls.__select_by_distance(
                 system,
                 core,
                 env_distance=float(env),
                 max_moved_distance=float(moved),
+                workers=workers,
+                neighbor_ids=neighbor_ids,
+                spatial_index=tree,
             )
         else:
             raise ValueError(f"Unknown method: {method}")
+
+        if do_unwrap and cluster.is_periodic:
+            unwrapped = _unwrap_periodic_cluster_positions(cluster)
+            update: dict[str, Any] = {"positions": unwrapped}
+            if as_isolated_cluster:
+                update["cell"] = None
+                update["pbc"] = None
+            cluster = cluster.model_copy(update=update)
+        elif as_isolated_cluster and (
+            cluster.cell is not None or cluster.pbc is not None
+        ):
+            cluster = cluster.model_copy(update={"cell": None, "pbc": None})
+        return cluster
+
+    @classmethod
+    def batch_from_select(
+        cls,
+        system: System,
+        cores: Iterable[np.ndarray | Sequence[int]],
+        *,
+        method: str | Literal["hop", "distance"] = "distance",
+        max_moved_threshold: float | int | None = None,
+        env_threshold: float | int | None = None,
+        workers: int = 1,
+        spatial_index: MICKDTree | SpatialNeighborIndex | None = None,
+        unwrap_to_core: bool = False,
+        as_isolated_cluster: bool = False,
+    ) -> list[Self]:
+        """Extract many clusters from ``system`` sharing one spatial/CSR index.
+
+        Builds the symmetric CSR adjacency and (for ``method="distance"``) a
+        single :class:`MICKDTree` once, then slices every core in O(local)
+        time.
+        """
+        core_list = list(cores)
+        if not core_list:
+            return []
+        neighbor_ids: tuple[np.ndarray, np.ndarray] | None = (
+            spatial_index.neighbor_csr
+            if isinstance(spatial_index, SpatialNeighborIndex)
+            else None
+        )
+        if neighbor_ids is None and system.pair is not None:
+            neighbor_ids = system._neighbor_csr()
+
+        tree: MICKDTree | None = None
+        if method == "distance":
+            env = 15.0 if env_threshold is None else float(env_threshold)
+            if isinstance(spatial_index, SpatialNeighborIndex):
+                tree = (
+                    spatial_index.tree
+                    if spatial_index.cutoff >= env
+                    else MICKDTree(
+                        np.asarray(system.positions, dtype=float),
+                        cell=system.ase_cell.array
+                        if system.is_periodic
+                        else None,
+                        pbc=system.ase_pbc if system.is_periodic else False,
+                        cutoff=env,
+                    )
+                )
+            elif spatial_index is not None and spatial_index.cutoff >= env:
+                tree = spatial_index
+            else:
+                tree = MICKDTree(
+                    np.asarray(system.positions, dtype=float),
+                    cell=system.ase_cell.array if system.is_periodic else None,
+                    pbc=system.ase_pbc if system.is_periodic else False,
+                    cutoff=env,
+                )
+
+        def _one(core: np.ndarray | Sequence[int]) -> Self:
+            return cls.from_select(
+                system,
+                core,
+                method=method,
+                max_moved_threshold=max_moved_threshold,
+                env_threshold=env_threshold,
+                workers=1,
+                neighbor_ids=neighbor_ids,
+                spatial_index=tree,
+                unwrap_to_core=unwrap_to_core,
+                as_isolated_cluster=as_isolated_cluster,
+            )
+
+        if workers == 1 or len(core_list) <= 1:
+            return [_one(c) for c in core_list]
+        from concurrent.futures import ThreadPoolExecutor
+
+        n_workers = None if int(workers) <= 0 else int(workers)
+        with ThreadPoolExecutor(max_workers=n_workers) as executor:
+            return list(executor.map(_one, core_list))
 
     @classmethod
     def __select_by_hop(
         cls,
         system: System,
-        core: np.ndarray,
+        core: np.ndarray | Sequence[int],
         env_hop: int = 1,
         max_moved_hop: int = 2,
+        neighbor_ids: tuple[np.ndarray, np.ndarray] | None = None,
     ) -> Self:
-        """Get Cluster by hop infomation.
-
-        Note: The `max_moved_hop` + `env_hop` atoms will be fixed.
-        For `movefixtag`:
-
-        Args:
-            system (System): the given system.
-            core (np.ndarray): the core atoms' index of site.
-            env_hop (int, optional): The environment hop layer
-                which is fixed atoms. Defaults to 1.
-            max_moved_hop (int, optional): The maximum hop atoms which
-                can be moved in selected Cluster for. Defaults to 2.
-        """
+        """Get Cluster by bounded local CSR k-hop BFS (O(local), not O(N))."""
         kidxs = cls.get_index(core, system.numbers.shape[0])
-        hop: np.ndarray = system.get_hop_distance(kidxs)
-        assert len(hop) == system.natoms, "hop != natoms"  # noqa: S101 - internal invariant
-        assert np.all(hop[kidxs] == 0), "hop[kidxs] != 0"  # noqa: S101 - internal invariant
-        idxs = np.where(hop <= int(max_moved_hop + env_hop))[0]
-        hop = hop[idxs].astype(int)
+        max_total = int(max_moved_hop + env_hop)
+        csr = (
+            neighbor_ids if neighbor_ids is not None else system._neighbor_csr()
+        )
+        idxs, hop_arr = k_hop_neighbors(kidxs, max_total, csr[0], csr[1])
+        hop = hop_arr.astype(int)
         tag = np.where(hop > max_moved_hop, -hop, hop)
-        return cls.select(system, sub_idxs=idxs, movefixtag=tag)
+        return cls.select(
+            system,
+            sub_idxs=idxs,
+            movefixtag=tag,
+            neighbor_ids=csr,
+        )
 
     @classmethod
     def __select_by_distance(
         cls,
         system: System,
-        core: np.ndarray,
+        core: np.ndarray | Sequence[int],
         env_distance: float = 12.0,
         max_moved_distance: float = 8.0,
+        *,
+        workers: int = 1,
+        neighbor_ids: tuple[np.ndarray, np.ndarray] | None = None,
+        spatial_index: MICKDTree | None = None,
     ) -> Self:
-        """Get Cluster by hop infomation.
-
-        Note: The `max_moved_distance` must less than `env_distance`.
-            And all of them have to be positive float number.
-
-        Args:
-            system (System): the given system.
-            core (np.ndarray): the core atoms' index of site.
-            env_distance (float, optional): The environment layer by distance
-                which is fixed atoms. Defaults to 12.0.
-            max_moved_distance (float, optional): The maximum distance of atoms
-                which can be moved in selected Cluster for. Defaults to 8.0.
-        """
+        """Get Cluster by distance information under MIC."""
         kidxs = cls.get_index(core, system.numbers.shape[0])
-        i, j, d = distance_pairs(
-            "ijd",
-            p1=system.positions[kidxs],
-            p2=system.positions,
-            cell=system.ase_cell,
-            cutoff=float(env_distance),
+        cutoff = float(env_distance)
+        if spatial_index is not None:
+            _, j, d = spatial_index.query_points(
+                system.positions[kidxs],
+                cutoff=cutoff,
+                workers=workers,
+            )
+        else:
+            _, j, d = mic_pairs_within(
+                p1=system.positions[kidxs],
+                p2=system.positions,
+                cell=system.ase_cell.array,
+                pbc=system.ase_pbc,
+                cutoff=cutoff,
+                workers=workers,
+            )
+        d_work = np.where(d < 1e-5, np.inf, d)
+        d1 = np.full(len(system.positions), np.inf, dtype=float)
+        np.minimum.at(d1, j, d_work)
+        d1[kidxs] = 0.0
+        idxs = np.flatnonzero(d1 <= cutoff)
+        is_core_sub = d1[idxs] == 0.0
+        hop = np.maximum(np.round(d1[idxs]).astype(int), 1)
+        tag = np.where(
+            is_core_sub,
+            0,
+            np.where(d1[idxs] > float(max_moved_distance), -hop, hop),
         )
-        d[d < 1e-5] = np.inf
-        d2 = np.full([len(kidxs), len(system.positions)], np.inf)
-        d2[i, j] = d
-        d1 = np.min(d2, axis=0)
-        d1[kidxs] = 0
-        assert d1.shape == (system.natoms,), "len(d1) != natoms"  # noqa: S101 - internal invariant
-        assert np.allclose(d1[kidxs], 0), "d1[kidxs] != 0"  # noqa: S101 - internal invariant
-        idxs = np.unique(np.where(d1 <= float(env_distance)))
-        hop = np.round(d1[idxs]).astype(int)
-        tag = np.where(d1[idxs] > max_moved_distance, -hop, hop)
-        return cls.select(system, sub_idxs=idxs, movefixtag=tag)
+        return cls.select(
+            system,
+            sub_idxs=idxs,
+            movefixtag=tag,
+            neighbor_ids=neighbor_ids,
+        )
 
     @classmethod
     def select2dct(
@@ -178,56 +310,117 @@ class Cluster(SysGraph):
         movefixtag: np.ndarray | None = None,
         *,
         exclude_energetics: bool = True,
+        neighbor_ids: tuple[np.ndarray, np.ndarray] | None = None,
     ) -> dict:
+        """Return a dictionary for the selected induced subgraph."""
         idxs = cls.get_index(sub_idxs, sys.natoms)
-        dct: dict[str, np.ndarray] = sys.to_dict(
-            exclude_energetics=False,
-            exclude_none=True,
-            exclude=(
-                set(GasMixin.__pydantic_fields__.keys()) | {"coordination"}
-            ),
-        ) | {"coordination": sys.CN}
-
-        dct_eng: dict[str, np.ndarray | float | None] = {}
-        for k in set(Energetics.__pydantic_fields__.keys()):
-            dct_eng[k] = dct.pop(k, None)
-
-        if dct.get("pair") is not None:
-            dct["pair"], _, pair_mask = subgraph(  # type: ignore
-                subset=idxs,  # type: ignore
-                edge_index=dct["pair"],  # type: ignore
-                edge_attr=None,
-                num_nodes=sys.natoms,
-                relabel_nodes=True,
-                return_edge_mask=True,
-                edge_layout="Ex2",  # `pair` is (nbonds, 2)
-            )
-            if dct.get("distance") is not None:
-                dct["distance"] = np.asarray(dct["distance"])[pair_mask]
-        # Per-atom arrays are selected by name, never by length: `natoms` can
-        # equal `nbonds` or 3 (the length of `cell`/`pbc`), so a length test
-        # would slice bond or cell data as if it were per-atom.
-        for k in cls._PER_ATOM_FIELDS & dct.keys():
-            if dct[k] is not None:
-                dct[k] = np.asarray(dct[k])[idxs]
+        n_sel = len(idxs)
+        dct: dict[str, Any] = {
+            "numbers": np.asarray(sys.numbers)[idxs],
+            "positions": np.asarray(sys.positions)[idxs],
+            "coordination": sys.CN[idxs],
+        }
+        if sys.cell is not None:
+            dct["cell"] = sys.cell
+        if sys.pbc is not None:
+            dct["pbc"] = sys.pbc
+        for k in AtomTag.__pydantic_fields__:
+            val = getattr(sys, k)
+            if val is not None:
+                dct[k] = np.asarray(val)[idxs]
         if not exclude_energetics:
-            dct = dct | dct_eng  # type: ignore
+            for k in Energetics.__pydantic_fields__:
+                val = getattr(sys, k)
+                if val is not None:
+                    dct[k] = val
+
+        sub_map = np.full(sys.natoms, -1, dtype=np.int32)
+        sub_map[idxs] = np.arange(n_sel, dtype=np.int32)
+        if sys.pair is not None:
+            if neighbor_ids is not None:
+                indptr, indices = neighbor_ids
+                starts = indptr[idxs]
+                ends = indptr[idxs + 1]
+                deg = ends - starts
+                if int(deg.sum()):
+                    local_u = np.repeat(np.arange(n_sel, dtype=np.int32), deg)
+                    global_u = idxs[local_u]
+                    parts = [
+                        indices[int(s) : int(e)]
+                        for s, e in zip(
+                            starts.tolist(), ends.tolist(), strict=True
+                        )
+                        if e > s
+                    ]
+                    global_v = np.concatenate(parts)
+                    local_v = sub_map[global_v]
+                    keep = (global_v > global_u) & (local_v >= 0)
+                    if np.any(keep):
+                        sub_pair = np.column_stack(
+                            [local_u[keep], local_v[keep]]
+                        ).astype(np.int32)
+                    else:
+                        sub_pair = np.empty((0, 2), dtype=np.int32)
+                else:
+                    sub_pair = np.empty((0, 2), dtype=np.int32)
+                dct["pair"] = sub_pair
+                if sys.distance is not None:
+                    if len(sub_pair):
+                        global_lo = idxs[sub_pair[:, 0]]
+                        global_hi = idxs[sub_pair[:, 1]]
+                        packed = (sys.P[:, 0].astype(np.int64) << 32) | sys.P[
+                            :, 1
+                        ].astype(np.int64)
+                        query = (
+                            global_lo.astype(np.int64) << 32
+                        ) | global_hi.astype(np.int64)
+                        pos = np.searchsorted(packed, query)
+                        pos = np.minimum(pos, len(packed) - 1)
+                        dct["distance"] = np.asarray(sys.distance)[pos]
+                    else:
+                        dct["distance"] = np.empty(0, dtype=np.float32)
+            else:
+                pair = sys.P
+                u = sub_map[pair[:, 0]]
+                v = sub_map[pair[:, 1]]
+                keep = (u >= 0) & (v >= 0)
+                dct["pair"] = np.column_stack([u[keep], v[keep]]).astype(
+                    np.int32
+                )
+                if sys.distance is not None:
+                    dct["distance"] = np.asarray(sys.distance)[keep]
 
         if movefixtag is not None:
-            if len(movefixtag) != len(idxs):
+            if len(movefixtag) != n_sel:
                 raise ValueError(
                     f"Invalid movefixtag: got {len(movefixtag)} values for "
-                    f"{len(idxs)} selected atoms."
+                    f"{n_sel} selected atoms."
                 )
             is_core: np.ndarray = movefixtag == 0
             is_fix: np.ndarray = movefixtag < 0
             if "is_fix" in dct:
-                # the atoms fixed by the system are still fixed in the
-                # cluster.  (Note: `np.logical_not(x, out)` would invert the
-                # tag and even overwrite the `is_fix` of the system.)
                 is_fix = np.logical_or(is_fix, dct["is_fix"])
             dct.update({"is_core": is_core, "is_fix": is_fix})
         return dct
+
+    @classmethod
+    def select2dct_fast(
+        cls,
+        sys: SysGraph,
+        sub_idxs: np.ndarray,
+        movefixtag: np.ndarray | None = None,
+        *,
+        exclude_energetics: bool = True,
+        neighbor_ids: tuple[np.ndarray, np.ndarray] | None = None,
+    ) -> dict:
+        """Alias of :meth:`select2dct` for the direct-slicing fast path."""
+        return cls.select2dct(
+            sys,
+            sub_idxs,
+            movefixtag,
+            exclude_energetics=exclude_energetics,
+            neighbor_ids=neighbor_ids,
+        )
 
     @classmethod
     def select2sysgraph(
@@ -237,16 +430,15 @@ class Cluster(SysGraph):
         movefixtag: np.ndarray | None = None,
         *,
         exclude_energetics: bool = True,
+        neighbor_ids: tuple[np.ndarray, np.ndarray] | None = None,
     ) -> SysGraph:
-        """Select a SysGraph object from a System object.
-
-        The `sub_idxs` is induced subgraph index of select subgraph.
-        """
+        """Select a SysGraph object from a System object."""
         dct = cls.select2dct(
             sys=sys,
             sub_idxs=sub_idxs,
             movefixtag=movefixtag,
             exclude_energetics=exclude_energetics,
+            neighbor_ids=neighbor_ids,
         )
         return SysGraph.model_validate(dct)
 
@@ -258,15 +450,14 @@ class Cluster(SysGraph):
         movefixtag: np.ndarray | None = None,
         *,
         exclude_energetics: bool = True,
+        neighbor_ids: tuple[np.ndarray, np.ndarray] | None = None,
     ) -> Self:
-        """Select a Cluster object from a System object.
-
-        The `sub_idxs` is induced subgraph index of select cluster.
-        """
+        """Select a Cluster object from a System object."""
         dct = cls.select2dct(
             sys=sys,
             sub_idxs=sub_idxs,
             movefixtag=movefixtag,
             exclude_energetics=exclude_energetics,
+            neighbor_ids=neighbor_ids,
         )
         return cls.model_validate(dct)

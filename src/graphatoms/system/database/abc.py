@@ -1,19 +1,53 @@
 from abc import abstractmethod
 from collections.abc import Iterable, Mapping
-from typing import override
+from typing import Literal, TypeVar, override
 
 import numpy as np
 from ase import Atoms
 
 from graphatoms.system import SysGraph
 
+T_Graph = TypeVar("T_Graph", bound=SysGraph)
+
+
+def _key_for_record(args: tuple[SysGraph, bool, str]) -> str:
+    """Top-level picklable worker: metadata key of one record."""
+    value, use_positions_uuid, key_method = args
+    if key_method == "bliss":
+        return value.get_key_for_metadata(use_positions_uuid)
+    base = f"{value.formula}-{value.get_canonical_key(key_method)}"
+    if not use_positions_uuid:
+        return base
+    from graphatoms.utils.bytestool import hash_string
+
+    geometry = np.asarray(value.positions, dtype=float)
+    pos_str = "".join(
+        f"{x:20.2f}{y:20.2f}{z:20.2f} \n" for x, y, z in geometry.tolist()
+    )
+    return f"{base}-{hash_string(pos_str)}"
+
+
+def _key_for_topology(
+    args: tuple[np.ndarray, np.ndarray | None, np.ndarray | None, str],
+) -> str:
+    """Compute ``<formula>-<canonical>`` without pickling positions/tags."""
+    from ase.symbols import Symbols
+
+    from graphatoms.system.bonds import BondGraph
+
+    numbers, pair, coordination, key_method = args
+    bg = BondGraph(numbers=numbers, pair=pair, coordination=coordination)
+    fml = Symbols(numbers).get_chemical_formula("metal")
+    return f"{fml}-{bg.get_canonical_key(key_method)}"
+
 
 class DatabaseABC(Mapping[str, Atoms]):
-    """Read-mostly mapping from record key to ``ase.Atoms``.
+    """Read-mostly mapping from record key to ``ase.Atoms`` / ``SysGraph``.
 
-    Keys come from ``SysGraph.get_key_for_metadata``, so the same structure
-    always maps to the same key in every backend. Records are added with
-    :meth:`add` / :meth:`add_many` and are never overwritten or removed.
+    Keys come from ``SysGraph.get_key_for_metadata`` (or ``bliss_sparse`` when
+    ``key_method="bliss_sparse"``), so the same structure always maps to the
+    same key in every backend. Records are added with :meth:`add` /
+    :meth:`add_many` and are never overwritten or removed.
     """
 
     @abstractmethod
@@ -23,13 +57,24 @@ class DatabaseABC(Mapping[str, Atoms]):
         *,
         append: bool = True,
         use_positions_uuid: bool = False,
+        key_method: Literal["bliss", "bliss_sparse"] = "bliss",
     ) -> None:
         """Initialize the database."""
+        if key_method not in ("bliss", "bliss_sparse"):
+            raise ValueError(
+                "key_method must be 'bliss' or 'bliss_sparse', "
+                f"got {key_method!r}."
+            )
         self.use_positions_uuid = bool(use_positions_uuid)
+        self.key_method: Literal["bliss", "bliss_sparse"] = key_method
 
     def key_of(self, value: SysGraph) -> str:
         """Return the key under which ``value`` is (or would be) stored."""
-        return value.get_key_for_metadata(self.use_positions_uuid)
+        if self.key_method == "bliss":
+            return value.get_key_for_metadata(self.use_positions_uuid)
+        return _key_for_record(
+            (value, self.use_positions_uuid, self.key_method)
+        )
 
     @override
     def __contains__(self, key: object) -> bool:
@@ -50,10 +95,32 @@ class DatabaseABC(Mapping[str, Atoms]):
     def _save(self, key: str, value: SysGraph) -> None:
         """Store ``value`` under ``key``; ``key`` is new."""
 
-    def _save_many(self, items: list[tuple[str, SysGraph]]) -> None:
+    def _save_many(
+        self, items: list[tuple[str, SysGraph]], *, workers: int = 1
+    ) -> None:
         """Store several new records; backends may batch this."""
         for key, value in items:
             self._save(key, value)
+
+    def get_graph(
+        self,
+        key: str,
+        *,
+        cls: type[T_Graph] = SysGraph,  # type: ignore[assignment]
+    ) -> T_Graph:
+        """Read ``key`` directly as a :class:`SysGraph` (or subclass)."""
+        atoms = self[key]
+        return cls.from_ase(atoms, parse_bonds=None)
+
+    def get_many_graphs(
+        self,
+        keys: Iterable[str],
+        *,
+        cls: type[T_Graph] = SysGraph,  # type: ignore[assignment]
+        workers: int = 1,
+    ) -> dict[str, T_Graph]:
+        """Read multiple records as ``SysGraph`` instances keyed by key."""
+        return {k: self.get_graph(k, cls=cls) for k in keys}
 
     def _check_same(
         self, key: str, value: SysGraph, check_threshold: float
@@ -96,15 +163,40 @@ class DatabaseABC(Mapping[str, Atoms]):
         values: Iterable[SysGraph],
         check_positions: bool = True,
         check_threshold: float = 0.05,  # Angstrom
+        *,
+        workers: int = 1,
     ) -> int:
-        """Add several values in one batch; return how many were stored.
+        """Add several values in one batch; return how many were stored."""
+        vals = list(values)
+        if workers == 1 or len(vals) <= 1:
+            keys = [self.key_of(value) for value in vals]
+        else:
+            from graphatoms.parallel import parallel_map
 
-        Duplicates (in the database or within ``values``) are skipped and
-        checked as in :meth:`add`.
-        """
+            if not self.use_positions_uuid:
+                keys = parallel_map(
+                    _key_for_topology,
+                    [
+                        (
+                            value.numbers,
+                            value.pair,
+                            value.coordination,
+                            self.key_method,
+                        )
+                        for value in vals
+                    ],
+                    workers=workers,
+                    backend="process",
+                )
+            else:
+                keys = parallel_map(
+                    _key_for_record,
+                    [(value, True, self.key_method) for value in vals],
+                    workers=workers,
+                    backend="process",
+                )
         new: dict[str, SysGraph] = {}
-        for value in values:
-            key = self.key_of(value)
+        for key, value in zip(keys, vals, strict=True):
             if key in new:
                 if check_positions:
                     vdiff = value.positions - new[key].positions
@@ -119,5 +211,5 @@ class DatabaseABC(Mapping[str, Atoms]):
             else:
                 new[key] = value
         if new:
-            self._save_many(list(new.items()))
+            self._save_many(list(new.items()), workers=workers)
         return len(new)

@@ -1,4 +1,22 @@
 import numpy as np
+from functools import lru_cache
+
+
+@lru_cache(maxsize=16)
+def _fibonacci_lattice_cached(n: int) -> np.ndarray:
+    arange = np.arange(n)
+    a = 2 * arange + 1
+    theta = np.arccos(1 - a / n)
+    psi = (1 + np.sqrt(5)) / 2 * a * np.pi
+    result = np.column_stack(
+        [
+            np.sin(theta) * np.cos(psi),
+            np.sin(theta) * np.sin(psi),
+            np.cos(theta),
+        ]
+    )
+    result.setflags(write=False)
+    return result
 
 
 def fibonacci_lattice(n: int) -> np.ndarray:
@@ -6,21 +24,13 @@ def fibonacci_lattice(n: int) -> np.ndarray:
 
     https://pubs.acs.org/doi/suppl/10.1021/acscatal.3c04964/suppl_file/cs3c04964_si_001.pdf
     """
-    n = int(n)
-    arange = np.arange(n)
-    a = 2 * arange + 1
-    theta = np.arccos(1 - a / n)
-    psi = (1 + np.sqrt(5)) / 2 * a * np.pi
-    return np.column_stack(
-        [
-            np.sin(theta) * np.cos(psi),
-            np.sin(theta) * np.sin(psi),
-            np.cos(theta),
-        ]
-    )
+    return _fibonacci_lattice_cached(int(n))
 
 
-def inverse_3d_sphere_surface_sampling(n: int) -> np.ndarray:
+def inverse_3d_sphere_surface_sampling(
+    n: int,
+    rng: np.random.Generator | int | None = None,
+) -> np.ndarray:
     """The 3D Sphere Surface Sampling Based on Inverse Transform.
 
     Reference:
@@ -30,12 +40,21 @@ def inverse_3d_sphere_surface_sampling(n: int) -> np.ndarray:
 
     Args:
         n (int): the number of points for sampling.
+        rng (np.random.Generator | int, optional): Random generator or integer
+            seed. Defaults to a fresh ``np.random.default_rng()`` so calls are
+            thread-safe and never touch global random state.
 
     Returns:
         np.ndarray: (2n, 3) shape float numpy.ndarray for half sphere
     """
-    u = np.random.uniform(0, 1, size=n)
-    v = np.random.uniform(0, 1, size=n)
+    if rng is None:
+        gen = np.random.default_rng()
+    elif isinstance(rng, np.random.Generator):
+        gen = rng
+    else:
+        gen = np.random.default_rng(rng)
+    u = gen.uniform(0, 1, size=n)
+    v = gen.uniform(0, 1, size=n)
     # inversion method
     phi = v * 2 * np.pi
     cos_theta = 1 - u

@@ -23,6 +23,7 @@ system layer and the runner layer without circular imports.
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 import warnings
 from dataclasses import dataclass
 from math import sqrt
@@ -30,9 +31,26 @@ from typing import Any
 
 import numpy as np
 from numpy.typing import ArrayLike
-from scipy.spatial.distance import cdist
+
+
+def _pairwise_dist(points: np.ndarray) -> np.ndarray:
+    """Lazily compute the pairwise Euclidean distance matrix."""
+    from scipy.spatial.distance import cdist
+
+    return cdist(points, points)
+
+
+def _condensed_dist(points: np.ndarray) -> np.ndarray:
+    """Lazily compute the condensed upper-triangle pairwise distances."""
+    if len(points) < 2:
+        return np.empty(0, dtype=float)
+    from scipy.spatial.distance import pdist
+
+    return pdist(points)
+
 
 __all__ = [
+    "ITLEEReference",
     "ITLIEEResult",
     "delta_from_energy_error",
     "itlee_check_permutation",
@@ -126,10 +144,29 @@ def _same_color_multiset(ref: np.ndarray, cur: np.ndarray) -> bool:
 def _min_positive_pair_distance(points: np.ndarray) -> float:
     if len(points) < 2:
         return float("inf")
-    d = cdist(points, points)
-    np.fill_diagonal(d, np.inf)
-    result = float(np.min(d))
+    return _min_positive_pair_distance_from_condensed(_condensed_dist(points))
+
+
+def _min_positive_pair_distance_from_condensed(pdist_vec: np.ndarray) -> float:
+    """Minimum pairwise distance from a condensed ``pdist`` vector."""
+    if pdist_vec.size == 0:
+        return float("inf")
+    result = float(np.min(pdist_vec))
     return result if result > 1e-12 else 0.0
+
+
+def _min_positive_pair_distance_from_dist(d: np.ndarray) -> float:
+    """Minimum off-diagonal distance from a precomputed distance matrix."""
+    n = len(d)
+    if n < 2:
+        return float("inf")
+    # Inspect upper-triangular rows without copying the full (n, n) matrix.
+    best = float("inf")
+    for i in range(n - 1):
+        val = float(np.min(d[i, i + 1 :]))
+        if val < best:
+            best = val
+    return best if best > 1e-12 else 0.0
 
 
 def max_safe_delta(positions: ArrayLike) -> float:
@@ -223,17 +260,57 @@ def _result_from_permutation(
     )
 
 
-def _fingerprint(
-    positions: np.ndarray,
+def _fingerprint_from_condensed(
+    pdist_vec: np.ndarray,
+    colors: np.ndarray,
+    n: int,
+) -> dict[tuple[Any, Any], np.ndarray]:
+    """Return sorted inner distances grouped by colour pairs from ``pdist``."""
+    result: dict[tuple[Any, Any], np.ndarray] = {}
+    unique = list(np.unique(colors))
+    if len(unique) == 1:
+        c0 = unique[0]
+        result[(c0, c0)] = np.sort(pdist_vec)
+        return result
+    # Map condensed index for pair (a, b) with a < b:
+    #   idx(a, b) = n * a - a * (a + 1) // 2 + (b - a - 1)
+    color_idx = [np.flatnonzero(colors == c) for c in unique]
+    for i, c1 in enumerate(unique):
+        idx1 = color_idx[i]
+        for j in range(i, len(unique)):
+            c2 = unique[j]
+            idx2 = color_idx[j]
+            if i == j:
+                r, c = np.triu_indices(len(idx1), k=1)
+                a = idx1[r]
+                b = idx1[c]
+            else:
+                a_grid = np.broadcast_to(
+                    idx1[:, None], (len(idx1), len(idx2))
+                ).ravel()
+                b_grid = np.broadcast_to(
+                    idx2[None, :], (len(idx1), len(idx2))
+                ).ravel()
+                a = np.minimum(a_grid, b_grid)
+                b = np.maximum(a_grid, b_grid)
+            if a.size == 0:
+                result[(c1, c2)] = np.empty(0, dtype=float)
+            else:
+                flat = n * a - (a * (a + 1)) // 2 + (b - a - 1)
+                result[(c1, c2)] = np.sort(pdist_vec[flat])
+    return result
+
+
+def _fingerprint_from_dist(
+    d: np.ndarray,
     colors: np.ndarray,
 ) -> dict[tuple[Any, Any], np.ndarray]:
-    """Return sorted inner distances grouped by colour pairs."""
+    """Return sorted inner distances grouped by colour pairs from ``d``."""
     result: dict[tuple[Any, Any], np.ndarray] = {}
-    d = cdist(positions, positions)
     unique = list(np.unique(colors))
     for i, c1 in enumerate(unique):
+        idx1 = np.flatnonzero(colors == c1)
         for c2 in unique[i:]:
-            idx1 = np.flatnonzero(colors == c1)
             idx2 = np.flatnonzero(colors == c2)
             if c1 == c2:
                 rows, cols = np.triu_indices(len(idx1), k=1)
@@ -244,16 +321,22 @@ def _fingerprint(
     return result
 
 
-def _fingerprint_ok(
-    ref: np.ndarray,
-    cur: np.ndarray,
-    ref_colors: np.ndarray,
-    cur_colors: np.ndarray,
+def _fingerprint(
+    positions: np.ndarray,
+    colors: np.ndarray,
+) -> dict[tuple[Any, Any], np.ndarray]:
+    """Return sorted inner distances grouped by colour pairs."""
+    return _fingerprint_from_condensed(
+        _condensed_dist(positions), colors, len(positions)
+    )
+
+
+def _fingerprint_ok_from_fp(
+    fp_ref: dict[tuple[Any, Any], np.ndarray],
+    fp_cur: dict[tuple[Any, Any], np.ndarray],
     delta: float,
 ) -> bool:
-    """Cheap necessary condition based on sorted inner distances."""
-    fp_ref = _fingerprint(ref, ref_colors)
-    fp_cur = _fingerprint(cur, cur_colors)
+    """Cheap necessary condition based on precomputed sorted distances."""
     if set(fp_ref) != set(fp_cur):
         return False
     threshold = sqrt(2.0) * delta + 1e-12
@@ -263,10 +346,67 @@ def _fingerprint_ok(
             return False
         if len(values_ref) == 0:
             continue
-        diff = np.abs(np.sort(values_ref) - np.sort(values_cur)).max()
+        # Both arrays are already sorted in `_fingerprint_from_dist`.
+        diff = np.abs(values_ref - values_cur).max()
         if float(diff) > threshold:
             return False
     return True
+
+
+def _fingerprint_ok(
+    ref: np.ndarray,
+    cur: np.ndarray,
+    ref_colors: np.ndarray,
+    cur_colors: np.ndarray,
+    delta: float,
+    *,
+    fp_ref: dict[tuple[Any, Any], np.ndarray] | None = None,
+    fp_cur: dict[tuple[Any, Any], np.ndarray] | None = None,
+) -> bool:
+    """Cheap necessary condition based on sorted inner distances."""
+    if fp_ref is None:
+        fp_ref = _fingerprint(ref, ref_colors)
+    if fp_cur is None:
+        fp_cur = _fingerprint(cur, cur_colors)
+    return _fingerprint_ok_from_fp(fp_ref, fp_cur, delta)
+
+
+def _procrustes_l2(
+    ref: np.ndarray,
+    cur: np.ndarray,
+    allow_reflection: bool = False,
+) -> float:
+    """Return the optimal Procrustes L2 residual without allocating arrays.
+
+    Uses ``||ref_c - cur_c R^T||_F^2 = ||ref_c||_F^2 + ||cur_c||_F^2
+    - 2 (s0 + s1 + sigma * s2)`` where ``s`` are the singular values of
+    ``cur_c.T @ ref_c`` and ``sigma`` is -1 when a reflection correction is
+    applied.
+    """
+    ref_centroid = ref.mean(axis=0)
+    cur_centroid = cur.mean(axis=0)
+    ref_c = ref - ref_centroid
+    cur_c = cur - cur_centroid
+    if len(ref) == 0:
+        return 0.0
+    cross = cur_c.T @ ref_c
+    u, s, vt = np.linalg.svd(cross)
+    sign = 1.0
+    if not allow_reflection:
+        rotation = vt.T @ u.T
+        if np.linalg.det(rotation) < 0:
+            sign = -1.0
+    sv_sum = (
+        float(np.sum(s[:-1]) + sign * s[-1])
+        if len(s) == 3
+        else float(np.sum(s))
+    )
+    l2_sq = (
+        float(np.sum(ref_c * ref_c))
+        + float(np.sum(cur_c * cur_c))
+        - 2.0 * sv_sum
+    )
+    return sqrt(max(l2_sq, 0.0))
 
 
 def _anchor_index(ref: np.ndarray, ref_colors: np.ndarray) -> int:
@@ -290,6 +430,8 @@ def _match_permutation(
     *,
     allow_reflection: bool,
     max_branches: int,
+    d_ref: np.ndarray | None = None,
+    d_cur: np.ndarray | None = None,
 ) -> np.ndarray | None:
     """Search for a valid permutation using anchors and inner distances."""
     n = len(ref)
@@ -300,8 +442,10 @@ def _match_permutation(
     if n == 1:
         return np.array([0], dtype=int)
 
-    d_ref = cdist(ref, ref)
-    d_cur = cdist(cur, cur)
+    if d_ref is None:
+        d_ref = _pairwise_dist(ref)
+    if d_cur is None:
+        d_cur = _pairwise_dist(cur)
     threshold = sqrt(2.0) * delta + 1e-12
     anchor = _anchor_index(ref, ref_colors)
 
@@ -313,28 +457,33 @@ def _match_permutation(
     branches = [0]
     exhausted = [False]
 
+    assigned_ref_buf = np.empty(n, dtype=np.intp)
+    assigned_cur_buf = np.empty(n, dtype=np.intp)
+
     def search(
-        assigned_ref: list[int],
-        assigned_cur: list[int],
+        init_ref: int,
+        init_cur: int,
         used: np.ndarray,
         candidates: list[list[int]],
         order: list[int],
         depth: int,
     ) -> np.ndarray | None:
-        """Depth-first search with an explicit stack.
+        """Depth-first search with an explicit stack and preallocated buffers.
 
         Visits candidates in exactly the order of the former recursive
         version, so the first valid permutation is the same, but the depth
-        is no longer limited by Python's recursion limit.
+        is no longer limited by Python's recursion limit and the inner loop
+        indexes with NumPy slices instead of converting Python lists.
         """
-        # `cursor[d]` is the next candidate position to try at depth d.
-        # Entering depth d + 1 means one assignment was pushed at depth d;
-        # going back to depth d pops it again.
         cursor = [0] * (len(order) + 1)
+        assigned_ref_buf[0] = init_ref
+        assigned_cur_buf[0] = init_cur
+        assigned_len = 1
 
         def pop() -> None:
-            used[assigned_cur.pop()] = False
-            assigned_ref.pop()
+            nonlocal assigned_len
+            assigned_len -= 1
+            used[assigned_cur_buf[assigned_len]] = False
 
         d = depth
         while True:
@@ -342,7 +491,9 @@ def _match_permutation(
                 return None
             if d == len(order):
                 permutation = np.empty(n, dtype=int)
-                permutation[assigned_ref] = assigned_cur
+                permutation[assigned_ref_buf[:assigned_len]] = assigned_cur_buf[
+                    :assigned_len
+                ]
                 result = _result_from_permutation(
                     ref,
                     cur,
@@ -352,9 +503,6 @@ def _match_permutation(
                     allow_reflection=allow_reflection,
                 )
                 if result.is_valid:
-                    # Leave the caller's lists as they were passed in.
-                    for _ in range(d - depth):
-                        pop()
                     return permutation
                 d -= 1
                 pop()
@@ -362,16 +510,16 @@ def _match_permutation(
 
             i = order[d]
             cands = candidates[d]
+            ref_slice = assigned_ref_buf[:assigned_len]
+            cur_slice = assigned_cur_buf[:assigned_len]
+            d_ref_i = d_ref[i, ref_slice]
             advanced = False
             while cursor[d] < len(cands):
                 j = cands[cursor[d]]
                 cursor[d] += 1
                 if used[j]:
                     continue
-                if np.any(
-                    np.abs(d_ref[i, assigned_ref] - d_cur[j, assigned_cur])
-                    > threshold
-                ):
+                if np.any(np.abs(d_ref_i - d_cur[j, cur_slice]) > threshold):
                     continue
 
                 branches[0] += 1
@@ -379,22 +527,19 @@ def _match_permutation(
                     exhausted[0] = True
                     return None
 
-                assigned_ref.append(i)
-                assigned_cur.append(j)
+                assigned_ref_buf[assigned_len] = i
+                assigned_cur_buf[assigned_len] = j
+                assigned_len += 1
                 used[j] = True
                 # Partial Procrustes pruning once we have four points.
-                if len(assigned_ref) >= 4:
-                    partial = _result_from_permutation(
-                        ref[assigned_ref],
-                        cur[assigned_cur],
-                        np.arange(len(assigned_ref), dtype=int),
-                        delta,
-                        ambiguous=False,
+                if assigned_len >= 4:
+                    partial_l2 = _procrustes_l2(
+                        ref[assigned_ref_buf[:assigned_len]],
+                        cur[assigned_cur_buf[:assigned_len]],
                         allow_reflection=allow_reflection,
                     )
-                    if partial.l2 > delta + 1e-12:
-                        assigned_ref.pop()
-                        assigned_cur.pop()
+                    if partial_l2 > delta + 1e-12:
+                        assigned_len -= 1
                         used[j] = False
                         continue
                 advanced = True
@@ -436,8 +581,8 @@ def _match_permutation(
         used = np.zeros(n, dtype=bool)
         used[anchor_cur] = True
         result = search(
-            [anchor],
-            [int(anchor_cur)],
+            anchor,
+            int(anchor_cur),
             used,
             ordered_candidates,
             order,
@@ -455,6 +600,126 @@ def _match_permutation(
             stacklevel=2,
         )
     return None
+
+
+class ITLEEReference:
+    """Cached ITLEE invariants for a reference point cloud.
+
+    Stores the condensed upper-triangle ``pdist`` vector (half the memory of a
+    dense ``(n, n)`` matrix) and expands :attr:`d` lazily only when accessed
+    or when a candidate passes the sorted colour-pair distance fingerprint and
+    enters permutation search.
+    """
+
+    __slots__ = (
+        "_d_cache",
+        "_pdist",
+        "colors",
+        "fingerprint",
+        "n",
+        "positions",
+        "r_min",
+    )
+
+    def __init__(
+        self,
+        positions: ArrayLike,
+        colors: ArrayLike | None = None,
+    ) -> None:
+        self.positions = _as_positions(positions, "ref_positions")
+        self.n = len(self.positions)
+        self.colors = _as_colors(colors, self.n, "ref_colors")
+        self._pdist = _condensed_dist(self.positions)
+        self._d_cache: np.ndarray | None = None
+        self.fingerprint = _fingerprint_from_condensed(
+            self._pdist, self.colors, self.n
+        )
+        self.r_min = _min_positive_pair_distance_from_condensed(self._pdist)
+
+    @property
+    def d(self) -> np.ndarray:
+        """Full ``(n, n)`` pairwise distance matrix, expanded lazily."""
+        if self._d_cache is None:
+            if self.n == 0:
+                self._d_cache = np.empty((0, 0), dtype=float)
+            elif self.n == 1:
+                self._d_cache = np.zeros((1, 1), dtype=float)
+            else:
+                from scipy.spatial.distance import squareform
+
+                self._d_cache = squareform(self._pdist)
+        return self._d_cache
+
+    def equiv(
+        self,
+        cur_positions: ArrayLike,
+        delta: float,
+        *,
+        cur_colors: ArrayLike | None = None,
+        allow_reflection: bool = False,
+        max_branches: int = 200_000,
+    ) -> ITLIEEResult | None:
+        """Return the first ITLEE-equivalent mapping to ``cur_positions``."""
+        cur = _as_positions(cur_positions, "cur_positions")
+        if self.n != len(cur):
+            return None
+        if delta <= 0:
+            raise ValueError("delta must be positive.")
+        cur_colors_arr = _as_colors(cur_colors, len(cur), "cur_colors")
+        if not _same_color_multiset(self.colors, cur_colors_arr):
+            return None
+        if self.n == 0:
+            return _result_from_permutation(
+                self.positions,
+                cur,
+                np.array([], dtype=int),
+                delta,
+                ambiguous=False,
+                allow_reflection=allow_reflection,
+            )
+        pdist_cur = _condensed_dist(cur)
+        fp_cur = _fingerprint_from_condensed(pdist_cur, cur_colors_arr, self.n)
+        if not _fingerprint_ok_from_fp(self.fingerprint, fp_cur, float(delta)):
+            return None
+        if self.n == 1:
+            d_cur = np.zeros((1, 1), dtype=float)
+        else:
+            from scipy.spatial.distance import squareform
+
+            d_cur = squareform(pdist_cur)
+        permutation = _match_permutation(
+            self.positions,
+            cur,
+            self.colors,
+            cur_colors_arr,
+            delta,
+            allow_reflection=allow_reflection,
+            max_branches=max_branches,
+            d_ref=self.d,
+            d_cur=d_cur,
+        )
+        if permutation is None:
+            return None
+        r_min = min(
+            self.r_min,
+            _min_positive_pair_distance_from_condensed(pdist_cur),
+        )
+        ambiguous = bool(np.isfinite(r_min) and delta >= r_min)
+        if ambiguous:
+            warnings.warn(
+                f"delta={delta:.3f} >= r_min={r_min:.3f}; "
+                "the ITLEE result is ambiguous.",
+                RuntimeWarning,
+                stacklevel=2,
+            )
+        return _result_from_permutation(
+            self.positions,
+            cur,
+            permutation,
+            delta,
+            ambiguous=ambiguous,
+            allow_reflection=allow_reflection,
+        )
 
 
 def itlee_check_permutation(
@@ -526,25 +791,96 @@ def itlee_check_permutation(
     return result if result.is_valid else None
 
 
+def _itlee_rows_batch(
+    ref_c: np.ndarray,
+    cur_blk: np.ndarray,
+    delta: float,
+    allow_reflection: bool,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Compute ``(valid, rmsd)`` for a batch of aligned candidate clouds."""
+    cur_mean = cur_blk.mean(axis=1, keepdims=True)
+    cur_c = cur_blk - cur_mean
+    cross = np.einsum("mki,kj->mij", cur_c, ref_c)
+    u, _, vt = np.linalg.svd(cross)
+    rotation = np.swapaxes(vt, 1, 2) @ np.swapaxes(u, 1, 2)
+    if not allow_reflection:
+        flip = np.linalg.det(rotation) < 0
+        if np.any(flip):
+            vt = vt.copy()
+            vt[flip, -1, :] *= -1.0
+            rotation[flip] = np.swapaxes(vt[flip], 1, 2) @ np.swapaxes(
+                u[flip], 1, 2
+            )
+    fitted = np.einsum("mki,mji->mkj", cur_c, rotation)
+    distances = np.linalg.norm(ref_c[None] - fitted, axis=-1)
+    l2 = np.linalg.norm(distances, axis=1)
+    rmsd = np.sqrt(np.mean(distances**2, axis=1))
+    return l2 <= delta + 1e-12, rmsd
+
+
+def _itlee_rows_rmin_chunk(cur_blk: np.ndarray) -> np.ndarray:
+    """Minimum positive pair distance per row in bounded memory.
+
+    For small clouds (``k <= 32``) a memory-capped 4D batch is fast; for
+    larger clouds ``scipy.spatial.distance.pdist`` runs row-by-row in C with
+    O(k^2 / 2) scratch instead of allocating a ``(chunk, k, k, 3)`` tensor
+    (e.g. 703 MB -> <2 MB at ``m=512, k=150``).
+    """
+    m, k = cur_blk.shape[:2]
+    if k < 2:
+        return np.full(m, np.inf)
+    if k > 32:
+        from scipy.spatial.distance import pdist
+
+        out = np.empty(m, dtype=float)
+        for r in range(m):
+            val = float(pdist(cur_blk[r]).min())
+            out[r] = val if val > 1e-12 else 0.0
+        return out
+    # Cap temporary (sub, k, k, 3) float64 tensor to ~8 MiB.
+    sub = max(1, (8 << 20) // (k * k * 24))
+    if m <= sub:
+        diff = cur_blk[:, :, None, :] - cur_blk[:, None, :, :]
+        d = np.linalg.norm(diff, axis=-1)
+        d[:, np.arange(k), np.arange(k)] = np.inf
+        r_cur = d.reshape(m, -1).min(axis=1)
+        return np.where(r_cur > 1e-12, r_cur, 0.0)
+    out = np.empty(m, dtype=float)
+    diag = np.arange(k)
+    for s in range(0, m, sub):
+        e = min(s + sub, m)
+        blk = cur_blk[s:e]
+        diff = blk[:, :, None, :] - blk[:, None, :, :]
+        d = np.linalg.norm(diff, axis=-1)
+        d[:, diag, diag] = np.inf
+        r_cur = d.reshape(e - s, -1).min(axis=1)
+        out[s:e] = np.where(r_cur > 1e-12, r_cur, 0.0)
+    return out
+
+
 def itlee_check_rows(
     ref_positions: ArrayLike,
     cur_positions: ArrayLike,
     delta: float,
     *,
     allow_reflection: bool = False,
+    workers: int = 1,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Vectorised :func:`itlee_check_permutation` for many aligned clouds.
 
     Row ``r`` of ``cur_positions`` is compared with ``ref_positions`` under
     the identity mapping, exactly as ``itlee_check_permutation(ref,
     cur[r], arange(k), delta)`` would do (colours must be checked by the
-    caller).  All rows are fitted in one batched SVD.
+    caller).  All rows are fitted in one batched SVD (or chunked across
+    threads when ``workers > 1``).
 
     Args:
         ref_positions: Reference cloud, shape ``(k, 3)``.
         cur_positions: Candidate clouds, shape ``(m, k, 3)``.
         delta: L2 tolerance (Angstrom).
         allow_reflection: Allow improper rotations.
+        workers: Worker threads for chunked evaluation (``1`` = serial,
+            ``<= 0`` = all CPUs).
 
     Returns:
         tuple[np.ndarray, np.ndarray]: ``valid`` (bool, ``(m,)``) and
@@ -567,12 +903,26 @@ def itlee_check_rows(
 
     # Ambiguity warning, as in the scalar version (r_min of both clouds).
     r_ref = _min_positive_pair_distance(ref)
+    rmin_chunk = 512
     if k >= 2:
-        diff = cur[:, :, None, :] - cur[:, None, :, :]
-        d = np.linalg.norm(diff, axis=-1)
-        d[:, np.arange(k), np.arange(k)] = np.inf
-        r_cur = d.reshape(m, -1).min(axis=1)
-        r_cur = np.where(r_cur > 1e-12, r_cur, 0.0)
+        rmin_ranges = [
+            (st, min(st + rmin_chunk, m)) for st in range(0, m, rmin_chunk)
+        ]
+        if workers != 1 and len(rmin_ranges) > 1:
+            n_workers = None if int(workers) <= 0 else int(workers)
+            with ThreadPoolExecutor(max_workers=n_workers) as executor:
+                parts = list(
+                    executor.map(
+                        lambda rg: _itlee_rows_rmin_chunk(cur[rg[0] : rg[1]]),
+                        rmin_ranges,
+                    )
+                )
+            r_cur = np.concatenate(parts)
+        else:
+            parts = [
+                _itlee_rows_rmin_chunk(cur[st:sp_]) for st, sp_ in rmin_ranges
+            ]
+            r_cur = np.concatenate(parts)
     else:
         r_cur = np.full(m, np.inf)
     r_min = np.minimum(r_ref, r_cur)
@@ -585,24 +935,29 @@ def itlee_check_rows(
         )
 
     ref_c = ref - ref.mean(axis=0)
-    cur_mean = cur.mean(axis=1, keepdims=True)
-    cur_c = cur - cur_mean
-    cross = np.einsum("mki,kj->mij", cur_c, ref_c)
-    u, _, vt = np.linalg.svd(cross)
-    rotation = np.swapaxes(vt, 1, 2) @ np.swapaxes(u, 1, 2)
-    if not allow_reflection:
-        flip = np.linalg.det(rotation) < 0
-        if np.any(flip):
-            vt = vt.copy()
-            vt[flip, -1, :] *= -1.0
-            rotation[flip] = np.swapaxes(vt[flip], 1, 2) @ np.swapaxes(
-                u[flip], 1, 2
+    batch_chunk = 1024
+    ranges = [(st, min(st + batch_chunk, m)) for st in range(0, m, batch_chunk)]
+    if len(ranges) == 1:
+        return _itlee_rows_batch(ref_c, cur, delta, allow_reflection)
+    if workers != 1:
+        n_workers = None if int(workers) <= 0 else int(workers)
+        with ThreadPoolExecutor(max_workers=n_workers) as executor:
+            results = list(
+                executor.map(
+                    lambda rg: _itlee_rows_batch(
+                        ref_c, cur[rg[0] : rg[1]], delta, allow_reflection
+                    ),
+                    ranges,
+                )
             )
-    fitted = np.einsum("mki,mji->mkj", cur_c, rotation)
-    distances = np.linalg.norm(ref_c[None] - fitted, axis=-1)
-    l2 = np.linalg.norm(distances, axis=1)
-    rmsd = np.sqrt(np.mean(distances**2, axis=1))
-    return l2 <= delta + 1e-12, rmsd
+    else:
+        results = [
+            _itlee_rows_batch(ref_c, cur[st:sp_], delta, allow_reflection)
+            for st, sp_ in ranges
+        ]
+    valid = np.concatenate([r[0] for r in results])
+    rmsd = np.concatenate([r[1] for r in results])
+    return valid, rmsd
 
 
 def itlee_equiv(
@@ -657,44 +1012,11 @@ def itlee_equiv(
             allow_reflection=allow_reflection,
         )
 
-    if not _fingerprint_ok(
-        ref,
+    reference = ITLEEReference(ref, ref_colors_arr)
+    return reference.equiv(
         cur,
-        ref_colors_arr,
-        cur_colors_arr,
         delta,
-    ):
-        return None
-
-    permutation = _match_permutation(
-        ref,
-        cur,
-        ref_colors_arr,
-        cur_colors_arr,
-        delta,
+        cur_colors=cur_colors_arr,
         allow_reflection=allow_reflection,
         max_branches=max_branches,
-    )
-    if permutation is None:
-        return None
-
-    r_min = min(
-        _min_positive_pair_distance(ref),
-        _min_positive_pair_distance(cur),
-    )
-    ambiguous = bool(np.isfinite(r_min) and delta >= r_min)
-    if ambiguous:
-        warnings.warn(
-            f"delta={delta:.3f} >= r_min={r_min:.3f}; "
-            "the ITLEE result is ambiguous.",
-            RuntimeWarning,
-            stacklevel=2,
-        )
-    return _result_from_permutation(
-        ref,
-        cur,
-        permutation,
-        delta,
-        ambiguous=ambiguous,
-        allow_reflection=allow_reflection,
     )

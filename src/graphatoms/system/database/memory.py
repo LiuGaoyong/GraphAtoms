@@ -1,16 +1,19 @@
 """The in-memory database class based on `dict`."""
 
-from collections.abc import Iterator, Mapping
-from typing import override
+from collections.abc import Iterable, Iterator, Mapping
+from typing import Literal, TypeVar, override
 
+import numpy as np
 from ase import Atoms
 
 from graphatoms.system import SysGraph
 from graphatoms.system.database.abc import DatabaseABC
 
+T_Graph = TypeVar("T_Graph", bound=SysGraph)
+
 
 class DictDB(DatabaseABC):
-    """The in-memory database class based on `dict`."""
+    """The in-memory database class storing ``SysGraph`` instances directly."""
 
     @override
     def __init__(
@@ -18,10 +21,15 @@ class DictDB(DatabaseABC):
         *,
         append: bool = True,
         use_positions_uuid: bool = False,
+        key_method: Literal["bliss", "bliss_sparse"] = "bliss",
     ) -> None:
         """Initialize the database."""
-        super().__init__(append=append, use_positions_uuid=use_positions_uuid)
-        self.__data: dict[str, Atoms] = {}
+        super().__init__(
+            append=append,
+            use_positions_uuid=use_positions_uuid,
+            key_method=key_method,
+        )
+        self.__data: dict[str, SysGraph] = {}
 
     @override
     def __len__(self) -> int:
@@ -37,13 +45,48 @@ class DictDB(DatabaseABC):
 
     @override
     def __getitem__(self, key: str) -> Atoms:
-        return self.__data.__getitem__(key)
+        return self.__data[key].to_ase()
+
+    @override
+    def get_graph(
+        self,
+        key: str,
+        *,
+        cls: type[T_Graph] = SysGraph,  # type: ignore[assignment]
+    ) -> T_Graph:
+        obj = self.__data[key]
+        if isinstance(obj, cls):
+            return obj
+        return cls.from_dict(obj.to_dict(), parse_bonds=None)
+
+    @override
+    def get_many_graphs(
+        self,
+        keys: Iterable[str],
+        *,
+        cls: type[T_Graph] = SysGraph,  # type: ignore[assignment]
+        workers: int = 1,
+    ) -> dict[str, T_Graph]:
+        return {k: self.get_graph(k, cls=cls) for k in keys}
 
     @property
     @override
     def allthing(self) -> Mapping[str, Atoms]:
-        return self.__data
+        return {k: v.to_ase() for k, v in self.__data.items()}
+
+    @override
+    def _check_same(
+        self, key: str, value: SysGraph, check_threshold: float
+    ) -> None:
+        vdiff = value.positions - self.__data[key].positions
+        if not np.all(np.abs(vdiff) < check_threshold):
+            raise ValueError(
+                f"A record with key {key!r} already exists but its "
+                "positions differ from the new value by up to "
+                f"{np.max(np.abs(vdiff)):.4f} Angstrom (threshold "
+                f"{check_threshold} Angstrom)."
+            )
 
     @override
     def _save(self, key: str, value: SysGraph) -> None:
-        self.__data[key] = value.to_ase()
+        self.__data[key] = value

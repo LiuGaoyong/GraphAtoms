@@ -67,8 +67,7 @@ def test_local_key_immune_to_substrate_bond_cutoff_jitter() -> None:
     o_nbrs = [
         i
         for i in range(n_sub)
-        if slab.numbers[i] == 8
-        and slab.get_distance(ca_idx, i, mic=True) < 2.6
+        if slab.numbers[i] == 8 and slab.get_distance(ca_idx, i, mic=True) < 2.6
     ]
     assert o_nbrs
     o_idx = o_nbrs[0]

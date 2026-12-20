@@ -1,6 +1,168 @@
 # Changelog
 
-## Unreleased (4.0)
+All notable releases of `graphatoms` are linked to their corresponding
+[PyPI release history](https://pypi.org/project/graphatoms/#history).
+
+## [4.1.0] - Unreleased
+
+### Breaking changes
+
+- `BondGraph.get_match_mode`, `SysGraph.get_match_mode`, `match` and
+  `match_itlee` now default to `return_match_target=False`, returning compact
+  `int32` `(N_match, N_pattern)` rows with no `-1` padding instead of the
+  legacy dense `(N_match, N_system)` layout.  Passing
+  `return_match_target="sparse"` returns a zero-padding `(N_match, N_system)`
+  CSR matrix storing 1-based pattern indices (`match_rows_to_sparse`), while
+  `return_match_target=True` still returns the dense layout with a
+  `DeprecationWarning`.  `matchmode2nmatch` raises `ValueError` for dense
+  target layouts; use the new exact `count_match_sites(rows, active_cols=...)`
+  / `count_distinct_sites`, `deduplicate_match_sites(rows)` /
+  `unique_sites=True`, and `only_count=True` now returns the number of
+  distinct unordered target-atom sets.
+- `SysGraph.update_adsorption` now defaults to `mark_as_core=False` so newly
+  added adsorbate atoms do not overwrite substrate site-core tags (pass
+  `mark_as_core=True` for the previous behaviour).
+- `System.get_site_core(reduce_method="wl")` now sorts per-atom WL hashes
+  within each candidate site before hashing so equivalent heteronuclear
+  surface sites (e.g. `(Pt, Cu)` vs `(Cu, Pt)` bridges) no longer split
+  depending on atom-index order.
+- `use_itlee=True` with `tolerance=None` or `tolerance=0` now emits a
+  `UserWarning` that geometric verification is skipped.  Negative tolerances
+  still raise `ValueError`.
+- `get_site_core()` / `analysis_site()` enumerate chordless cycles with direct
+  CSR adjacency instead of igraph LAD, so the representative atom-index mask
+  chosen for symmetry-equivalent cycles sharing a WL hash can differ while the
+  set of unique site environments is unchanged.
+- `SysGraph.get_itlee_equiv` / `is_equivalent(method="itlee")` now supports
+  local periodic `Cluster` objects by MIC-unwrapping their coordinates; full
+  periodic `System`/`SysGraph` still raise `NotImplementedError`.
+- `DirDB` now defaults to `shard_depth=1` (256-bucket `<bucket>/<key>.npz`
+  layout) while transparently indexing and reading legacy flat `<key>.npz`
+  directories.
+
+### Added
+
+- **Local adsorption canonical keys & motifs** (`graphatoms.system.local_key`,
+  re-exported at package root): `SubstrateReference`, `local_adsorption_key`,
+  `local_adsorption_keys`, `LocalAdsorptionMotif` (`return_details=True`),
+  `marked_core_key`, and `rigid_substrate_bliss_key`.  Supports
+  `method="bliss" | "nauty" | "wl"`, optional `hbond_min_angle` (`D-H...A`
+  angle filter), `pair_overrides` for custom element-pair cutoffs, and integer
+  index sequences for `is_adsorbate`.
+- **Site-core orbits & sparse site cores**: `System.get_site_core` supports
+  `reduce_method="wl" | "bliss"`, `active` mask filtering, and
+  `return_orbits=True` returning `(unique_masks, orbit_counts, orbit_groups)`.
+  New compact `int32` APIs `System.get_site_core_idx()` and
+  `System.get_site_cores(max_ncore=3, surface_only=True, ...)` never allocate
+  dense `(S, N)` boolean matrices.
+- **Reusable spatial index & incremental graph operators**:
+  - `SpatialNeighborIndex`, `MICKDTree` (`PeriodicImageTree` alias), and
+    bounded local `k_hop_neighbors` in `graphatoms.geometry` +
+    `SysGraph.get_spatial_index()` and `SysGraph.get_neighbor_csr()`.
+  - `Cluster.batch_from_select(...)` and `Cluster.from_select(...,
+    unwrap_to_core=..., as_isolated_cluster=...)`.
+  - `SysGraph.update_local_geometry(new_positions, changed_indices, ...)` for
+    O(local) incremental bond, `coordination`, `distance` and `is_outer`
+    updates (`check_atoms_is_inner(..., target_indices=...)`).
+  - `SysGraph.add_adsorbate`, `SysGraph.remove_atoms`,
+    `SysGraph.split_fragments`, and `SysGraph.split_desorbed_gas`.
+  - `SysGraph.from_ase(..., parse_bond_distance=True)` and
+    `bond_pairs_raw(..., pair_overrides=..., return_distances=True)` for
+    single-pass bond + distance perception; pure-array
+    `canonical_key_from_arrays`.
+- **PBC-aware SASA & zero-copy adsorption pose generation**:
+  - `geometry.local_sasa` and `geometry.adsorption_contact_area` (multi-image
+    MIC shell, supercell-invariant, direct C++ RDKit `RWMol`).
+  - `geometry.compute_site_frame` (`SiteFrame`),
+    `geometry.generate_adsorption_poses` (zero full-system `Atoms.copy()`),
+    `Gas.get_anchor_candidates` (monatomic, linear, planar, non-planar and
+    bidentate), and deterministic `rng` support in `geometry.rotation.rotate`
+    and `geometry.sample.inverse_3d_sphere_surface_sampling`.
+- **Subgraph matching enhancements**: `get_match_mode(...,
+  candidate_targets=..., target_subset=..., changed_atoms=...,
+  must_intersect=..., nbr_hops=..., unique_sites=...)`,
+  `count_distinct_sites(rows, active_cols=...)`, `match_rows_to_sparse`,
+  `SubgraphMatcher`, and automatic exact colour/degree/rarest-colour BFS
+  pre-pruning.
+- **Scalable databases**: `DatabaseABC.get_graph` and `get_many_graphs` across
+  all 4 backends; `DictDB` stores `SysGraph` directly; `DirDB` prefix sharding
+  + in-memory key index; `AseH5DB` and `AseSqliteDB` in-memory key sets +
+  `with db.session():` persistent handle context managers; optional
+  `key_method="bliss_sparse"`; `DatabaseABC.add_many(..., workers=...)`.
+- **Parallel batch processing** (`graphatoms.parallel`): `parallel_map`,
+  `from_ase_many`, `canonical_keys`, `local_adsorption_keys`, `match_many`,
+  `match_targets` and `select_clusters_many`; worker BLAS threads pinned to 1.
+- `get_canonical_key("bliss_sparse")` / `canonical_key_sparse` (O(E log E)
+  BLISS digest), `ITLEEReference`, `itlee_check_rows(..., workers=...)`,
+  `check_atoms_is_inner(..., workers=...)`, `bond_list(..., workers=...)`,
+  `rdutils.rdmol2ase(mol, conformer_id=-1)`, and `benchmarks/bench_memory.py`.
+
+### Fixes
+
+- `AseSqliteDB` now persists and restores all atom tags (`is_outer`,
+  `is_core`, `is_adsorbate`, `is_fix`), `coordination`, `distance`, and
+  `sticking` losslessly (matching `DirDB` and `AseH5DB`); `Gas.from_ase`
+  preserves `atoms.info["sticking"]` when `sticking` is not passed explicitly.
+- `utils.subgraph.maybe_num_nodes` and `subgraph` now handle empty `(2, 0)` /
+  `(0, 2)` edge arrays safely even with non-empty `subset` and
+  `num_nodes=None`.
+- `Cluster.from_select(method="distance")`: fixed periodic mirror overwrite
+  (`np.minimum.at`), honoured per-axis `pbc` (slabs no longer wrap across the
+  vacuum gap) and stopped rounding non-core atoms into `tag=0`.
+- `OurBaseModel.__eq__`: fixed scalar tolerance check being dead code and
+  bool/NaN comparisons; string/object ndarrays no longer hit `np.allclose`.
+- `bytestool.hash_string(..., algo=...)` honours non-default algorithms;
+  `serialize.read_npz` closes the `NpzFile`; `to_dict` handles empty and
+  non-string lists cleanly.
+- `rdutils`: removed top-level `@staticmethod` wrappers and import-time
+  `RDLogger.DisableLog`, validated SMILES in `smiles2rdmol`, built RDKit
+  molecules directly via C++ `RWMol` + `Conformer` (no XYZ string formatting),
+  and read conformers directly in `rdmol2ase`.
+- `subgraph.map_index` works with empty and immutable Array API inputs;
+  `chordless_cycles` handles scalar `batch` and chordless C3-C6 directly.
+- Thread safety: ref-counted lock for the acat `np.in1d` patch, `RLock` +
+  WAL/busy_timeout for `AseSqliteDB`, `RLock` for `AseH5DB`, parallel `DirDB`
+  IO, and removed non-thread-safe `warnings.catch_warnings` blocks.
+- `OurBaseModel.__getstate__` delegates to `super().__getstate__()` and drops
+  only non-field cached derived properties while preserving Pydantic v2 slots;
+  `SubstrateReference.__getstate__` drops its derived KD-tree cache.
+
+### Performance
+
+- **PEP 562 lazy imports & `arrayapi` fast path**: `import graphatoms` drops
+  from ~2.1–3.7 s / 223 MB RSS to **~7 ms / 14.7 MB RSS** (zero heavy
+  dependencies loaded); `from graphatoms.system.local_key import ...` loads in
+  **~90 ms / 28.7 MB RSS** without Pydantic, pymatgen, RDKit, pandas or
+  PyArrow; `arrayapi/typing.py` (10,005 lines) is hidden behind `TYPE_CHECKING`.
+- **Small/medium & 50k-atom memory**:
+  - `check_atoms_is_inner` BLAS dot-product block streaming cuts peak memory
+    on Cu(111) 180 atoms from 95.5 MB to **1.62 MB**, Cu octahedron (861
+    atoms) from 167.5 MB to **1.50 MB**, and Pt 50,000 atoms from 546.5 MB to
+    **20.4 MB** (`from_ase_outer` OS peak RSS: 850.8 MB -> **324.4 MB**).
+  - `__IGRAPH` chunked edge streaming (44.6 -> **0.63 MB** at 50k),
+    `__NEIGHBOR_CSR` compact `int32` (24.2 -> **2.42 MB**), WL hashing
+    without UCS-4 copies (29.6 -> **6.7 MB**), `get_distance_signature`
+    integer-ranked sorting (120.4 -> **28.9 MB**), `itlee_check_rows`
+    bounded `pdist` checks (703.1 -> **< 10 MB**), and `int32` compact match
+    rows (640x–6,000x smaller than dense target arrays).
+- **High-throughput adsorption & KMC operators**:
+  - `local_adsorption_key` skips substrate-substrate bond perception via
+    `SubstrateReference`'s cached `MICKDTree` and cell invariants (**~0.56 ms/frame**
+    BLISS, **~0.52 ms/frame** WL on 70-atom complexes);
+    `rigid_substrate_bliss_key(distance_digits=1)` runs in **~1.2 ms/frame**
+    (vs 33.2 ms full `from_ase` + `bliss`).
+  - `System.update_local_geometry` runs in **~13 ms** on 10,000-atom Pt(111)
+    vs 1,050 ms full `from_ase` (**~80x faster**); `Cluster.batch_from_select`
+    slices 50 cores on 10k atoms in **~33 ms** (`0.67 ms/core`);
+    `get_match_mode(..., must_intersect=...)` runs in **~21.5 ms** on 10k
+    atoms; `adsorption_contact_area` evaluates local MIC SASA on 10k atoms in
+    **~46 ms** (supercell-invariant).
+  - Warm pickles of a 1k-atom `System` drop from 295.5 KB / 1.65 ms to
+    77.5 KB / 0.08 ms; `get_site_core(reduce_method="bliss")` uses one
+    `automorphism_group()` call; `Cluster.__select_by_hop` uses O(local) CSR
+    k-hop BFS instead of full-graph `igraph.distances`.
+
+## [4.0.0] - 2026-12-06
 
 This release fixes several bugs that produced wrong results, reorganizes the
 package, and changes some public names. Read **Breaking changes** before
@@ -245,3 +407,55 @@ it stays usable for very large systems; its output is unchanged.
   `utils/bytestool.py`, `utils/rdutils.py` and `system/graph.py` moved to
   `tests/` and `benchmarks/`.
 - `AGENTS.md` documents the conventions for coding agents.
+
+## Prior PyPI releases (0.0.2 – 3.1.1)
+
+| Version | Release date (PyPI) |
+| ------- | ------------------- |
+| [3.1.1] | 2026-12-02          |
+| [3.1.0] | 2026-11-03          |
+| [3.0.0] | 2026-10-27          |
+| [2.3.3] | 2026-10-20          |
+| [2.3.2] | 2026-10-20          |
+| [2.3.1] | 2026-10-19          |
+| [2.3.0] | 2026-10-19          |
+| [2.2.0] | 2026-10-13          |
+| [2.1.1] | 2026-09-27          |
+| [2.1.0] | 2026-09-23          |
+| [2.0.0] | 2026-09-22          |
+| [1.2.2] | 2026-09-03          |
+| [1.2.1] | 2026-08-26          |
+| [1.2.0] | 2026-07-02          |
+| [1.1.5] | 2026-06-16          |
+| [1.1.3] | 2026-06-04          |
+| [1.1.2] | 2026-06-03          |
+| [1.1.1] | 2026-06-03          |
+| [1.1.0] | 2026-05-20          |
+| [1.0.0] | 2025-09-23          |
+| [0.0.3] | 2025-09-10          |
+| [0.0.2] | 2025-09-07          |
+
+[4.1.0]: https://github.com/LiuGaoyong/GraphAtoms/compare/v4.0.0...HEAD
+[4.0.0]: https://pypi.org/project/graphatoms/4.0.0/
+[3.1.1]: https://pypi.org/project/graphatoms/3.1.1/
+[3.1.0]: https://pypi.org/project/graphatoms/3.1.0/
+[3.0.0]: https://pypi.org/project/graphatoms/3.0.0/
+[2.3.3]: https://pypi.org/project/graphatoms/2.3.3/
+[2.3.2]: https://pypi.org/project/graphatoms/2.3.2/
+[2.3.1]: https://pypi.org/project/graphatoms/2.3.1/
+[2.3.0]: https://pypi.org/project/graphatoms/2.3.0/
+[2.2.0]: https://pypi.org/project/graphatoms/2.2.0/
+[2.1.1]: https://pypi.org/project/graphatoms/2.1.1/
+[2.1.0]: https://pypi.org/project/graphatoms/2.1.0/
+[2.0.0]: https://pypi.org/project/graphatoms/2.0.0/
+[1.2.2]: https://pypi.org/project/graphatoms/1.2.2/
+[1.2.1]: https://pypi.org/project/graphatoms/1.2.1/
+[1.2.0]: https://pypi.org/project/graphatoms/1.2.0/
+[1.1.5]: https://pypi.org/project/graphatoms/1.1.5/
+[1.1.3]: https://pypi.org/project/graphatoms/1.1.3/
+[1.1.2]: https://pypi.org/project/graphatoms/1.1.2/
+[1.1.1]: https://pypi.org/project/graphatoms/1.1.1/
+[1.1.0]: https://pypi.org/project/graphatoms/1.1.0/
+[1.0.0]: https://pypi.org/project/graphatoms/1.0.0/
+[0.0.3]: https://pypi.org/project/graphatoms/0.0.3/
+[0.0.2]: https://pypi.org/project/graphatoms/0.0.2/

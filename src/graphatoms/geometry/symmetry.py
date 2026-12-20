@@ -1,12 +1,15 @@
 """Crystal symmetry through spglib."""
 
 import warnings
+from typing import TYPE_CHECKING
 
 import numpy as np
-import spglib
 from ase import Atoms
 
 from graphatoms.geometry.compare import _HasAse, as_atoms
+
+if TYPE_CHECKING:
+    import spglib
 
 __all__ = ["get_equivalent_atoms", "get_symmetry_dataset"]
 
@@ -48,6 +51,8 @@ def get_symmetry_dataset(
     Raises:
         ValueError: if spglib cannot determine the symmetry.
     """
+    import spglib
+
     dataset = spglib.get_symmetry_dataset(
         _cell(as_atoms(obj)),  # type: ignore[arg-type]  # spglib stub is narrow
         symprec=symprec,

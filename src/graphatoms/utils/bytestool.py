@@ -1,105 +1,106 @@
 """The module of utils for bytes."""
 
+import bz2
+import contextlib
 import gzip
 import hashlib
+import lzma
 import os
+import secrets
 import string
 import uuid
 import zlib
 from collections.abc import Callable
-from functools import partial
+from functools import lru_cache, partial
 from pathlib import Path
-from typing import Annotated, Any
+from typing import Any
 
-from numpy.random import choice
-from pydantic import Field, validate_call
-import contextlib
-
-try:
-    import bz2
-    import lzma
-except ImportError:
-    bz2, lzma = None, None
 try:
     import snappy
 except ImportError:
     snappy = None
-SUPPORTED_COMPRESS_FORMATS = ["z", "gz"]
-for m, lst in [
-    # (zlib, ["z"]),
-    # (gzip, ["gz"]),
-    (bz2, ["bz2"]),
-    (lzma, ["lzma", "xz"]),
-    (snappy, ["snappy"]),
-]:
-    if m is not None:
-        SUPPORTED_COMPRESS_FORMATS.extend(lst)
+
+SUPPORTED_COMPRESS_FORMATS = ["z", "gz", "bz2", "lzma", "xz"]
+if snappy is not None:
+    SUPPORTED_COMPRESS_FORMATS.append("snappy")
 SUPPORTED_HASHLIB_FORMATS = list(hashlib.algorithms_available)
-__all__ = ["compress", "decompress", "hash"]
+__all__ = [
+    "compress",
+    "decompress",
+    "hash",
+    "hash_string",
+    "random_string",
+]
+
+_RANDOM_POOL = string.ascii_letters + string.digits
+_SYSTEM_RANDOM = secrets.SystemRandom()
 
 
-class __CompressorAndDecompressor:
-    """The Compressor and Decompressor."""
+@lru_cache(maxsize=64)
+def _compressor(
+    format: str,
+    compresslevel: int = 0,
+) -> Callable[[bytes], bytes]:
+    if compresslevel < 0 or compresslevel > 9:
+        raise ValueError(
+            f"compresslevel must be between 0 and 9, got {compresslevel}."
+        )
+    if format == "z":
+        return partial(
+            zlib.compress,
+            level=compresslevel if compresslevel != 0 else -1,
+        )
+    if format == "gz":
+        return partial(
+            gzip.compress,
+            compresslevel=compresslevel if compresslevel != 0 else 9,
+        )
+    if format == "bz2":
+        return partial(
+            bz2.compress,
+            compresslevel=compresslevel if compresslevel != 0 else 9,
+        )
+    if format == "snappy":
+        if snappy is None:
+            raise ImportError(
+                "snappy compression needs python-snappy: "
+                "pip install graphatoms[snappy]"
+            )
+        return snappy.compress
+    if format == "lzma":
+        return partial(lzma.compress, format=lzma.FORMAT_ALONE)
+    if format == "xz":
+        return partial(lzma.compress, format=lzma.FORMAT_XZ)
+    raise ValueError(
+        f"Invalid format: {format}. Only "
+        f"{SUPPORTED_COMPRESS_FORMATS} are available."
+    )
 
-    @validate_call
-    def __init__(
-        self,
-        format: str = "snappy",
-        compresslevel: Annotated[int, Field(ge=0, le=9)] = 0,
-    ) -> None:
-        if format not in SUPPORTED_COMPRESS_FORMATS:
-            raise ValueError(
-                f"Invalid format: {format}. Only "
-                f"{SUPPORTED_COMPRESS_FORMATS} are available."
-            )
-        if format == "z":
-            self.__func_compress: Callable[..., bytes] = partial(
-                zlib.compress,
-                level=compresslevel if compresslevel != 0 else -1,
-            )
-            self.__func_decompress: Callable[..., bytes] = zlib.decompress
-        elif format == "gz":
-            self.__func_compress: Callable[..., bytes] = partial(
-                gzip.compress,
-                compresslevel=compresslevel if compresslevel != 0 else 9,
-            )
-            self.__func_decompress: Callable[..., bytes] = gzip.decompress
-        elif format == "bz2":
-            if bz2 is None:
-                raise ImportError("bz2 is not available in this Python.")
-            self.__func_compress: Callable[..., bytes] = partial(
-                bz2.compress,
-                compresslevel=compresslevel if compresslevel != 0 else 9,
-            )
-            self.__func_decompress: Callable[..., bytes] = bz2.decompress
-        elif format == "snappy":
-            if snappy is None:
-                raise ImportError(
-                    "snappy compression needs python-snappy: "
-                    "pip install graphatoms[snappy]"
-                )
-            self.__func_compress: Callable[..., bytes] = snappy.compress
-            self.__func_decompress: Callable[..., bytes] = partial(
-                snappy.uncompress, decoding=None
-            )  # type: ignore
-        else:
-            if lzma is None:
-                raise ImportError("lzma is not available in this Python.")
-            self.__func_compress: Callable[..., bytes] = partial(
-                lzma.compress,
-                format=lzma.FORMAT_XZ if format == "xz" else lzma.FORMAT_ALONE,
-            )
-            self.__func_decompress: Callable[..., bytes] = lzma.decompress
 
-    @validate_call
-    def compress(self, value: bytes) -> bytes:
-        """Return the compressed bytes of the given bytes."""
-        return self.__func_compress(value)
+def _decompressor(format: str) -> Callable[[bytes], bytes]:
+    if format == "z":
+        return zlib.decompress
+    if format == "gz":
+        return gzip.decompress
+    if format == "bz2":
+        return bz2.decompress
+    if format == "snappy":
+        if snappy is None:
+            raise ImportError(
+                "snappy compression needs python-snappy: "
+                "pip install graphatoms[snappy]"
+            )
 
-    @validate_call
-    def decompress(self, value: bytes) -> bytes:
-        """Return the decompressed bytes of the given bytes."""
-        return self.__func_decompress(value)
+        def _snappy_decompress(value: bytes) -> bytes:
+            return snappy.uncompress(value, decoding=None)  # type: ignore
+
+        return _snappy_decompress
+    if format in ("lzma", "xz"):
+        return lzma.decompress
+    raise ValueError(
+        f"Invalid format: {format}. Only "
+        f"{SUPPORTED_COMPRESS_FORMATS} are available."
+    )
 
 
 def compress(
@@ -123,20 +124,30 @@ def compress(
     format: str, optional
         The compression format. Defaults to "gz".
     """
+    if not isinstance(format, str):
+        raise TypeError(f"format must be str, got {type(format).__name__}.")
     if isinstance(value, str):
         value = value.encode(encoding)
-    return __CompressorAndDecompressor(
-        format=format,
-        compresslevel=compresslevel,
-    ).compress(value)
+    elif not isinstance(value, bytes | bytearray | memoryview):
+        raise TypeError(
+            f"value must be bytes or str, got {type(value).__name__}."
+        )
+    elif not isinstance(value, bytes):
+        value = bytes(value)
+    return _compressor(format, int(compresslevel))(value)
 
 
 def decompress(value: bytes, format: str = "gz") -> bytes:
     """Return the decompressed bytes of the given bytes."""
-    return __CompressorAndDecompressor(format=format).decompress(value)
+    if not isinstance(format, str):
+        raise TypeError(f"format must be str, got {type(format).__name__}.")
+    if not isinstance(value, bytes | bytearray | memoryview):
+        raise TypeError(f"value must be bytes, got {type(value).__name__}.")
+    if not isinstance(value, bytes):
+        value = bytes(value)
+    return _decompressor(format)(value)
 
 
-@validate_call
 def hash(
     value: bytes | str,
     return_string: bool = True,
@@ -157,38 +168,53 @@ def hash(
             f"Invalid algorithm: {algo}. Only "
             f"{SUPPORTED_HASHLIB_FORMATS} are available."
         )
-    if not isinstance(value, bytes):
-        value = value.encode("utf-8")  # type: ignore
+    if isinstance(value, str):
+        value = value.encode("utf-8")
+    elif not isinstance(value, bytes | bytearray | memoryview):
+        raise TypeError(
+            f"value must be bytes or str, got {type(value).__name__}."
+        )
     h = hashlib.new(algo)
     h.update(value)
     return h.hexdigest() if return_string else h.digest()
 
 
-@validate_call
 def hash_string(value: bytes | str, algo: str = "blake2b") -> str:
     """Return the hashing string of the given value.
 
     Args:
         value (bytes | str): The input value
         algo (str, optional): The hash algorithms. Defaults to "blake2b".
+            For ``"blake2b"`` the historical 128-bit ``person=b"GraphAtoms"``
+            digest is kept byte-identical; other algorithms use
+            ``hashlib.new(algo)``.
 
     Returns:
-        str: The output value of 32 characters.
-
+        str: The output hex digest (32 characters for ``blake2b``).
     """
-    if not isinstance(value, bytes):
-        value = value.encode("utf-8")  # type: ignore
-    assert isinstance(value, bytes), "The `value` must be bytes."  # noqa: S101 - type narrowing
-    return hashlib.blake2b(
-        value,
-        digest_size=16,
-        person=b"GraphAtoms",
-    ).hexdigest()
+    if isinstance(value, str):
+        value = value.encode("utf-8")
+    elif not isinstance(value, bytes | bytearray | memoryview):
+        raise TypeError(
+            f"value must be bytes or str, got {type(value).__name__}."
+        )
+    if algo == "blake2b":
+        return hashlib.blake2b(
+            value,
+            digest_size=16,
+            person=b"GraphAtoms",
+        ).hexdigest()
+    if algo not in SUPPORTED_HASHLIB_FORMATS:
+        raise ValueError(
+            f"Invalid algorithm: {algo}. Only "
+            f"{SUPPORTED_HASHLIB_FORMATS} are available."
+        )
+    return hashlib.new(algo, value).hexdigest()
 
 
 def random_string(n: int) -> str:
-    pool: list[str] = list(string.ascii_letters + string.digits)
-    return "".join(choice(pool, size=int(n)))
+    """Return a random alphanumeric string of length ``n``."""
+    return "".join(_SYSTEM_RANDOM.choices(_RANDOM_POOL, k=int(n)))
 
 
 def _fsync_dir(path: Path) -> None:

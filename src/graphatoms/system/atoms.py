@@ -1,8 +1,7 @@
-import warnings
 from abc import abstractmethod
 from collections.abc import Sequence
 from functools import cached_property
-from typing import Annotated, Any, Self, override
+from typing import TYPE_CHECKING, Annotated, Any, Self, override
 
 import numpy as np
 from ase import Atoms
@@ -10,7 +9,6 @@ from ase.calculators.calculator import Calculator
 from ase.cell import Cell
 from ase.geometry import cell as cellutils
 from ase.symbols import Symbols
-from ase.thermochemistry import BaseThermoChem, HarmonicThermo
 from ase.units import invcm
 from pydantic import (
     NonNegativeFloat,
@@ -18,12 +16,14 @@ from pydantic import (
     model_validator,
     validate_call,
 )
-from pymatgen.core.lattice import Lattice
-from pymatgen.core.structure import Molecule as PmgMol
-from pymatgen.core.structure import Structure as PmgStrct
 
 from graphatoms.base import NDArray, OurFrozenModel, numpy_validator
-from graphatoms.utils import rdutils
+
+if TYPE_CHECKING:
+    from ase.thermochemistry import BaseThermoChem, HarmonicThermo
+    from pymatgen.core.lattice import Lattice
+    from pymatgen.core.structure import Molecule as PmgMol
+    from pymatgen.core.structure import Structure as PmgStrct
 
 __all__ = ["Box", "Energetics", "Structure"]
 
@@ -103,7 +103,9 @@ class Box(OurFrozenModel):
         return Cell.new(self.cell)
 
     @cached_property
-    def pmg_lattice(self) -> Lattice:
+    def pmg_lattice(self) -> "Lattice":
+        from pymatgen.core.lattice import Lattice
+
         return Lattice(self.ase_cell.array)
 
     @cached_property
@@ -241,20 +243,20 @@ class Energetics(OurFrozenModel):
         return ordered.size == 1 or bool(ordered[1] > 0)
 
     @validate_call
-    def _get_thermo(self, fqmin: PositiveFloat = 50.0) -> BaseThermoChem:
+    def _get_thermo(self, fqmin: PositiveFloat = 50.0) -> Any:
+        from ase.thermochemistry import HarmonicThermo
+
         if self.frequencies is None:
             evib = np.array([])
         else:
             cond = self.frequencies >= abs(float(fqmin))
             freqs = self.frequencies[cond]
             evib = freqs * invcm
-        with warnings.catch_warnings():
-            warnings.simplefilter("ignore")
-            return HarmonicThermo(
-                vib_energies=evib,  # type: ignore
-                potentialenergy=self.E,
-                ignore_imag_modes=True,
-            )
+        return HarmonicThermo(
+            vib_energies=evib,  # type: ignore
+            potentialenergy=self.E,
+            ignore_imag_modes=True,
+        )
 
     @validate_call
     def get_vibrational_energy_contribution(
@@ -446,14 +448,21 @@ class Structure(Matter, Box, Energetics):
     @cached_property
     def area(self) -> float:
         """Get the area (in Å^2) of this structure."""
+        from graphatoms.utils import rdutils
+
         rdmol: rdutils.RDMol = rdutils.get_rdmol(
-            # numbers=np.where(self.is_adsorbate, self.numbers, 0),
             numbers=self.numbers,
             geometry=self.positions,
             infer_order=False,
             infer_bond=False,
         )
-        return sum(rdutils.get_atomic_sasa(rdmol))
+        return sum(
+            rdutils.get_atomic_sasa(
+                rdmol,
+                radii=rdutils.get_sasa_radii(self.numbers),
+                copy=False,
+            )
+        )
 
     @classmethod
     def SUPPORTED_CONVERT_FORMATS(cls) -> Sequence[str]:
@@ -518,11 +527,11 @@ class Structure(Matter, Box, Energetics):
         *,
         exclude_energetics: bool = False,
         **kwargs,
-    ) -> PmgStrct | PmgMol:
+    ) -> "PmgStrct | PmgMol":
         raise NotImplementedError
 
     @classmethod
-    def from_pymatgen(cls, obj: PmgStrct | PmgMol, **kw) -> Self:
+    def from_pymatgen(cls, obj: "PmgStrct | PmgMol", **kw) -> Self:
         raise NotImplementedError
 
     def update_geometry(

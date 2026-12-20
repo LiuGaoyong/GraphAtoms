@@ -1,18 +1,20 @@
 from abc import abstractmethod
 from collections.abc import Mapping, Sequence
 from functools import cached_property
+import math
 from numbers import Real
-from typing import Any, Self, override
+from typing import TYPE_CHECKING, Any, Self, override
 
 import numpy as np
-import pyarrow as pa
 import pydantic
 from numpy.typing import ArrayLike
 
-from graphatoms.base.arrow_schema import get_pyarrow_schema
 from graphatoms.base.serialize import (
     PydanticIoFactoryMixin as PydanticFactoryMixin,
 )
+
+if TYPE_CHECKING:
+    import pyarrow as pa
 
 __all__ = ["OurBaseModel", "OurFrozenModel"]
 
@@ -33,7 +35,7 @@ class _IndexMaskMixin:
         """
         if np.isscalar(k):
             if isinstance(k, bool | np.bool_):
-                k = [bool(k)] * n
+                return np.full(n, bool(k), dtype=bool)
             elif isinstance(k, int | np.integer):
                 k = [int(k)]
             else:
@@ -58,7 +60,7 @@ class _IndexMaskMixin:
         """Get integer indices from mask or index array."""
         result = cls.get_mask_or_index(k=k, n=n)
         if result.dtype == bool:
-            result = np.arange(n)[result]
+            result = np.flatnonzero(result)
         return result.astype(int, copy=False)
 
     @classmethod
@@ -66,7 +68,9 @@ class _IndexMaskMixin:
         """Get boolean mask from mask or index array."""
         result = cls.get_mask_or_index(k=k, n=n)
         if result.dtype != bool:
-            result = np.isin(np.arange(n), result)
+            mask = np.zeros(n, dtype=bool)
+            mask[result] = True
+            return mask
         return result.astype(bool, copy=False)
 
 
@@ -78,8 +82,12 @@ class OurBaseModel(PydanticFactoryMixin, _IndexMaskMixin):
     """
 
     @classmethod
-    def get_pyarrow_schema(cls) -> pa.Schema:
+    def get_pyarrow_schema(cls) -> "pa.Schema":
         """Get the pyarrow schema of this class."""
+        import pyarrow as pa
+
+        from graphatoms.base.arrow_schema import get_pyarrow_schema
+
         schema: pa.Schema = get_pyarrow_schema(cls)
         if "hashes" not in cls.__pydantic_fields__:
             return schema
@@ -90,6 +98,15 @@ class OurBaseModel(PydanticFactoryMixin, _IndexMaskMixin):
 
     def __repr__(self) -> str:
         return super().__repr__()
+
+    def __getstate__(self) -> dict[str, Any]:
+        """Serialize Pydantic model state while dropping derived caches."""
+        state = super().__getstate__()
+        fields = type(self).__pydantic_fields__
+        state["__dict__"] = {
+            k: v for k, v in state["__dict__"].items() if k in fields
+        }
+        return state
 
     @override
     def model_copy(
@@ -123,14 +140,23 @@ class OurBaseModel(PydanticFactoryMixin, _IndexMaskMixin):
             elif v0 is None and v1 is None:
                 continue
             elif np.isscalar(v0) and np.isscalar(v1):
+                is_bool0 = isinstance(v0, bool | np.bool_)
+                is_bool1 = isinstance(v1, bool | np.bool_)
+                if is_bool0 != is_bool1:
+                    return False
                 if (
                     isinstance(v0, Real)
                     and isinstance(v1, Real)
-                    and abs(v0 - v1) > 1e-9  # type: ignore
-                ) or v0 != v1:
+                    and not is_bool0
+                ):
+                    f0, f1 = float(v0), float(v1)
+                    if math.isnan(f0) or math.isnan(f1):
+                        return False
+                    if abs(f0 - f1) > 1e-9:
+                        return False
+                elif v0 != v1:
                     return False
-                else:
-                    continue
+                continue
 
             type0, type1 = type(v0), type(v1)
             if type0 is not type1:
@@ -143,10 +169,15 @@ class OurBaseModel(PydanticFactoryMixin, _IndexMaskMixin):
                 assert isinstance(v1, np.ndarray)  # noqa: S101 - type narrowing
                 if v0.shape != v1.shape:
                     return False
-                if np.all(v0 == v1):
+                if np.array_equal(v0, v1):
                     continue
-                elif not np.allclose(v0, v1):
-                    return False
+                if (
+                    np.issubdtype(v0.dtype, np.number)
+                    and np.issubdtype(v1.dtype, np.number)
+                    and np.allclose(v0, v1)
+                ):
+                    continue
+                return False
             else:
                 raise NotImplementedError(
                     "Unsupported type for __eq__: ", type0

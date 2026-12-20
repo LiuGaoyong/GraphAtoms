@@ -1,9 +1,25 @@
+from __future__ import annotations
+
 import itertools
+from typing import TYPE_CHECKING
 
 import array_api_extra as xpx
 
-from graphatoms.arrayapi import Array, ArrayNamespace, get_namespace
-from graphatoms.arrayapi.typing import LinalgNamespace
+from graphatoms.arrayapi import get_namespace
+
+if TYPE_CHECKING:
+    from graphatoms.arrayapi.typing import (
+        Array,
+        ArrayNamespace,
+        LinalgNamespace,
+    )
+
+
+def _get_linalg(xp: ArrayNamespace) -> LinalgNamespace:
+    linalg = getattr(xp, "linalg", None)
+    if linalg is None or not hasattr(linalg, "solve"):
+        raise TypeError(f"ArrayNamespace({xp}) does not have linalg attribute.")
+    return linalg  # type: ignore[return-value]
 
 
 def pbc2pbc(pbc: bool, np: ArrayNamespace) -> Array:
@@ -67,10 +83,7 @@ def wrap_positions(
     array([[ 0.9 ,  0.01, -0.5 ]])
     """
     np: ArrayNamespace = get_namespace(complete_cell, positions)  # type: ignore
-    linalg: LinalgNamespace | None = getattr(np, "linalg", None)
-    assert linalg is not None and isinstance(linalg, LinalgNamespace), (  # noqa: S101 - type narrowing
-        f"ArrayNamespace({np}) does not have linalg attribute."
-    )
+    linalg = _get_linalg(np)
     cell = complete_cell
 
     if not hasattr(center, "__len__"):
@@ -111,10 +124,7 @@ def naive_find_mic(v: Array, complete_cell: Array) -> tuple[Array, Array]:
     http://citeseerx.ist.psu.edu/viewdoc/summary?doi=10.1.1.57.1696.
     """
     np: ArrayNamespace = get_namespace(complete_cell, v)  # type: ignore
-    linalg: LinalgNamespace | None = getattr(np, "linalg", None)
-    assert linalg is not None and isinstance(linalg, LinalgNamespace), (  # noqa: S101 - type narrowing
-        f"ArrayNamespace({np}) does not have linalg attribute."
-    )
+    linalg = _get_linalg(np)
 
     f = linalg.solve(complete_cell.T, v.T).T
     vmin = (f - np.floor(f + 0.5)) @ complete_cell
@@ -133,10 +143,7 @@ def general_find_mic(
     for any cell.
     """
     np: ArrayNamespace = get_namespace(minkowski_rcell, v)
-    linalg: LinalgNamespace | None = getattr(np, "linalg", None)
-    assert linalg is not None and isinstance(linalg, LinalgNamespace), (  # noqa: S101 - type narrowing
-        f"ArrayNamespace({np}) does not have linalg attribute."
-    )
+    linalg = _get_linalg(np)
     if isinstance(pbc, bool):
         pbc = pbc2pbc(pbc, np)
     rcell = minkowski_rcell
@@ -179,10 +186,7 @@ def find_mic(
     Picks one of two algorithms depending on the given cell, v and pbc.
     """
     np: ArrayNamespace = get_namespace(minkowski_rcell, v)
-    linalg: LinalgNamespace | None = getattr(np, "linalg", None)
-    assert linalg is not None and isinstance(linalg, LinalgNamespace), (  # noqa: S101 - type narrowing
-        f"ArrayNamespace({np}) does not have linalg attribute."
-    )
+    linalg = _get_linalg(np)
     if v.ndim == 1:
         if v.shape[0] != 3:
             raise ValueError(f"Invalid vector shape: {v.shape}.")
