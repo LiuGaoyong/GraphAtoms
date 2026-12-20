@@ -149,7 +149,7 @@ def canonical_key_nauty(
 ) -> str:
     """Nauty canonical key of a vertex-coloured graph (needs ``pynauty``)."""
     try:
-        import pynauty
+        import pynauty  # type: ignore[import-not-found]
     except ImportError as e:
         raise ImportError(
             "method='nauty' needs `pip install graphatoms[nauty]`."
