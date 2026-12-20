@@ -191,27 +191,21 @@ class Test_SysGraphEquivalence:
 
 class Test_MatchTolerance:
     def test_exact_unchanged(self, system: System, cluster: Cluster) -> None:
-        matching = system.get_match_mode(
-            cluster, algorithm="lad", use_itlee=True
-        )
+        with pytest.warns(UserWarning, match="tolerance=None"):
+            matching = system.get_match_mode(
+                cluster, algorithm="lad", use_itlee=True
+            )
         assert isinstance(matching, np.ndarray)
-        assert matching.shape == (48, len(system))
-        matching0 = np.asarray(
-            [
-                np.vectorize(lambda x, row=row: np.argwhere(row == x).item())(
-                    np.arange(len(cluster))
-                )
-                for row in matching
-            ]
-        )
-        assert matchmode2nmatch(matching0) == 6
+        assert matching.shape == (48, len(cluster))
+        assert matchmode2nmatch(matching) == 6
 
     def test_stale_coordination(self, system: System, cluster: Cluster) -> None:
         dct = cluster.to_dict()
         dct.pop("hashes", None)
         dct["coordination"] = (cluster.CN_MATRIX + 1).astype("uint8")
         pattern = Cluster.model_validate(dct)
-        assert system.get_match_mode(pattern, use_itlee=True) is None
+        with pytest.warns(UserWarning, match="tolerance=None"):
+            assert system.get_match_mode(pattern, use_itlee=True) is None
         matching = system.get_match_mode(
             pattern,
             tolerance=0.05,

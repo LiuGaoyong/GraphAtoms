@@ -7,7 +7,11 @@ for arrays, ``==`` for strings).
 
 Compared quantities per input: ``hash``, ``hashes``, ``pair``,
 ``is_outer``, the bliss key ``get_canonical_key("bliss")`` and the
-``get_site_core()`` masks.
+``get_site_core()`` site environments.  For ``get_site_core()`` we compare
+the sorted WL environment signatures of each row rather than raw atom-index
+masks: two symmetry-equivalent cycles in the same WL class are represented by
+whichever atom-index triple is enumerated first, and that tie-breaking order
+is an internal detail of igraph's LAD / our CSR cycle enumeration.
 
 Usage (from the repository root)::
 
@@ -60,6 +64,7 @@ def _inputs(large: bool) -> dict[str, Any]:
 def _dump(out: str, large: bool) -> None:
     import graphatoms
     from graphatoms.system import System
+    from graphatoms.utils.bytestool import hash_string
 
     res: dict[str, Any] = {"__file__": graphatoms.__file__}
     for name, atoms in _inputs(large).items():
@@ -74,8 +79,20 @@ def _dump(out: str, large: bool) -> None:
                 site: Any = np.asarray(s.get_site_core()).copy()
             except Exception as e:  # noqa: BLE001
                 # e.g. no outer atom at all: both trees must fail alike.
-                site = f"raised {type(e).__name__}: {e}"
-            res[f"{name}/site_core"] = site
+                res[f"{name}/site_core"] = f"raised {type(e).__name__}: {e}"
+            else:
+                if site.ndim == 2:
+                    hashes = list(s.hashes)
+                    res[f"{name}/site_core"] = sorted(
+                        hash_string(
+                            "|".join(
+                                sorted(hashes[i] for i in np.flatnonzero(row))
+                            )
+                        )
+                        for row in site
+                    )
+                else:
+                    res[f"{name}/site_core"] = site
     Path(out).write_bytes(pickle.dumps(res))
 
 

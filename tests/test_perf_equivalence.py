@@ -281,9 +281,34 @@ def test_site_core_matches_reference(name: str) -> None:
     )
     rows = np.vstack([rows, cycles])
     keys = [
-        hash_string("-".join([s.hashes[i] for i in range(len(s)) if r[i]]))
+        hash_string(
+            "-".join(sorted(s.hashes[i] for i in range(len(s)) if r[i]))
+        )
         for r in rows
     ]
     _, idx = np.unique(keys, return_index=True)
     np.testing.assert_array_equal(analysis_site(s, max_ncore=3), rows[idx])
     np.testing.assert_array_equal(s.get_site_core(), rows[idx])
+
+
+@pytest.mark.parametrize("name", ["pt_slab_co", "cu_bulk", "ptcu_slab_h2o"])
+def test_bond_list_raw_matches_bruteforce(name: str) -> None:
+    atoms = SYSTEMS[name]()
+    m = sp.coo_matrix(bond_list(atoms))
+    got = {(int(a), int(b)) for a, b in zip(m.row, m.col, strict=True) if a < b}
+    assert got == _brute_force_pairs(atoms, 1.0, 0.3)
+
+
+@pytest.mark.parametrize("name", ["pt_slab_co", "cu_bulk"])
+def test_check_atoms_is_inner_parallel_matches_serial(name: str) -> None:
+    atoms = SYSTEMS[name]()
+    m = bond_list(atoms)
+    sym = sp.csr_matrix(m + m.T)
+    cell = Cell.new(atoms.cell.array) if atoms.cell.rank else None
+    serial = check_atoms_is_inner(
+        atoms.numbers, atoms.positions, sym, cell, pbc=atoms.pbc
+    )
+    parallel = check_atoms_is_inner(
+        atoms.numbers, atoms.positions, sym, cell, pbc=atoms.pbc, workers=2
+    )
+    np.testing.assert_array_equal(parallel, serial)

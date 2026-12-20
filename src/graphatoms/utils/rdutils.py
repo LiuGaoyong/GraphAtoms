@@ -1,11 +1,9 @@
-from functools import reduce
-from io import StringIO
+from functools import lru_cache, reduce
 
 import numpy as np
 from ase import Atoms
 from ase.data import chemical_symbols as AN2ELEM
-from ase.io.xyz import read_xyz
-from rdkit import Chem, RDLogger
+from rdkit import Chem
 from rdkit.Chem import AllChem, rdDetermineBonds, rdFreeSASA  # type: ignore
 from rdkit.Chem import Mol as RDMol  # type: ignore
 from scipy import sparse as sp
@@ -26,7 +24,6 @@ def _handle_with_bond_order(value) -> int:
 #############################################################################
 
 
-@staticmethod
 def get_sdf_str(
     numbers: np.ndarray,
     source: np.ndarray,
@@ -62,7 +59,8 @@ def get_sdf_str(
         )
     na, nb = np.array(np.log10([n_atoms, n_bonds]) + 1, dtype=int)
     if geometry is None:
-        geometry = np.random.rand(n_atoms, 3)
+        rng = np.random.default_rng()
+        geometry = rng.random((n_atoms, 3))
 
     # Header
     content = ""
@@ -104,7 +102,6 @@ def get_sdf_str(
     return content
 
 
-@staticmethod
 def get_xyz_str(
     numbers: np.ndarray,
     geometry: np.ndarray,
@@ -129,7 +126,6 @@ def get_xyz_str(
 #############################################################################
 #             RDKit implementation for mol, graph and networkx              #
 #############################################################################
-RDLogger.DisableLog("rdApp.*")  # type: ignore
 
 
 def _get_rdmol_without_bonds(
@@ -140,14 +136,22 @@ def _get_rdmol_without_bonds(
     cov_factor: float = 1.3,
     charge: int = 0,
 ) -> RDMol:
-    """Convert RDKit Mol object from the given data."""
-    xyz_block: str = get_xyz_str(
-        numbers=numbers,
-        geometry=geometry,
-    )
-    rdmol = Chem.MolFromXYZBlock(xyz_block)  # type: ignore
-    if rdmol is None:
-        raise RuntimeError("The `Mol` object's rdmol is None.")
+    """Build an RDKit Mol directly via ``RWMol`` + ``Conformer`` (no XYZ)."""
+    nums = np.asarray(numbers, dtype=int).reshape(-1)
+    geom = np.asarray(geometry, dtype=float)
+    n = len(nums)
+    if geom.shape != (n, 3):
+        raise ValueError(
+            f"geometry must have shape ({n}, 3), got {geom.shape}."
+        )
+    rwmol = Chem.RWMol()
+    for z in nums.tolist():
+        rwmol.AddAtom(Chem.Atom(int(z)))
+    conf = Chem.Conformer(n)
+    for idx, (x, y, z_coord) in enumerate(geom.tolist()):
+        conf.SetAtomPosition(idx, (x, y, z_coord))
+    rwmol.AddConformer(conf, assignId=True)
+    rdmol = rwmol.GetMol()
 
     if infer_order:
         rdDetermineBonds.DetermineBonds(
@@ -174,24 +178,63 @@ def _get_rdmol_with_bonds(
     charge: int = 0,
 ) -> RDMol:
     """Convert RDKit Mol object from the given data."""
-    sdf_block: str = get_sdf_str(
-        numbers=numbers,
-        geometry=geometry,
-        source=source,
-        target=target,
-        order=order,
-    )
-    rdmol = Chem.MolFromMolBlock(sdf_block, removeHs=False)  # type: ignore
-    if rdmol is None:
-        raise RuntimeError("The `Mol` object's rdmol is None.")
-
+    source = np.asarray(source, dtype=int).reshape(-1)
+    target = np.asarray(target, dtype=int).reshape(-1)
+    numbers = np.asarray(numbers, dtype=int).reshape(-1)
+    if source.shape[0] != target.shape[0]:
+        raise ValueError("source and target must have the same length.")
+    if source.shape[0] and (
+        source.min() < 0
+        or target.min() < 0
+        or source.max() >= len(numbers)
+        or target.max() >= len(numbers)
+    ):
+        raise ValueError("bond indices out of range.")
+    rwmol = Chem.RWMol()
+    for z in numbers.tolist():
+        atom = Chem.Atom(z)
+        rwmol.AddAtom(atom)
+    if geometry is None:
+        geom = np.zeros((len(numbers), 3), dtype=float)
+    else:
+        geom = np.asarray(geometry, dtype=float)
+        if geom.shape != (len(numbers), 3):
+            raise ValueError(
+                f"geometry must have shape ({len(numbers)}, 3), "
+                f"got {geom.shape}."
+            )
+    conf = Chem.Conformer(len(numbers))
+    for idx, (x, y, z_coord) in enumerate(geom.tolist()):
+        conf.SetAtomPosition(idx, (x, y, z_coord))
+    rwmol.AddConformer(conf, assignId=True)
+    if order is None:
+        orders = np.zeros(source.shape[0], dtype=int)
+    else:
+        orders = np.vectorize(_handle_with_bond_order)(order)
+    bond_types = {
+        0: Chem.BondType.UNSPECIFIED,
+        1: Chem.BondType.SINGLE,
+        2: Chem.BondType.DOUBLE,
+        3: Chem.BondType.TRIPLE,
+        4: Chem.BondType.AROMATIC,
+    }
+    seen: set[tuple[int, int]] = set()
+    for (i, j), o in zip(
+        zip(source.tolist(), target.tolist(), strict=True),
+        orders.tolist(),
+        strict=True,
+    ):
+        if i == j:
+            raise ValueError("Self-loop bond is not allowed.")
+        key = (min(i, j), max(i, j))
+        if key in seen:
+            continue
+        seen.add(key)
+        bt = bond_types.get(int(o), Chem.BondType.UNSPECIFIED)
+        rwmol.AddBond(int(i), int(j), bt)
+    rdmol = rwmol.GetMol()
     if infer_order:
-        # assert order is None, (
-        #     "Please set order is None when you "  # type: ignore
-        #     "want infer bond order by RDKit."
-        # )
         rdDetermineBonds.DetermineBondOrders(rdmol, charge=charge)
-
     return rdmol
 
 
@@ -244,13 +287,16 @@ def rdmol2smiles(rdmol: RDMol, canonical: bool = True) -> str:
     """Convert RDKit Mol object as SMILES string."""
     result = Chem.MolToSmiles(rdmol)  # type: ignore
     if canonical:
-        result = Chem.CanonSmiles(result)
+        result = Chem.CanonSmiles(result)  # type: ignore
     return result
 
 
 def smiles2rdmol(smi: str) -> RDMol:
     """Convert SMILES string as RDKit Mol object."""
-    rdmol = Chem.AddHs(Chem.MolFromSmiles(str(smi)))  # type: ignore
+    mol = Chem.MolFromSmiles(str(smi))  # type: ignore
+    if mol is None:
+        raise ValueError(f"Invalid SMILES string: {smi!r}.")
+    rdmol = Chem.AddHs(mol)  # type: ignore
     AllChem.EmbedMolecule(rdmol, useRandomCoords=True)  # type: ignore
     AllChem.MMFFOptimizeMolecule(rdmol)  # type: ignore
     return rdmol
@@ -300,10 +346,21 @@ def get_smiles(
     return rdmol2smiles(rdmol=rdmol, canonical=canonical)
 
 
-def rdmol2ase(rdmol: RDMol) -> Atoms:
-    """Convert rdmol to `ase.Atoms`."""
-    xyz = Chem.MolToXYZBlock(mol=rdmol, precision=15)  # type: ignore
-    return Atoms(list(read_xyz(StringIO(xyz), -1)))
+def rdmol2ase(rdmol: RDMol, conformer_id: int = -1) -> Atoms:
+    """Convert ``rdmol`` to ``ase.Atoms`` using the requested conformer."""
+    n_confs = rdmol.GetNumConformers()
+    if n_confs == 0:
+        raise ValueError("RDKit Mol has no conformers.")
+    try:
+        conf = rdmol.GetConformer(int(conformer_id))
+    except ValueError as err:
+        raise ValueError(
+            f"Invalid conformer_id {conformer_id!r} for Mol with "
+            f"{n_confs} conformer(s)."
+        ) from err
+    numbers = [a.GetAtomicNum() for a in rdmol.GetAtoms()]
+    positions = np.asarray(conf.GetPositions(), dtype=float)
+    return Atoms(numbers=numbers, positions=positions)
 
 
 def _get_adjacency(rdmol: RDMol) -> sp.coo_array:
@@ -337,8 +394,37 @@ def get_adjacency_by_rdkit(
     return _get_adjacency(rdmol=rdmol)
 
 
-def get_atomic_sasa(rdmol: RDMol) -> list[float]:
-    """Return the atomic SASA of the given rdmol."""
-    rdmol = rdmol.__copy__()  # copy the rdmol object
-    rdFreeSASA.CalcSASA(rdmol, rdFreeSASA.classifyAtoms(rdmol))
-    return [float(a.GetProp("SASA")) for a in rdmol.GetAtoms()]
+@lru_cache(maxsize=256)
+def _default_sasa_radius(z: int) -> float:
+    """Return rdFreeSASA's default atomic radius for an unbonded element Z."""
+    rw = Chem.RWMol()
+    rw.AddAtom(Chem.Atom(int(z)))
+    mol = rw.GetMol()
+    radii = rdFreeSASA.classifyAtoms(mol)
+    return float(radii[0])
+
+
+def get_sasa_radii(numbers: np.ndarray) -> list[float]:
+    """Return rdFreeSASA atomic radii for unbonded atomic numbers."""
+    return [_default_sasa_radius(int(z)) for z in np.asarray(numbers).tolist()]
+
+
+def get_atomic_sasa(
+    rdmol: RDMol,
+    *,
+    probe_radius: float = 1.4,
+    radii: list[float] | None = None,
+    copy: bool = True,
+) -> list[float]:
+    """Return the atomic SASA (in A^2) of the given ``rdmol``."""
+    work = rdmol.__copy__() if copy else rdmol
+    atom_radii = (
+        rdFreeSASA.classifyAtoms(work) if radii is None else list(radii)
+    )
+    if probe_radius == 1.4:
+        rdFreeSASA.CalcSASA(work, atom_radii)
+    else:
+        opts = rdFreeSASA.SASAOpts()
+        opts.probeRadius = float(probe_radius)
+        rdFreeSASA.CalcSASA(work, atom_radii, opts=opts)
+    return [float(a.GetProp("SASA")) for a in work.GetAtoms()]

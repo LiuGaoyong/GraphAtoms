@@ -1,14 +1,12 @@
+import threading
 import warnings
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from functools import cached_property
-from typing import Annotated, Any, Self, override
+from typing import TYPE_CHECKING, Annotated, Any, Literal, Self, override
 
 import numpy as np
 import pydantic
 from ase import Atoms
-from ase.build import molecule
-from ase.thermochemistry import _GEOMETRY_OPTIONS as IDEAL_GAS_GEOMETRY_OPTIONS
-from ase.thermochemistry import BaseThermoChem, IdealGasThermo
 from ase.units import invcm
 from pydantic import (
     Field,
@@ -20,7 +18,15 @@ from pydantic import (
 )
 
 from graphatoms.system.system import System
-from graphatoms.utils import rdutils as rdtool
+
+if TYPE_CHECKING:
+    from ase.thermochemistry import (
+        _GEOMETRY_OPTIONS as IDEAL_GAS_GEOMETRY_OPTIONS,
+    )
+    from ase.thermochemistry import IdealGasThermo
+
+
+_WARNINGS_LOCK = threading.Lock()
 
 
 class Gas(System):
@@ -54,6 +60,8 @@ class Gas(System):
     @cached_property
     def smiles(self) -> str:
         """Return the canonical SMILES."""
+        from graphatoms.utils import rdutils as rdtool
+
         if self.natoms == 0:
             return ""
         elif self.nbonds == 0:
@@ -73,16 +81,22 @@ class Gas(System):
         cls,
         atoms: Atoms,
         *,
-        sticking: Annotated[float, Field(ge=0, le=1, strict=True)] = 1.0,
+        sticking: Annotated[float, Field(ge=0, le=1, strict=True)]
+        | None = None,
         parse_bonds: Mapping[str, Any] | None = {"method": "raw"},
         parse_atoms_is_outer_or_not: bool = False,
         **kwargs,
     ) -> Self:
+        if sticking is None:
+            raw_stick = atoms.info.get("sticking")
+            stick_val = 1.0 if raw_stick is None else float(raw_stick)
+        else:
+            stick_val = sticking
         return super().from_ase(
             atoms=atoms,
             parse_bonds=parse_bonds,
             parse_atoms_is_outer_or_not=parse_atoms_is_outer_or_not,
-            **(kwargs | dict(sticking=sticking)),
+            **(kwargs | dict(sticking=stick_val)),
         )
 
     @classmethod
@@ -95,6 +109,8 @@ class Gas(System):
         parse_atoms_is_outer_or_not: bool = False,
         **kwargs,
     ) -> Self:
+        from ase.build import molecule
+
         return cls.from_ase(
             atoms=molecule(name),
             sticking=sticking,
@@ -131,6 +147,8 @@ class Gas(System):
         parse_atoms_is_outer_or_not: bool = False,
         **kwargs,
     ) -> Self:
+        from graphatoms.utils import rdutils as rdtool
+
         rdmol = rdtool.smiles2rdmol(smiles)
         atoms: Atoms = rdtool.rdmol2ase(rdmol)
         return cls.from_ase(
@@ -142,7 +160,7 @@ class Gas(System):
         )
 
     @cached_property
-    def geometry_type(self) -> IDEAL_GAS_GEOMETRY_OPTIONS:
+    def geometry_type(self) -> "IDEAL_GAS_GEOMETRY_OPTIONS":
         """Return "monatomic", "linear" or "nonlinear", independent of order."""
         if self.natoms == 1:
             return "monatomic"
@@ -152,6 +170,104 @@ class Gas(System):
         if s.size < 2 or s[1] <= 1e-3 * max(float(s[0]), 1.0):
             return "linear"
         return "nonlinear"
+
+    def get_anchor_candidates(
+        self,
+        mode: Literal["auto", "com"] | Sequence[int] = "auto",
+    ) -> list[tuple[int, ...]]:
+        """Return symmetry-reduced adsorption anchor candidates for this gas.
+
+        Each candidate is a tuple of atom indices:
+        * ``()`` — centre-of-mass / molecular-plane orientation (side-on for
+          linear molecules, flat/face-on for planar molecules like CO2, C2H4
+          or benzene);
+        * ``(i,)`` — monodentate placement anchored at atom ``i``;
+        * ``(i, j)`` — bidentate placement anchored across bonded atoms
+          ``(i, j)``.
+
+        Args:
+            mode: ``"auto"`` (default), ``"com"``, or an explicit sequence of
+                atom indices.
+        """
+        n = self.natoms
+        if n == 0:
+            return []
+        if isinstance(mode, str):
+            if mode == "com":
+                return [()]
+            if mode != "auto":
+                raise ValueError(
+                    "mode must be 'auto', 'com', or atom indices; "
+                    f"got {mode!r}."
+                )
+        else:
+            idx = tuple(int(i) for i in mode)
+            if any(i < 0 or i >= n for i in idx):
+                raise IndexError(
+                    f"Anchor indices {idx} out of bounds for Gas of size {n}."
+                )
+            return [idx]
+
+        if n == 1:
+            return [(0,)]
+
+        centered = self.positions - self.positions.mean(axis=0)
+        s = np.linalg.svd(centered, compute_uv=False)
+        is_linear = s.size < 2 or s[1] <= 1e-3 * max(float(s[0]), 1.0)
+        is_planar = (
+            n >= 3
+            and not is_linear
+            and (s.size < 3 or s[2] <= 0.05 * max(float(s[0]), 1.0))
+        )
+
+        # Deduplicate atoms by WL environment class.
+        atom_hashes = self.hashes
+        seen_single: set[str] = set()
+        singles: list[tuple[int, ...]] = []
+        has_heavy = bool(np.any(self.numbers > 1))
+        for i in range(n):
+            if has_heavy and int(self.numbers[i]) == 1 and n > 2:
+                # For polyatomic molecules with heavy atoms, include at most
+                # one representative per heavy class first; H classes follow.
+                continue
+            h = atom_hashes[i]
+            if h not in seen_single:
+                seen_single.add(h)
+                singles.append((i,))
+        # Also include unique H anchors when no heavy atoms or small molecules
+        # (e.g. H2O, NH3, CH4) where H-down orientation can be relevant.
+        for i in range(n):
+            h = atom_hashes[i]
+            if h not in seen_single:
+                seen_single.add(h)
+                singles.append((i,))
+
+        # Unique bonded bidentate heavy-atom pairs (or all pairs if all-H).
+        bidentate: list[tuple[int, ...]] = []
+        if self.pair is not None and self.P.size:
+            seen_pair: set[tuple[str, str]] = set()
+            for u, v in self.P.tolist():
+                if has_heavy and (
+                    int(self.numbers[u]) == 1 or int(self.numbers[v]) == 1
+                ):
+                    continue
+                hp = (
+                    (atom_hashes[u], atom_hashes[v])
+                    if atom_hashes[u] <= atom_hashes[v]
+                    else (atom_hashes[v], atom_hashes[u])
+                )
+                if hp not in seen_pair:
+                    seen_pair.add(hp)
+                    bidentate.append((int(u), int(v)))
+
+        out: list[tuple[int, ...]] = []
+        if is_linear or is_planar:
+            out.append(())
+        out.extend(singles)
+        out.extend(bidentate)
+        if not (is_linear or is_planar):
+            out.append(())
+        return out
 
     @cached_property
     def rotational_symmetry_number(self) -> int:
@@ -169,7 +285,7 @@ class Gas(System):
         from pymatgen.symmetry.analyzer import PointGroupAnalyzer
 
         mol = PmgMol(self.numbers.tolist(), self.positions)
-        with warnings.catch_warnings():
+        with _WARNINGS_LOCK, warnings.catch_warnings():
             warnings.simplefilter("ignore")
             return int(PointGroupAnalyzer(mol).get_rotational_symmetry_number())
 
@@ -188,25 +304,25 @@ class Gas(System):
         return 0.0
 
     @validate_call
-    def _get_thermo(self, fqmin: PositiveFloat = 50.0) -> BaseThermoChem:
+    def _get_thermo(self, fqmin: PositiveFloat = 50.0) -> Any:
+        from ase.thermochemistry import IdealGasThermo
+
         if self.frequencies is None:
             evib = np.array([])
         else:
             cond = self.frequencies >= abs(float(fqmin))
             freqs = self.frequencies[cond]
             evib = freqs * invcm
-        with warnings.catch_warnings():
-            warnings.simplefilter("ignore")
-            return IdealGasThermo(
-                atoms=Atoms(self.numbers, self.positions),
-                vib_energies=evib,  # type: ignore
-                geometry=self.geometry_type,
-                symmetrynumber=self.rotational_symmetry_number,
-                potentialenergy=self.E,
-                ignore_imag_modes=True,
-                natoms=self.natoms,
-                spin=self.total_spin,
-            )
+        return IdealGasThermo(
+            atoms=Atoms(self.numbers, self.positions),
+            vib_energies=evib,  # type: ignore
+            geometry=self.geometry_type,
+            symmetrynumber=self.rotational_symmetry_number,
+            potentialenergy=self.E,
+            ignore_imag_modes=True,
+            natoms=self.natoms,
+            spin=self.total_spin,
+        )
 
     @pydantic.validate_call
     @override

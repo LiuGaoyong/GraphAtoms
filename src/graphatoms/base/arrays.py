@@ -8,14 +8,12 @@ from pydantic import (
     BeforeValidator,
     PlainSerializer,
     WithJsonSchema,
-    validate_call,
 )
 
 __all__ = ["NDArray", "numpy_validator"]
 _ENCODING = "latin1"
 
 
-@validate_call
 def __convert2str(x: Any) -> str:
     if isinstance(x, np.ndarray):
         return x.tobytes().decode(_ENCODING)
@@ -34,7 +32,6 @@ if TYPE_CHECKING:
     from numpy.typing import NDArray
 
 
-@validate_call
 def __convert2numpy(
     x: Any,
     dtype: Any = "float",

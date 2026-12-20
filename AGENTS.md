@@ -21,9 +21,10 @@ Guidance for AI coding agents working in this repository.
    ```
 
    Use `pixi` **only** to refresh `pixi.lock` (`pixi lock`). Do not run
-   `pixi install`, `pixi run` or `pixi shell`. Whenever dependencies in
-   `pyproject.toml` change, update both `uv.lock` (`uv lock`) and
-   `pixi.lock` (`pixi lock`) in the same change.
+   `pixi install`, `pixi run` or `pixi shell`. Whenever `pyproject.toml`
+   changes (including updating `version` or modifying dependencies), update
+   both `uv.lock` (`uv lock`) and `pixi.lock` (`pixi lock`) in the same
+   change.
 
 ## Checks (identical to CI)
 
@@ -73,3 +74,9 @@ benchmarks/          # performance benchmarks and comparison scripts
   before/after numbers from `benchmarks/` and a check that results are
   unchanged.
 - Keep `README.md` and `CHANGELOG.md` in sync with public API changes.
+  Whenever updating `CHANGELOG.md`, check the published releases on PyPI
+  (`https://pypi.org/pypi/graphatoms/json`) so released version headings,
+  release dates (`YYYY-MM-DD`), and PyPI links
+  (`https://pypi.org/project/graphatoms/<version>/`) match actual PyPI
+  releases, while pending work stays under the planned next version /
+  `Unreleased` heading.

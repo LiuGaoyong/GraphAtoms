@@ -8,6 +8,11 @@ on:
     #   - 'v*' # Alternative: only build for tags.
   pull_request:
 
+env:
+  # The CERNET mirror in pyproject.toml is for local use in China only.
+  UV_DEFAULT_INDEX: https://pypi.org/simple
+  UV_INDEX: https://pypi.org/simple
+
 jobs:
   ci:
     uses: ./.github/workflows/ci.yml

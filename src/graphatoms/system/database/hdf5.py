@@ -1,9 +1,12 @@
 """The database class based on HDF5 file."""
 
-from collections.abc import Iterator, Mapping
+import contextlib
+import threading
+from collections.abc import Iterable, Iterator, Mapping
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, override
+from typing import TYPE_CHECKING, Any, Literal, TypeVar, override
 
+import numpy as np
 from ase import Atoms
 
 from graphatoms.system import SysGraph
@@ -12,6 +15,8 @@ from .abc import DatabaseABC
 
 if TYPE_CHECKING:
     import h5py
+
+T_Graph = TypeVar("T_Graph", bound=SysGraph)
 
 
 def _h5py():
@@ -27,9 +32,11 @@ def _h5py():
 class AseH5DB(DatabaseABC):
     """The database class based on HDF5 file.
 
-    Each record is an HDF5 group named by its key (see
-    ``SysGraph.get_key_for_metadata``); every field of ``SysGraph.to_dict()``
-    is one dataset inside that group.
+    Each record is an HDF5 group named by its key; every field of
+    ``SysGraph.to_dict()`` is one dataset inside that group.  Maintains an
+    in-memory key set for O(1) membership / length queries and supports
+    ``with db.session(mode="r" | "a"):`` to reuse a persistent HDF5 file handle
+    across batch reads or writes.
     """
 
     @override
@@ -39,18 +46,15 @@ class AseH5DB(DatabaseABC):
         *,
         append: bool = True,
         use_positions_uuid: bool = False,
+        key_method: Literal["bliss", "bliss_sparse"] = "bliss",
     ) -> None:
-        """Open or create the database.
-
-        Args:
-            path: The ``.h5`` file.
-            append: If True, open an existing file (created when missing). If
-                False, create a new empty file and fail if one already exists,
-                so existing data is never truncated by accident.
-            use_positions_uuid: Include positions in the record key.
-        """
+        """Open or create the database."""
         h5py = _h5py()
-        super().__init__(append=append, use_positions_uuid=use_positions_uuid)
+        super().__init__(
+            append=append,
+            use_positions_uuid=use_positions_uuid,
+            key_method=key_method,
+        )
         path = Path(path)
         if not path.name.endswith(".h5"):
             raise ValueError(f"The filename must end with .h5, got {path}.")
@@ -62,6 +66,12 @@ class AseH5DB(DatabaseABC):
             with h5py.File(path, "w", libver="latest"):
                 pass
         self.__path = path
+        self.__lock = threading.RLock()
+        self.__session_file: Any = None
+        self.__session_mode: str | None = None
+        self.__session_depth = 0
+        with self.__open("r") as f:
+            self.__keys: set[str] = {str(k) for k in f.keys()}  # noqa: SIM118
 
     def __open(self, mode: str = "r") -> "h5py.File":
         h5py = _h5py()
@@ -71,43 +81,128 @@ class AseH5DB(DatabaseABC):
             )
         return h5py.File(self.__path, mode, libver="latest", locking=False)
 
+    @contextlib.contextmanager
+    def session(self, mode: Literal["r", "a"] = "r") -> Iterator["AseH5DB"]:
+        """Keep the HDF5 file open across multiple operations."""
+        if mode not in ("r", "a"):
+            raise ValueError(f"mode must be 'r' or 'a', got {mode!r}.")
+        with self.__lock:
+            opened_here = False
+            if self.__session_depth == 0:
+                self.__session_file = self.__open(mode)
+                self.__session_mode = mode
+                opened_here = True
+            elif mode == "a" and self.__session_mode == "r":
+                raise ValueError(
+                    "Cannot open a write session inside a read-only session."
+                )
+            self.__session_depth += 1
+        try:
+            yield self
+        finally:
+            with self.__lock:
+                self.__session_depth -= 1
+                if opened_here and self.__session_file is not None:
+                    if self.__session_mode == "a":
+                        self.__session_file.flush()
+                    self.__session_file.close()
+                    self.__session_file = None
+                    self.__session_mode = None
+
+    @contextlib.contextmanager
+    def _file_handle(self, mode: Literal["r", "a"]) -> Iterator[Any]:
+        if self.__session_file is not None:
+            if mode == "a" and self.__session_mode == "r":
+                raise ValueError(
+                    "Cannot write inside a read-only session; use "
+                    "session(mode='a')."
+                )
+            yield self.__session_file
+            return
+        with self.__open(mode) as f:
+            yield f
+
     @staticmethod
-    def __read_group(group: Any) -> Atoms:
+    def __read_group_graph(group: Any, cls: type[T_Graph]) -> T_Graph:
         if not isinstance(group, _h5py().Group):
             raise TypeError(f"Expected an HDF5 group, got {type(group)}.")
-        # h5py types `.keys()` as str; plain iteration is untyped.
         dct = {k: group[k][()] for k in group.keys()}  # type: ignore[index]  # noqa: SIM118
-        return SysGraph.from_dict(dct).to_ase()
+        return cls.from_dict(dct, parse_bonds=None)
 
     @override
     def __len__(self) -> int:
-        with self.__open() as f:
-            return len(f.keys())
+        with self.__lock:
+            return len(self.__keys)
 
     @override
     def _contains(self, key: str) -> bool:
-        with self.__open() as f:
-            return key in f
+        with self.__lock:
+            return key in self.__keys
 
     @override
     def __iter__(self) -> Iterator[str]:
-        with self.__open() as f:
-            data = [str(i) for i in f]
+        with self.__lock:
+            data = sorted(self.__keys)
         return iter(data)
 
     @override
-    def __getitem__(self, key: str) -> Atoms:
-        with self.__open() as f:
-            if key not in f:
+    def get_graph(
+        self,
+        key: str,
+        *,
+        cls: type[T_Graph] = SysGraph,  # type: ignore[assignment]
+    ) -> T_Graph:
+        with self.__lock:
+            if key not in self.__keys:
                 raise KeyError(key)
-            return self.__read_group(f[key])
+            with self._file_handle("r") as f:
+                if key not in f:
+                    raise KeyError(key)
+                return self.__read_group_graph(f[key], cls)
+
+    @override
+    def get_many_graphs(
+        self,
+        keys: Iterable[str],
+        *,
+        cls: type[T_Graph] = SysGraph,  # type: ignore[assignment]
+        workers: int = 1,
+    ) -> dict[str, T_Graph]:
+        key_list = list(keys)
+        if not key_list:
+            return {}
+        with self.__lock, self._file_handle("r") as f:
+            out: dict[str, T_Graph] = {}
+            for key in key_list:
+                if key not in self.__keys or key not in f:
+                    raise KeyError(key)
+                out[key] = self.__read_group_graph(f[key], cls)
+            return out
+
+    @override
+    def __getitem__(self, key: str) -> Atoms:
+        return self.get_graph(key).to_ase()
+
+    @override
+    def _check_same(
+        self, key: str, value: SysGraph, check_threshold: float
+    ) -> None:
+        old_pos = self.get_graph(key).positions
+        vdiff = value.positions - old_pos
+        if not np.all(np.abs(vdiff) < check_threshold):
+            raise ValueError(
+                f"A record with key {key!r} already exists but its "
+                "positions differ from the new value by up to "
+                f"{np.max(np.abs(vdiff)):.4f} Angstrom (threshold "
+                f"{check_threshold} Angstrom)."
+            )
 
     @property
     @override
     def allthing(self) -> Mapping[str, Atoms]:
-        with self.__open() as f:
+        with self.__lock, self._file_handle("r") as f:
             return {
-                key: self.__read_group(f[key])
+                key: self.__read_group_graph(f[key], SysGraph).to_ase()
                 for key in f.keys()  # noqa: SIM118 - typed as str
             }
 
@@ -116,10 +211,13 @@ class AseH5DB(DatabaseABC):
         self._save_many([(key, value)])
 
     @override
-    def _save_many(self, items: list[tuple[str, SysGraph]]) -> None:
-        with self.__open("a") as f:
+    def _save_many(
+        self, items: list[tuple[str, SysGraph]], *, workers: int = 1
+    ) -> None:
+        with self.__lock, self._file_handle("a") as f:
             for key, value in items:
                 group = f.create_group(key)
                 for k, v in value.to_dict().items():
                     group.create_dataset(k, data=v)
             f.flush()
+            self.__keys.update(key for key, _ in items)

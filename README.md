@@ -28,14 +28,29 @@ safety.
   subgraph isomorphism, and system-to-system equivalence via coloured graph
   isomorphism, **ITLEE** — Invariant and Tolerant Local Environment
   Equivalence (Williams, 2024) — or ASE/pymatgen structure matchers.
-- **Symmetry and sites**: spglib symmetry datasets and adsorption site
-  enumeration through pymatgen `AdsorbateSiteFinder` or acat.
-- **Geometry tooling**: minimum image convention, rotation, sphere sampling
-  and distance/bond/neighbour construction.
+- **Symmetry, sites and adsorption tooling**: spglib symmetry datasets,
+  adsorption site enumeration through pymatgen/acat, WL/BLISS site-core
+  reduction with orbit degeneracies (`get_site_cores`, `return_orbits=True`),
+  local adsorption motif canonical keys (`local_adsorption_key`,
+  `LocalAdsorptionMotif`, `SubstrateReference`, `rigid_substrate_bliss_key`),
+  PBC-aware local SASA (`adsorption_contact_area`, `local_sasa`), and
+  zero-copy adsorption pose generation (`compute_site_frame`,
+  `generate_adsorption_poses`, `Gas.get_anchor_candidates`).
+- **Incremental & spatial primitives**: reusable `SpatialNeighborIndex` /
+  `MICKDTree`, bounded local `k_hop_neighbors`, `Cluster.batch_from_select`,
+  O(local) `SysGraph.update_local_geometry`, `add_adsorbate`, `remove_atoms`
+  and `split_desorbed_gas`.
 - **Thermochemistry**: gas-phase enthalpy, entropy and free energy from
   vibrational frequencies, plus minima/transition-state checks.
 - **Persistent storage**: a uniform database interface with in-memory
-  (`dict`), folder, HDF5 and SQLite backends.
+  (`dict`), sharded folder (`DirDB`), HDF5 and SQLite backends, native
+  `get_graph` / `get_many_graphs` reads, lossless `AtomTag` round-trips, and
+  persistent `session()` context managers.
+- **Parallel batch processing**: `graphatoms.parallel` provides
+  `parallel_map`, `from_ase_many`, `canonical_keys`, `local_adsorption_keys`,
+  `match_many`, `match_targets` and `select_clusters_many`, using threads for
+  GIL-releasing numeric code and lightweight process pools for GIL-bound
+  graph operations.  All single-object APIs default to `workers=1`.
 - **Array API compatibility**: backend-agnostic helpers that work with
   NumPy, PyTorch, JAX, CuPy and other array-API-compliant libraries.
 
@@ -142,11 +157,29 @@ system.get_canonical_key("weisfeiler_lehman")  # fast hash, can collide
 atomic number and coordination number: two systems get the same key exactly
 when their coloured graphs are isomorphic. The two methods produce different
 strings, so do not mix them in one database. Database keys use `bliss`.
+For very large systems, `get_canonical_key("bliss_sparse")` computes an exact
+BLISS key hashed from the sorted canonical edge list in $O(E \log E)$ instead
+of the $O(N^2)$ upper-triangle bitmap; it uses its own digest domain and is
+not interchangeable with `"bliss"`.
 
 ### Subgraph isomorphism backends
 
 `get_match_mode(pattern, backend=...)` finds every embedding of a pattern
-(for example a cut-out from `Cluster.select`) in a system. Atoms are coloured
+(for example a cut-out from `Cluster.select`) in a system. By default it
+returns compact `(N_match, N_pattern)` rows with no `-1` padding; pass
+`return_match_target="sparse"` for a zero-padding `(N_match, N_system)` CSR
+matrix storing 1-based pattern indices (`match_rows_to_sparse`), or
+`return_match_target=True` for the legacy dense `(N_match, N_system)` layout
+(deprecated because of $O(N_{\text{match}} N_{\text{system}})$ memory).
+`count_match_sites(rows, active_cols=...)` / `count_distinct_sites` counts
+distinct unordered target-atom sets, `unique_sites=True`
+(`deduplicate_match_sites`) keeps one representative row per physical site,
+and `matchmode2nmatch` rejects the dense layout with a `ValueError`. Pass
+`target_subset=...` / `candidate_targets=...`, `changed_atoms=..., nbr_hops=...`
+or `must_intersect=...` to restrict matching to a local induced subgraph.
+Exact colour/degree and rarest-colour BFS pre-pruning shrink large targets
+automatically before invoking the graph backend. Compact rows use `int32`
+indices whenever `N_system < 2^31`. Atoms are coloured
 by **atomic number and coordination number together** (`Z * 256 + CN`), so a
 surface atom only matches a surface atom of the same element and CN.
 `only_number_color=True` colours by `Z` alone.
@@ -213,6 +246,13 @@ removed; graphatoms adds the alias only while acat runs. acat cluster sites
 spglib treats slabs and clusters as fully periodic cells including the
 vacuum, so it only finds symmetry the box allows.
 
+For periodic slabs, a local `Cluster` extracted with `Cluster.from_select`
+(or any local `Cluster`) is MIC-unwrapped automatically before
+`is_equivalent(..., method="itlee")` comparison, so `tolerance > 0` works
+without raising `NotImplementedError`. Full periodic `System`/`SysGraph`
+objects still reject ITLEE comparison; use `method="graph"` or
+`geometry.ase_equivalent`/`pymatgen_equivalent` instead.
+
 ### Storage
 
 ```python
@@ -232,14 +272,54 @@ for key in db:
 ```
 
 Supported formats: `dict` (default), `folder`/`dir`, `hdf5`/`h5`, `sqlite`.
-Records are stored as ASE `Atoms`; rebuild a graph from a record with
-`SysGraph.from_ase()`.
+Records can be read directly as `SysGraph` subclasses via
+`db.get_graph(key, cls=System)` / `db.get_many_graphs(keys)` without an
+`Atoms` round-trip, or via `db[key]` as ASE `Atoms` (all backends preserve
+`AtomTag` fields, `coordination`, `distance` and `sticking`).
 
 Every backend stores a record under `SysGraph.get_key_for_metadata()`, i.e.
-`"<formula>-<BLISS canonical key>"`, so `value in db` and `db[db.key_of(value)]`
-behave the same everywhere. `get_db()` opens existing data by default
-(`append=True`); `append=False` refuses to touch a non-empty database instead
-of truncating it. `db.add_many(values)` stores a batch in one transaction.
+`"<formula>-<BLISS canonical key>"` (or `key_method="bliss_sparse"` for
+$O(E \log E)$ keys on very large systems), so `value in db` and
+`db[db.key_of(value)]` behave the same everywhere. `get_db()` opens existing
+data by default (`append=True`); `append=False` refuses to touch a non-empty
+database instead of truncating it. `DirDB` shards writes into 256 prefix
+buckets by default (`shard_depth=1`) while reading legacy flat `.npz`
+directories transparently and keeping an in-memory O(1) key index; `AseH5DB`
+and `AseSqliteDB` cache keys in memory and expose `with db.session():` for
+persistent handles. `db.add_many(values, workers=...)` stores a batch in one
+transaction and optionally computes record keys in parallel.
+
+### Parallel batch processing
+
+```python
+from graphatoms.parallel import (
+    canonical_keys,
+    from_ase_many,
+    local_adsorption_keys,
+    match_many,
+    select_clusters_many,
+)
+
+systems = from_ase_many(
+    atoms_list,
+    parse_atoms_is_outer_or_not=True,
+    workers=4,
+    backend="thread",  # cKDTree/BLAS release the GIL
+)
+keys = canonical_keys(systems, workers=4)  # igraph holds the GIL -> process
+clusters = select_clusters_many(
+    system, cores, method="distance", workers=4, backend="thread"
+)
+```
+
+Numeric kernels (`check_atoms_is_inner(..., workers=4)`,
+`bond_list(..., workers=4)`, `itlee_check_rows(..., workers=4)`,
+`select_clusters_many`) release the GIL and use threads.  `igraph` (BLISS,
+LAD/VF2) and `pynauty` hold the GIL, so `canonical_keys`,
+`local_adsorption_keys` and igraph `match_many`/`match_targets` default to
+process pools; worker BLAS threads are pinned to 1 to avoid
+oversubscription.  Single-object APIs default to `workers=1` so they compose
+safely inside external `joblib`/`dask`/MPI jobs.
 
 Databases written by graphatoms 3.x used a different key; convert them once
 with:
@@ -250,6 +330,50 @@ from graphatoms.system.database import migrate_keys
 migrate_keys("old.h5", "new.h5", format="hdf5", parse_bonds={"method": "raw"})
 ```
 
+## Performance and memory benchmarks
+
+Measured on macOS arm64 (Apple Silicon, Python 3.12.12, single-threaded
+`workers=1` unless stated). Reproduce with
+`uv run python benchmarks/bench_memory.py`.
+
+### Cold-start import and small/medium memory
+
+| Operation | Latency | Peak / RSS Memory | Notes |
+| --- | --- | --- | --- |
+| `import graphatoms` | 7.4 ms | 14.7 MB RSS | PEP 562 lazy exports; 0 heavy deps loaded |
+| `from graphatoms.system.local_key import ...` | 89.8 ms | 28.7 MB RSS | No Pydantic, pymatgen, RDKit, pandas, PyArrow |
+| `check_atoms_is_inner` — Cu(111) 6x6x5 (180 atoms) | 16.0 ms | 1.62 MB peak | Down from 95.5 MB peak in v4.0.0 |
+| `check_atoms_is_inner` — Cu octahedron (861 atoms) | 72.2 ms | 1.50 MB peak | Down from 167.5 MB peak in v4.0.0 |
+
+### Large-scale memory and latency (1,000 – 50,000 atoms)
+
+Pt(111) periodic slabs (`benchmarks/bench_memory.py --scales 1k,10k,30k,50k`),
+showing `tracemalloc` peak memory and total process Peak RSS:
+
+| Scale (N) | `from_ase(is_outer)` | WL `.hash` | `get_distance_signature` | BLISS key | `__IGRAPH` peak | `__NEIGHBOR_CSR` | `select_clusters_many` (50 cores) | Process Peak RSS |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| 1,000 | 139.5 ms / 1.9 MB | 5.9 ms / 0.1 MB | 6.2 ms / 0.7 MB | 4.6 ms / 1.5 MB | 0.35 MB | 0.05 MB | 39.6 ms | 131.0 MB |
+| 10,000 | 1.03 s / 4.1 MB | 112.5 ms / 1.3 MB | 42.2 ms / 6.3 MB | 128.7 ms / 6.1 MB | 0.63 MB | 0.48 MB | 100.8 ms | 177.5 MB |
+| 30,000 | 3.38 s / 12.0 MB | 359.6 ms / 4.0 MB | 134.5 ms / 17.1 MB | 512.2 ms / 18.2 MB | 0.63 MB | 1.43 MB | 75.9 ms | 270.6 MB |
+| 50,000 | 5.42 s / 20.4 MB | 526.6 ms / 6.7 MB | 217.2 ms / 28.9 MB | 997.1 ms / 30.9 MB | 0.63 MB | 2.42 MB | 83.8 ms | 324.4 MB |
+
+Compared to v4.0.0 on 50,000 atoms: `from_ase(is_outer)` peak memory drops
+from **564.6 MB -> 20.4 MB** (`27.7x`), `__IGRAPH` peak drops from
+**44.6 MB -> 0.63 MB** (`70x`), `__NEIGHBOR_CSR` drops from **24.2 MB ->
+2.42 MB** (`10x`), and total OS Peak RSS drops from **850.8 MB -> 324.4 MB**.
+
+### High-throughput adsorption and incremental KMC operators
+
+| Operation | System | Latency | Speedup / Notes |
+| --- | --- | --- | --- |
+| `local_adsorption_key` (`method="bliss"`) | CH3OH / Cu(111) (70 atoms) | 0.56 ms/frame | Skips substrate-substrate bonds via cached `MICKDTree` |
+| `local_adsorption_key` (`method="wl"`) | CH3OH / Cu(111) (70 atoms) | 0.52 ms/frame | Zero `igraph` construction |
+| `rigid_substrate_bliss_key(distance_digits=1)` | CH3OH / Cu(111) (70 atoms) | 1.21 ms/frame | ~27x faster than full `from_ase` + `bliss` (byte-identical) |
+| `System.update_local_geometry` | Pt(111) 10,000 atoms | 13.1 ms | **80x faster** than full `from_ase` (1,050 ms), bit-identical |
+| `Cluster.batch_from_select` (50 cores) | Pt(111) 10,000 atoms | 33.4 ms | 0.67 ms/core sharing one `MICKDTree` + CSR |
+| `get_match_mode(..., must_intersect=...)` | Pt(111) 10,000 atoms | 21.5 ms | Compact `int32` rows, local induced subgraph |
+| `adsorption_contact_area` (local MIC SASA) | CO / Pt(111) 10,000 atoms | 46.0 ms | Supercell-invariant (`< 1e-4 A^2` across 3x3 vs 5x5) |
+
 ## Module structure
 
 ```
@@ -257,8 +381,8 @@ src/graphatoms/
 ├── arrayapi/          # array-API namespace resolution and typing
 ├── base/              # Pydantic/numpydantic base models, serialization,
 │                      # PyArrow schemas
-├── geometry/          # bond_list, inner_outer (surface detection), mic,
-│                      # rotation, sample, itlee
+├── geometry/          # bond_list, inner_outer, neighbors (MIC KD-tree),
+│                      # mic, rotation, sample, itlee, sites, symmetry
 ├── system/            # core classes
 │   ├── atoms.py       # Box, Energetics, Matter, Structure
 │   ├── bonds.py       # BondGraph: graph metrics, hashes, matching
@@ -267,6 +391,7 @@ src/graphatoms/
 │   ├── cluster.py     # Cluster: movable/fixed regions around a site
 │   ├── gas.py         # Gas: ideal-gas thermochemistry
 │   └── database/      # memory, folder, HDF5, SQLite backends, migration
+├── parallel.py        # parallel_map and batch parallel APIs
 └── utils/             # bytestool, parser (Hydra), rdutils, subgraph
 tests/                 # pytest suite (test data in tests/data/)
 benchmarks/            # performance benchmarks

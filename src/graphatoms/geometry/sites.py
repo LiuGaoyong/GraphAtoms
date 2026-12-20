@@ -17,6 +17,7 @@ pymatgen); ``indices`` lists the surface atoms that form each site.
 
 import contextlib
 import importlib.util
+import threading
 from collections.abc import Iterator, Sequence
 from typing import Literal
 
@@ -110,21 +111,35 @@ def find_sites_pymatgen(
     props = finder.slab.site_properties["surface_properties"]
     surface = np.flatnonzero(np.asarray(props) == "surface")
     normal = np.asarray(finder.mvec, dtype=float)
-    sites: list[AdsorptionSite] = []
+    raw_sites: list[tuple[str, np.ndarray, int | None]] = []
     for kind in positions:
         k = _PMG_SIZE.get(kind)
         for pos in found.get(kind, []):
-            pos = np.asarray(pos, dtype=float)
-            indices: np.ndarray = np.empty(0, dtype=int)
-            if k is not None and len(surface):
-                # The site sits `distance` above the plane of its atoms.
-                foot = pos - distance * normal
-                _, d = get_distances(
-                    foot[None], atoms.positions[surface], atoms.cell, True
-                )
-                indices = surface[np.argsort(d[0], kind="stable")[:k]]
-            sites.append(AdsorptionSite(kind, pos, indices, normal))
+            raw_sites.append((kind, np.asarray(pos, dtype=float), k))
+
+    indices_list: list[np.ndarray] = [np.empty(0, dtype=int) for _ in raw_sites]
+    if len(surface):
+        need = [
+            (idx, k) for idx, (_, _, k) in enumerate(raw_sites) if k is not None
+        ]
+        if need:
+            feet = np.asarray(
+                [raw_sites[idx][1] - distance * normal for idx, _ in need]
+            )
+            _, d = get_distances(
+                feet, atoms.positions[surface], atoms.cell, True
+            )
+            for (idx, k), row in zip(need, d, strict=True):
+                indices_list[idx] = surface[np.argsort(row, kind="stable")[:k]]
+    sites: list[AdsorptionSite] = []
+    for (kind, pos, _), indices in zip(raw_sites, indices_list, strict=True):
+        sites.append(AdsorptionSite(kind, pos, indices, normal))
     return sites
+
+
+_ACAT_PATCH_LOCK = threading.Lock()
+_ACAT_PATCH_DEPTH = 0
+_ACAT_PATCH_ADDED = False
 
 
 @contextlib.contextmanager
@@ -132,16 +147,25 @@ def _numpy2_compat_for_acat() -> Iterator[None]:
     """Provide ``np.in1d`` (removed in NumPy 2) while acat runs.
 
     acat 2.0.3 still calls ``np.in1d``.  The alias is added only for the
-    duration of the call and removed afterwards.
+    duration of the call and removed afterwards.  A module lock with a
+    reference count makes concurrent calls thread-safe so one thread never
+    deletes ``np.in1d`` while another is still inside acat.
     """
-    added = "in1d" not in np.__dict__
-    if added:
-        np.in1d = np.isin  # type: ignore[attr-defined]
+    global _ACAT_PATCH_DEPTH, _ACAT_PATCH_ADDED
+    with _ACAT_PATCH_LOCK:
+        if not _ACAT_PATCH_ADDED and "in1d" not in np.__dict__:
+            np.in1d = np.isin  # type: ignore[attr-defined]
+            _ACAT_PATCH_ADDED = True
+        _ACAT_PATCH_DEPTH += 1
     try:
         yield
     finally:
-        if added:
-            del np.in1d  # type: ignore[attr-defined]
+        with _ACAT_PATCH_LOCK:
+            _ACAT_PATCH_DEPTH -= 1
+            if _ACAT_PATCH_DEPTH == 0 and _ACAT_PATCH_ADDED:
+                with contextlib.suppress(AttributeError):
+                    del np.in1d  # type: ignore[attr-defined]
+                _ACAT_PATCH_ADDED = False
 
 
 def find_sites_acat(

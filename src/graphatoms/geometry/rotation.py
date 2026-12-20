@@ -1,5 +1,3 @@
-from warnings import catch_warnings, filterwarnings
-
 import numpy as np
 from numpy import typing as npt
 from scipy.spatial.transform import Rotation as Rot
@@ -9,6 +7,8 @@ def rotate(
     points: npt.ArrayLike,
     rotation: Rot | None = None,
     center: npt.ArrayLike | None = None,
+    *,
+    rng: np.random.Generator | int | None = None,
 ) -> np.ndarray:
     """Rotate 3D points by the provided rotation around a given center.
 
@@ -21,12 +21,26 @@ def rotate(
         center (npt.ArrayLike, optional): The center of the rotation.
             Defaults to None which means that rotation will take
                 place around the geometry center of input points.
+        rng (np.random.Generator | int, optional): Random generator or integer
+            seed used when ``rotation`` is None for reproducible rotations.
 
     Returns:
         np.ndarray: The points after rotation.
     """
     if rotation is None:
-        rotation = Rot.random()
+        if rng is None:
+            rotation = Rot.random()
+        else:
+            gen = (
+                rng
+                if isinstance(rng, np.random.Generator)
+                else np.random.default_rng(rng)
+            )
+            # Normalized 4D isotropic Gaussian gives exact Haar-uniform SO(3).
+            q = gen.normal(size=4)
+            while float(np.dot(q, q)) < 1e-12:
+                q = gen.normal(size=4)
+            rotation = Rot.from_quat(q / np.linalg.norm(q))
     if not isinstance(rotation, Rot):
         raise TypeError(
             "Rotation must be an instance of scipy.spatial.transform.Rotation."
@@ -97,8 +111,16 @@ def kabsch(
     assert np.all(np.abs(np.mean(A, axis=0)) < 1e-5)  # noqa: S101 - internal invariant
     assert np.all(np.abs(np.mean(B, axis=0)) < 1e-5)  # noqa: S101 - internal invariant
 
-    with catch_warnings():
-        filterwarnings("ignore", category=UserWarning)
-        result = Rot.align_vectors(A, B, weights=None, return_sensitivity=False)
-    rotation, rmsd = result[0], float(result[1])
+    if len(A) == 0:
+        return Rot.identity(), centroid_A - centroid_B, 0.0
+    # Solve min ||A - B R^T||_F over proper rotations R in SO(3) via SVD
+    # directly, avoiding SciPy's align_vectors warning/catch_warnings path
+    # (which mutates the process-wide warnings registry).
+    u, _, vt = np.linalg.svd(B.T @ A)
+    rot_mat = vt.T @ u.T
+    if np.linalg.det(rot_mat) < 0:
+        vt[-1, :] *= -1.0
+        rot_mat = vt.T @ u.T
+    rotation = Rot.from_matrix(rot_mat)
+    rmsd = float(np.linalg.norm(A - B @ rot_mat.T))
     return rotation, centroid_A - centroid_B, rmsd

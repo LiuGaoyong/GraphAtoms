@@ -1,11 +1,14 @@
 """Distance calculation factory for atomic configurations."""
 
+from collections.abc import Sequence
+from concurrent.futures import ThreadPoolExecutor
+
 import numpy as np
-from arrayff.neighbors import distance_pairs
 from ase.cell import Cell
 from ase.data import covalent_radii as COV_R
 from scipy import sparse as sp
 
+from graphatoms.geometry.neighbors import complete_cell, lattice_shifts
 from graphatoms.geometry.sample import (
     fibonacci_lattice as inverse_3d_sphere_surface_sampling,
 )
@@ -46,6 +49,8 @@ def check_atom_is_inner(  # noqa: D417
     if len(idxs_neighbor) == 0:
         return False
     else:
+        from arrayff.neighbors import distance_pairs
+
         # create sphere surface points sampling
         mesh = inverse_3d_sphere_surface_sampling(1000)
         mesh = p1 = geometry[index] + mesh * COV_R[numbers[index]]
@@ -76,6 +81,204 @@ def check_atom_is_inner(  # noqa: D417
         return bool(np.sum(mask_array) == len(mesh))
 
 
+def _accumulate_coverage(
+    covered: np.ndarray,
+    src_local: np.ndarray,
+    dst: np.ndarray,
+    vec: np.ndarray,
+    r_block: np.ndarray,
+    radius: np.ndarray,
+    cutoff_block: np.ndarray,
+    unit_T: np.ndarray,
+    dot_step: int,
+) -> None:
+    """OR sphere coverage for a sorted chunk of neighbour vectors."""
+    n_pairs = len(src_local)
+    for start in range(0, n_pairs, dot_step):
+        stop = min(start + dot_step, n_pairs)
+        s = src_local[start:stop]
+        v = vec[start:stop]
+        r_s = r_block[s]
+        r_d = radius[dst[start:stop]]
+        c_s = cutoff_block[s]
+        v2 = np.einsum("ij,ij->i", v, v)
+        inv_2rs = 0.5 / r_s
+        # |v - r_s u|^2 = v^2 + r_s^2 - 2 r_s (v . u) must lie in
+        # [r_d^2, c_s^2], which is linear in (v . u):
+        #   (v^2 + r_s^2 - c_s^2) / (2 r_s) <= v . u
+        #   <= (v^2 + r_s^2 - r_d^2) / (2 r_s)
+        lo = (v2 + r_s * r_s - c_s * c_s) * inv_2rs
+        hi = (v2 + r_s * r_s - r_d * r_d) * inv_2rs
+        dots = v @ unit_T
+        hit = (dots >= lo[:, None]) & (dots <= hi[:, None])
+        heads = np.flatnonzero(np.r_[True, s[1:] != s[:-1]])
+        covered[s[heads]] |= np.logical_or.reduceat(hit, heads, axis=0)
+
+
+def _eval_atom_block(
+    a0: int,
+    a1: int,
+    indptr: np.ndarray,
+    indices: np.ndarray,
+    geometry: np.ndarray,
+    radius: np.ndarray,
+    full: np.ndarray | None,
+    inv_full: np.ndarray | None,
+    periodic: np.ndarray,
+    unit_T: np.ndarray,
+    dot_step: int,
+) -> tuple[int, int, np.ndarray]:
+    """Evaluate ``is_inner`` for atoms ``[a0, a1)`` in O(block) memory."""
+    m = a1 - a0
+    p_start = int(indptr[a0])
+    p_end = int(indptr[a1])
+    if p_start == p_end:
+        return a0, a1, np.zeros(m, dtype=bool)
+    counts = np.diff(indptr[a0 : a1 + 1])
+    src_local = np.repeat(np.arange(m, dtype=np.intp), counts)
+    dst = indices[p_start:p_end].astype(np.intp, copy=False)
+    keep = (src_local + a0) != dst
+    if not np.any(keep):
+        return a0, a1, np.zeros(m, dtype=bool)
+    src_local = src_local[keep]
+    dst = dst[keep]
+
+    r_block = radius[a0:a1]
+    nbr_max = np.zeros(m, dtype=float)
+    np.maximum.at(nbr_max, src_local, radius[dst])
+    cutoff_block = nbr_max + r_block
+    has_nbr = np.zeros(m, dtype=bool)
+    has_nbr[src_local] = True
+
+    vec = geometry[dst] - geometry[src_local + a0]
+    covered = np.zeros((m, unit_T.shape[1]), dtype=bool)
+    if full is not None and inv_full is not None:
+        # Wrap along periodic axes, then iterate shift-by-shift so we never
+        # allocate the full (E_dir, n_shifts, 3) tensor.
+        frac = vec @ inv_full
+        frac = np.where(periodic, np.round(frac), 0.0)
+        vec = vec - frac @ full
+        reach = cutoff_block[src_local] + r_block[src_local]
+        reach_sq = reach * reach + 1e-9
+        shifts = lattice_shifts(full, periodic, float(reach.max()) + 1e-6)
+        shift_vecs = shifts @ full
+        for sv in shift_vecs:
+            cand = vec + sv
+            ok = np.einsum("ij,ij->i", cand, cand) <= reach_sq
+            if not np.any(ok):
+                continue
+            _accumulate_coverage(
+                covered,
+                src_local[ok],
+                dst[ok],
+                cand[ok],
+                r_block,
+                radius,
+                cutoff_block,
+                unit_T,
+                dot_step,
+            )
+    else:
+        _accumulate_coverage(
+            covered,
+            src_local,
+            dst,
+            vec,
+            r_block,
+            radius,
+            cutoff_block,
+            unit_T,
+            dot_step,
+        )
+    return a0, a1, has_nbr & covered.all(axis=1)
+
+
+def _eval_atom_indices(
+    atom_ids: np.ndarray,
+    indptr: np.ndarray,
+    indices: np.ndarray,
+    geometry: np.ndarray,
+    radius: np.ndarray,
+    full: np.ndarray | None,
+    inv_full: np.ndarray | None,
+    periodic: np.ndarray,
+    unit_T: np.ndarray,
+    dot_step: int,
+) -> np.ndarray:
+    """Evaluate ``is_inner`` for an arbitrary subset of atom indices."""
+    m = len(atom_ids)
+    if m == 0:
+        return np.zeros(0, dtype=bool)
+    starts = indptr[atom_ids]
+    ends = indptr[atom_ids + 1]
+    counts = ends - starts
+    total_pairs = int(counts.sum())
+    if total_pairs == 0:
+        return np.zeros(m, dtype=bool)
+    src_local = np.repeat(np.arange(m, dtype=np.intp), counts)
+    dst = np.concatenate(
+        [
+            indices[int(s) : int(e)]
+            for s, e in zip(starts.tolist(), ends.tolist(), strict=True)
+            if e > s
+        ]
+    ).astype(np.intp, copy=False)
+    src_global = atom_ids[src_local]
+    keep = src_global != dst
+    if not np.any(keep):
+        return np.zeros(m, dtype=bool)
+    src_local = src_local[keep]
+    src_global = src_global[keep]
+    dst = dst[keep]
+
+    r_block = radius[atom_ids]
+    nbr_max = np.zeros(m, dtype=float)
+    np.maximum.at(nbr_max, src_local, radius[dst])
+    cutoff_block = nbr_max + r_block
+    has_nbr = np.zeros(m, dtype=bool)
+    has_nbr[src_local] = True
+
+    vec = geometry[dst] - geometry[src_global]
+    covered = np.zeros((m, unit_T.shape[1]), dtype=bool)
+    if full is not None and inv_full is not None:
+        frac = vec @ inv_full
+        frac = np.where(periodic, np.round(frac), 0.0)
+        vec = vec - frac @ full
+        reach = cutoff_block[src_local] + r_block[src_local]
+        reach_sq = reach * reach + 1e-9
+        shifts = lattice_shifts(full, periodic, float(reach.max()) + 1e-6)
+        shift_vecs = shifts @ full
+        for sv in shift_vecs:
+            cand = vec + sv
+            ok = np.einsum("ij,ij->i", cand, cand) <= reach_sq
+            if not np.any(ok):
+                continue
+            _accumulate_coverage(
+                covered,
+                src_local[ok],
+                dst[ok],
+                cand[ok],
+                r_block,
+                radius,
+                cutoff_block,
+                unit_T,
+                dot_step,
+            )
+    else:
+        _accumulate_coverage(
+            covered,
+            src_local,
+            dst,
+            vec,
+            r_block,
+            radius,
+            cutoff_block,
+            unit_T,
+            dot_step,
+        )
+    return has_nbr & covered.all(axis=1)
+
+
 def check_atoms_is_inner(
     numbers: np.ndarray,
     geometry: np.ndarray,
@@ -83,6 +286,9 @@ def check_atoms_is_inner(
     cell: Cell | np.ndarray | None = None,
     pbc: np.ndarray | None = None,
     chunk_size: int = 2048,
+    *,
+    workers: int = 1,
+    target_indices: np.ndarray | Sequence[int] | None = None,
 ) -> np.ndarray:
     """Vectorized :func:`check_atom_is_inner` for every atom at once.
 
@@ -103,9 +309,16 @@ def check_atoms_is_inner(
             functions in agreement.
         chunk_size (int, optional): number of (atom, neighbour image) pairs
             evaluated per vectorized block. Defaults to 2048.
+        workers (int, optional): number of worker threads for the chunked
+            dot-product pass (``1`` runs serially, ``<= 0`` uses all CPUs).
+            Defaults to 1.
+        target_indices (np.ndarray | Sequence[int], optional): When given,
+            evaluate only these atom indices and return a ``(len(target),)``
+            boolean array in the same order. Defaults to None (all atoms).
 
     Returns:
-        np.ndarray: (N,) bool array, True where the atom is inner.
+        np.ndarray: ``(N,)`` (or ``(len(target_indices),)``) bool array,
+        True where the atom is inner.
     """
     geometry = np.asarray(geometry, dtype=float)
     numbers = np.asarray(numbers)
@@ -114,8 +327,27 @@ def check_atoms_is_inner(
         raise ValueError(
             f"geometry must have shape ({n}, 3); got {geometry.shape}."
         )
-    # Copy: `sum_duplicates` / `sort_indices` below work in place.
-    adj = sp.csr_matrix(adjacency_csr_symmetric, copy=True)
+    target_arr: np.ndarray | None = None
+    if target_indices is not None:
+        target_arr = np.asarray(target_indices, dtype=np.intp).ravel()
+        if target_arr.size and (
+            int(target_arr.min()) < 0 or int(target_arr.max()) >= n
+        ):
+            raise IndexError(
+                f"target_indices out of bounds for system of size {n}."
+            )
+    # Avoid copying already-canonical CSR matrices (saves a full sparse copy
+    # on large systems); otherwise copy before in-place canonicalization.
+    if isinstance(adjacency_csr_symmetric, (sp.csr_matrix, sp.csr_array)):
+        adj = adjacency_csr_symmetric
+        if not adj.has_canonical_format:
+            adj = adj.copy()
+            adj.sum_duplicates()
+            adj.sort_indices()
+    else:
+        adj = sp.csr_matrix(adjacency_csr_symmetric, copy=True)
+        adj.sum_duplicates()
+        adj.sort_indices()
     if adj.shape != (n, n):
         raise ValueError(
             f"adjacency_csr_symmetric must have shape ({n}, {n}); "
@@ -123,6 +355,11 @@ def check_atoms_is_inner(
         )
     if int(chunk_size) < 1:
         raise ValueError(f"chunk_size must be >= 1; got {chunk_size}.")
+    if target_arr is not None:
+        if target_arr.size == 0 or n == 0 or adj.nnz == 0:
+            return np.zeros(len(target_arr), dtype=bool)
+    elif n == 0 or adj.nnz == 0:
+        return np.zeros(n, dtype=bool)
     cell_array = np.zeros((3, 3)) if cell is None else np.asarray(cell, float)
     if cell_array.shape != (3, 3):
         raise ValueError(f"cell must have shape (3, 3); got {cell_array.shape}")
@@ -134,90 +371,108 @@ def check_atoms_is_inner(
         if nonzero.any() and np.linalg.matrix_rank(cell_array) < 3:
             # Rank-deficient cell: keep the per-atom reference path so the
             # result stays identical to `check_atom_is_inner`.
+            eval_ids = range(n) if target_arr is None else target_arr.tolist()
             return np.asarray(
                 [
                     check_atom_is_inner(
                         i, numbers, geometry, adj[[i]], Cell.new(cell_array)
                     )
-                    for i in range(n)
+                    for i in eval_ids
                 ],
                 dtype=bool,
             )
     else:
         periodic = np.asarray(pbc, dtype=bool).reshape(3) & nonzero
-    full = _complete_cell(cell_array, periodic) if periodic.any() else None
-
-    # Directed neighbour pairs (i, j), j != i, one entry per distinct j,
-    # grouped by i in ascending order.
-    adj.sum_duplicates()
-    adj.sort_indices()
-    src = np.repeat(np.arange(n), np.diff(adj.indptr))
-    dst = adj.indices.astype(int)
-    keep = src != dst
-    src, dst = src[keep], dst[keep]
-    if src.size == 0:
-        return np.zeros(n, dtype=bool)
+        if periodic.any() and np.linalg.matrix_rank(cell_array[periodic]) < int(
+            periodic.sum()
+        ):
+            eval_ids = range(n) if target_arr is None else target_arr.tolist()
+            return np.asarray(
+                [
+                    check_atom_is_inner(
+                        i, numbers, geometry, adj[[i]], Cell.new(cell_array)
+                    )
+                    for i in eval_ids
+                ],
+                dtype=bool,
+            )
+    full = complete_cell(cell_array, periodic) if periodic.any() else None
+    inv_full = np.linalg.inv(full) if full is not None else None
 
     radius = np.asarray(COV_R[numbers], dtype=float)
-    # Same global cutoff per atom as `check_atom_is_inner`:
-    # max(r_neighbour) + r_i.
-    nbr_max = np.zeros(n)
-    np.maximum.at(nbr_max, src, radius[dst])
-    cutoff = nbr_max + radius
-    vec = geometry[dst] - geometry[src]
-    if full is not None:
-        # Wrap along the periodic axes, then keep every image of j that can
-        # reach a mesh point of i (mesh points lie r_i away from atom i).
-        frac = vec @ np.linalg.inv(full)
-        frac = np.where(periodic, np.round(frac), 0.0)
-        vec = vec - frac @ full
-        reach = cutoff[src] + radius[src]
-        shifts = _lattice_shifts(full, periodic, float(reach.max()) + 1e-6)
-        cand = vec[:, None, :] + (shifts @ full)[None, :, :]
-        ok = np.einsum("pak,pak->pa", cand, cand) <= (reach**2)[:, None] + 1e-9
-        pidx, sidx = np.nonzero(ok)  # row-major, so `src` stays sorted
-        vec, src, dst = cand[pidx, sidx], src[pidx], dst[pidx]
-
     unit = inverse_3d_sphere_surface_sampling(1000)
-    covered = np.zeros((n, len(unit)), dtype=bool)
-    step = int(chunk_size)
-    for start in range(0, len(src), step):
-        stop = min(start + step, len(src))
-        s = src[start:stop]
-        # Mesh point m = p_i + r_i * u and the image of j sits at p_i + vec,
-        # so |m - p_j| = |vec - r_i * u|, as `distance_pairs` measures it.
-        diff = (
-            vec[start:stop, None, :]
-            - radius[s][:, None, None] * unit[None, :, :]
-        )
-        d = np.sqrt(np.einsum("tmk,tmk->tm", diff, diff))
-        hit = (d >= radius[dst[start:stop]][:, None]) & (
-            d <= cutoff[s][:, None]
-        )
-        heads = np.flatnonzero(np.r_[True, s[1:] != s[:-1]])
-        covered[s[heads]] |= np.logical_or.reduceat(hit, heads, axis=0)
-    has_nbr = np.zeros(n, dtype=bool)
-    has_nbr[src] = True
-    return has_nbr & covered.all(axis=1)
+    unit_T = np.ascontiguousarray(unit.T)
+
+    # Stream in compact blocks so peak memory stays < 2 MB for small/medium
+    # systems and O(1) in N for 50k+ atom systems (never allocates the full
+    # (N, 2000) covered array or the (E_dir, n_shifts, 3) candidate tensor).
+    atom_block = 256
+    dot_step = min(int(chunk_size), 64)
+    indptr = adj.indptr
+    indices = adj.indices
+    if target_arr is not None:
+        m_tot = len(target_arr)
+        result = np.zeros(m_tot, dtype=bool)
+        for s0 in range(0, m_tot, atom_block):
+            s1 = min(s0 + atom_block, m_tot)
+            result[s0:s1] = _eval_atom_indices(
+                target_arr[s0:s1],
+                indptr,
+                indices,
+                geometry,
+                radius,
+                full,
+                inv_full,
+                periodic,
+                unit_T,
+                dot_step,
+            )
+        return result
+    blocks = [(a0, min(a0 + atom_block, n)) for a0 in range(0, n, atom_block)]
+    result = np.zeros(n, dtype=bool)
+    if workers == 1 or len(blocks) <= 1:
+        for a0, a1 in blocks:
+            _, _, block_inner = _eval_atom_block(
+                a0,
+                a1,
+                indptr,
+                indices,
+                geometry,
+                radius,
+                full,
+                inv_full,
+                periodic,
+                unit_T,
+                dot_step,
+            )
+            result[a0:a1] = block_inner
+    else:
+        n_workers = None if int(workers) <= 0 else int(workers)
+        with ThreadPoolExecutor(max_workers=n_workers) as executor:
+            futures = executor.map(
+                lambda blk: _eval_atom_block(
+                    blk[0],
+                    blk[1],
+                    indptr,
+                    indices,
+                    geometry,
+                    radius,
+                    full,
+                    inv_full,
+                    periodic,
+                    unit_T,
+                    dot_step,
+                ),
+                blocks,
+            )
+            for a0, a1, block_inner in futures:
+                result[a0:a1] = block_inner
+    return result
 
 
 def _complete_cell(cell: np.ndarray, periodic: np.ndarray) -> np.ndarray:
-    """Return a full-rank cell whose periodic rows equal ``cell``.
-
-    Non-periodic rows are never used for images, so they are replaced by
-    unit vectors orthogonal to the periodic rows when that is needed to make
-    the matrix invertible.
-    """
-    full = np.array(cell, dtype=float)
-    if np.linalg.matrix_rank(full[periodic]) < int(periodic.sum()):
-        raise ValueError("The periodic cell vectors are linearly dependent.")
-    if np.linalg.matrix_rank(full) == 3:
-        return full
-    basis = full[periodic]
-    _, _, vt = np.linalg.svd(basis, full_matrices=True)
-    complement = vt[len(basis) :]
-    full[np.flatnonzero(~periodic)] = complement[: int((~periodic).sum())]
-    return full
+    """Backward-compatible alias of :func:`complete_cell`."""
+    return complete_cell(cell, periodic)
 
 
 def _lattice_shifts(
@@ -225,15 +480,5 @@ def _lattice_shifts(
     periodic: np.ndarray,
     reach: float,
 ) -> np.ndarray:
-    """Integer image shifts that may bring a wrapped vector within ``reach``.
-
-    For a vector with fractional coordinate ``f_k`` in ``[-0.5, 0.5]`` along a
-    periodic axis ``k``, ``|x + s @ cell| >= |f_k + s_k| * h_k`` where ``h_k``
-    is the spacing of the lattice planes normal to the reciprocal vector
-    ``b_k``. Hence only ``|s_k| <= reach / h_k + 0.5`` can matter.
-    """
-    reciprocal = np.linalg.inv(cell).T  # row k is b_k, a_l . b_k = delta_lk
-    nmax = np.ceil(reach * np.linalg.norm(reciprocal, axis=1) + 0.5)
-    nmax = np.where(periodic, nmax, 0).astype(int)
-    grid = np.meshgrid(*[np.arange(-k, k + 1) for k in nmax], indexing="ij")
-    return np.column_stack([g.reshape(-1) for g in grid]).astype(float)
+    """Backward-compatible alias of :func:`lattice_shifts`."""
+    return lattice_shifts(cell, periodic, reach)

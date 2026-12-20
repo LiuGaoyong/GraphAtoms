@@ -1,15 +1,10 @@
 # ruff: noqa: E501
 import json
-import tomllib
 from collections.abc import Mapping, Sequence
 from typing import Any, Self
 
 import numpy as np
 import pydantic
-import tomli_w as toml_w
-import yaml
-from joblib import dump, load
-from omegaconf import OmegaConf
 
 from graphatoms.utils import bytestool as bytesutils
 
@@ -20,7 +15,6 @@ class PydanticConvertFactoryMixin(pydantic.BaseModel):
     Supports: dict, str, bytes (with optional compression), json, yaml, toml, npz, pickle.
     """
 
-    @pydantic.validate_call
     def to_dict(
         self,
         *,
@@ -52,10 +46,10 @@ class PydanticConvertFactoryMixin(pydantic.BaseModel):
                         result[k] = v1
                     if np.isscalar(v1):
                         pass
-                    elif isinstance(v1, list | tuple):
-                        assert isinstance(  # noqa: S101 - type narrowing
-                            np.asarray(list(v1)).flat[0], np.str_
-                        ), "Only list[str] is supported."
+                    elif isinstance(v1, list | tuple) and len(v1) > 0:
+                        elem = np.asarray(list(v1)).ravel()
+                        if elem.size and not isinstance(elem[0], np.str_):
+                            raise TypeError("Only list[str] is supported.")
             if numpy_convert_to_list:
                 for k, v in result.items():
                     if isinstance(v, np.ndarray):
@@ -63,12 +57,14 @@ class PydanticConvertFactoryMixin(pydantic.BaseModel):
         else:
             jsonstr: str = self.to_str(**kwargs)
             result: dict[str, Any] = json.loads(jsonstr)
-            assert isinstance(result, dict), "Only dict is supported."  # noqa: S101 - type narrowing
+            if not isinstance(result, dict):
+                raise TypeError("Only dict is supported.")
             for k, v in result.items():
                 if isinstance(v, str | float | int | bool):
                     pass
                 elif isinstance(v, list | tuple):
-                    assert k == "hashes", "Only hashes is supported."  # noqa: S101 - internal invariant
+                    if k != "hashes":
+                        raise TypeError(f"Only hashes is supported, got {k}.")
                     result[k] = str(v)
                 else:
                     raise ValueError(
@@ -77,7 +73,6 @@ class PydanticConvertFactoryMixin(pydantic.BaseModel):
 
         return result
 
-    @pydantic.validate_call
     def to_str(
         self,
         *,
@@ -105,7 +100,6 @@ class PydanticConvertFactoryMixin(pydantic.BaseModel):
         kwargs.pop("mode", None)
         return self.model_dump_json(**kwargs)
 
-    @pydantic.validate_call
     def to_bytes(
         self,
         compressformat: str | None = None,
@@ -145,8 +139,7 @@ class PydanticConvertFactoryMixin(pydantic.BaseModel):
         result = tuple(f"bytes-{i}" for i in fmts)
         return (*result, "bytes", "str", "dict")
 
-    @pydantic.validate_call
-    def convert_to(self, format="bytes", **kw) -> Any:
+    def convert_to(self, format: str = "bytes", **kw) -> Any:
         if format not in self.SUPPORTED_CONVERT_FORMATS():
             raise ValueError(
                 f"Invalid format: {format}. Only "
@@ -160,8 +153,7 @@ class PydanticConvertFactoryMixin(pydantic.BaseModel):
         return getattr(self, f"to_{format}")(**kw)
 
     @classmethod
-    @pydantic.validate_call
-    def convert_from(cls, data: Any, format="bytes", **kw) -> Self:
+    def convert_from(cls, data: Any, format: str = "bytes", **kw) -> Self:
         if format not in cls.SUPPORTED_CONVERT_FORMATS():
             raise ValueError(
                 f"Invalid format: {format}. Only "
@@ -175,26 +167,31 @@ class PydanticConvertFactoryMixin(pydantic.BaseModel):
         return getattr(cls, f"from_{format}")(data, **kw)
 
     @classmethod
-    @pydantic.validate_call
     def from_bytes(
         cls,
         data: bytes,
         compressformat: str | None = None,
         **kwargs,
     ) -> Self:
+        if not isinstance(data, bytes):
+            raise TypeError(f"Expected bytes, got {type(data).__name__}.")
         if compressformat is not None:
             data = bytesutils.decompress(value=data, format=compressformat)
         return cls.from_str(data=data.decode("utf-8"), **kwargs)
 
     @classmethod
-    @pydantic.validate_call
     def from_str(cls, data: str, **kw) -> Self:
+        if not isinstance(data, str):
+            raise TypeError(f"Expected str, got {type(data).__name__}.")
+        if not kw:
+            return cls.model_validate_json(data)
         dct = cls.model_validate_json(data).to_dict()
         return cls.from_dict(dct, **kw)
 
     @classmethod
-    @pydantic.validate_call
     def from_dict(cls, data: Mapping[str, Any], **kw) -> Self:
+        if not isinstance(data, Mapping):
+            raise TypeError(f"Expected Mapping, got {type(data).__name__}.")
         kw.update(data)  # Update kwargs with data.
         return cls.model_validate(kw)
 
@@ -246,6 +243,8 @@ class __Toml(PydanticConvertFactoryMixin):
         indent: int = 4,
         **kwargs,
     ) -> pydantic.FilePath:
+        import tomli_w as toml_w
+
         kwargs.update(
             dict(
                 exclude_computed_fields=exclude_computed_fields,
@@ -270,6 +269,8 @@ class __Toml(PydanticConvertFactoryMixin):
     @classmethod
     @pydantic.validate_call
     def read_toml(cls, filename: pydantic.FilePath, **kwargs) -> Self:
+        import tomllib
+
         with filename.open("rb") as f:
             return cls.from_dict(
                 tomllib.load(f),
@@ -299,15 +300,18 @@ class __Yaml(PydanticConvertFactoryMixin):
                 numpy_ndarray_compatible=True,
             )
         )
+        dct = self.to_dict(**kwargs)
+        if indent is None or indent == 2:
+            from omegaconf import OmegaConf
+
+            text = OmegaConf.to_yaml(dct)
+        else:
+            import yaml
+
+            text = yaml.safe_dump(dct, indent=indent, sort_keys=False)
         bytesutils.atomic_write_text(
             target=filename,
-            text=OmegaConf.to_yaml(
-                self.to_dict(**kwargs),
-                # f,
-                # encoding="utf-8",
-                # # default_flow_style=False,
-                # indent=4,
-            ),
+            text=text,
             encoding="utf-8",
         )
         return filename
@@ -315,6 +319,8 @@ class __Yaml(PydanticConvertFactoryMixin):
     @classmethod
     @pydantic.validate_call
     def read_yaml(cls, filename: pydantic.FilePath, **kwargs) -> Self:
+        import yaml
+
         with filename.open(encoding="utf-8") as f:
             return cls.from_dict(
                 yaml.safe_load(f),
@@ -358,7 +364,8 @@ class __Npz(PydanticConvertFactoryMixin):
     @classmethod
     @pydantic.validate_call
     def read_npz(cls, filename: pydantic.FilePath, **kwargs) -> Self:
-        return cls.from_dict(np.load(filename), **kwargs)
+        with np.load(filename) as data:
+            return cls.from_dict(dict(data), **kwargs)
 
 
 class __Pickle(PydanticConvertFactoryMixin):
@@ -404,6 +411,8 @@ class __Pickle(PydanticConvertFactoryMixin):
                 'bz2', 'lzma' 'xz'), the second element must be an integer
                 from 0 to 9, corresponding to the compression level.
         """
+        from joblib import dump
+
         kwargs.update(
             dict(
                 exclude_computed_fields=exclude_computed_fields,
@@ -432,6 +441,8 @@ class __Pickle(PydanticConvertFactoryMixin):
         Warning: loading a pickle can execute arbitrary code. Never call this
         on files from an untrusted source.
         """
+        from joblib import load
+
         return cls.from_dict(load(filename), **kwargs)
 
 
@@ -453,12 +464,6 @@ class PydanticIoFactoryMixin(__Json, __Toml, __Yaml, __Npz, __Pickle):
             )
         if format in ("yml", "yaml"):
             format = "yaml"
-        elif format == "json":
-            format = "json"
-        elif format == "toml":
-            format = "toml"
-        elif format == "npz":
-            format = "npz"
         elif format in ("pkl", "pickle"):
             format = "pickle"
         return format

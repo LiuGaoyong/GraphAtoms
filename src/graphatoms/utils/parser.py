@@ -1,7 +1,13 @@
-import warnings
-from typing import Any
+from __future__ import annotations
 
-from omegaconf import DictConfig, OmegaConf
+import threading
+import warnings
+from typing import TYPE_CHECKING, Any
+
+_WARNINGS_LOCK = threading.Lock()
+
+if TYPE_CHECKING:
+    from omegaconf import DictConfig
 
 
 def hydra_parse(cfg: DictConfig, cls: type, debug: bool = False, **kw) -> Any:
@@ -16,6 +22,8 @@ def hydra_parse(cfg: DictConfig, cls: type, debug: bool = False, **kw) -> Any:
     Returns:
         Instance of cls.
     """
+    from omegaconf import OmegaConf
+
     if debug:
         print("=" * 64, "\nCONFIG:")
         print(OmegaConf.to_yaml(cfg))
@@ -27,7 +35,7 @@ def hydra_parse(cfg: DictConfig, cls: type, debug: bool = False, **kw) -> Any:
             "pip install graphatoms[hydra]"
         ) from err
     syscfg = OmegaConf.to_container(cfg, resolve=True)
-    with warnings.catch_warnings():
+    with _WARNINGS_LOCK, warnings.catch_warnings():
         warnings.filterwarnings("ignore", category=FutureWarning)
         datamodule = instantiate(syscfg, **kw)
     if not isinstance(datamodule, cls):

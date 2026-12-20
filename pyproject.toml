@@ -1,5 +1,5 @@
 [build-system]
-requires = ["uv_build>=0.11.15,<0.14"]
+requires = ["uv_build>=0.11.15,<0.15"]
 build-backend = "uv_build"
 
 [project.urls]
@@ -8,7 +8,7 @@ Repository = "https://github.com/LiuGaoyong/GraphAtoms"
 Issues = "https://github.com/LiuGaoyong/GraphAtoms/issues/"
 [project]
 name = "graphatoms"
-version = "4.0.0"
+version = "4.1.0"
 readme = "README.md"
 description = "The Chemical Core Class for Graph Theory Analysis."
 authors = [{ name = "LiuGaoyong", email = "liugaoyong_88@163.com" }]
@@ -153,6 +153,9 @@ extraPaths = ["tests"]
 
 [tool.pixi.package.build]
 backend = { name = "pixi-build-python", version = "*" }
+
+[tool.pixi.package.host-dependencies]
+uv-build = ">=0.11.15,<0.15"
 
 [tool.pixi.workspace]
 preview = ["pixi-build"]

@@ -1,14 +1,21 @@
-from typing import Literal
+from __future__ import annotations
+
+from typing import TYPE_CHECKING, Literal
 
 import array_api_extra as xpx
 
-from graphatoms.arrayapi import Array, ArrayNamespace, get_namespace
+from graphatoms.arrayapi import get_namespace
+
+if TYPE_CHECKING:
+    from graphatoms.arrayapi.typing import Array, ArrayNamespace
 
 
 def maybe_num_nodes(edge_index: Array, num_nodes: int | None = None) -> int:
     """Return ``num_nodes`` or infer it as ``max(edge_index) + 1``."""
     if num_nodes is not None:
         return num_nodes
+    if 0 in edge_index.shape:
+        return 0
     xp: ArrayNamespace = get_namespace(edge_index)
     return int(xp.max(edge_index)) + 1
 
@@ -40,7 +47,7 @@ def map_index(
             (default :obj:`None`)
         inclusive (bool, optional): If set to :obj:`True`, it is assumed that
             every entry in :obj:`src` has a valid entry in :obj:`index`.
-            Can speed-up computation. (default: :obj:`False`)
+            Can speed-up computation. (default :obj:`False`)
 
     :rtype: (:class:`Array`, :class:`Array`)
 
@@ -62,14 +69,23 @@ def map_index(
 
     # 2. Determine max_index
     if max_index is None:
-        max_val = xp.max(xp.stack([xp.max(src), xp.max(index)]))
-        max_index = int(max_val)  # scalar integer
+        max_src = 0
+        max_idx = 0
+        if src.shape[0]:
+            max_src = int(xp.max(src))
+        if index.shape[0]:
+            max_idx = int(xp.max(index))
+        max_index = max(max_src, max_idx)
     else:
         max_index = int(max_index)  # convert if it's a 0-D array
 
-    # 3. Build lookup table via direct indexing (hash-map style)
-    assoc = xp.full((max_index + 1,), -1, dtype=src.dtype)
-    assoc[index] = xp.arange(index.shape[0], dtype=src.dtype)  # type: ignore
+    # 3. Build lookup table via direct indexing (hash-map style). Use
+    # xpx.at(...).set to stay compatible with immutable arrays (e.g. JAX).
+    assoc: Array = xp.full((max_index + 1,), -1, dtype=src.dtype)
+    if index.shape[0]:
+        assoc = xpx.at(assoc, index).set(  # type: ignore[arg-type]
+            xp.arange(index.shape[0], dtype=src.dtype)  # type: ignore
+        )  # type: ignore[assignment]
 
     # 4. Map src indices
     out = assoc[src]
@@ -111,15 +127,15 @@ def subgraph(
             ``(2, 2)`` array (two edges); that case raises ``ValueError``, so
             pass the layout explicitly when the edge count may be 2.
         edge_attr (Tensor, optional): Edge weights or multi-dimensional
-            edge features. (default: :obj:`None`)
+            edge features. (default :obj:`None`)
         relabel_nodes (bool, optional): If set to :obj:`True`, the resulting
             :obj:`edge_index` will be relabeled to hold consecutive indices
-            starting from zero. (default: :obj:`False`)
+            starting from zero. (default :obj:`False`)
         num_nodes (int, optional): The number of nodes, *i.e.*
-            :obj:`max(edge_index) + 1`. (default: :obj:`None`)
+            :obj:`max(edge_index) + 1`. (default :obj:`None`)
         return_edge_mask (bool, optional): If set to :obj:`True`, will return
             the edge mask to filter out additional edge features.
-            (default: :obj:`False`)
+            (default :obj:`False`)
 
     :rtype: (:class:`LongTensor`, :class:`Tensor`)
 
@@ -158,11 +174,22 @@ def subgraph(
     if _CONVERT:
         edge_index = edge_index.T
 
-    if isinstance(subset, (list, tuple)):
+    if isinstance(subset, list | tuple):
         subset = xp.asarray(subset, dtype=xp.int64)
 
+    if edge_index.shape[1] == 0:
+        empty_attr = edge_attr[:0] if edge_attr is not None else None
+        out_edges = edge_index.T if _CONVERT else edge_index
+        if return_edge_mask:
+            empty_mask = xp.zeros((0,), dtype=xp.bool)
+            return out_edges, empty_attr, empty_mask  # type: ignore
+        return out_edges, empty_attr, None
+
     if subset.dtype != xp.bool:  # type: ignore
-        num_nodes = maybe_num_nodes(edge_index, num_nodes)
+        inferred = maybe_num_nodes(edge_index, num_nodes)
+        if num_nodes is None and subset.shape[0]:  # type: ignore[union-attr]
+            inferred = max(inferred, int(xp.max(subset)) + 1)  # type: ignore[arg-type]
+        num_nodes = inferred
         node_mask = index_to_mask(subset, size=num_nodes)  # type: ignore
     else:
         num_nodes = subset.shape[0]  # type: ignore
