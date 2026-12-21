@@ -3,7 +3,26 @@
 All notable releases of `graphatoms` are linked to their corresponding
 [PyPI release history](https://pypi.org/project/graphatoms/#history).
 
-## [4.1.0] - Unreleased
+## [Unreleased]
+
+### Added
+
+- Public multi-hop `BondGraph.get_neighbors(..., hop=1)` backed by CSR BFS (`k_hop_neighbors`).
+- Public `DatabaseABC.put` and `DatabaseABC.put_many` for precomputed-key writes and database merges.
+- Public `SysGraph.to_array_bundle()` and `SysGraph.from_array_bundle()` covering all Pydantic model fields for shared-memory/IPC transport.
+- `SysGraph.get_key_for_metadata(..., method="bliss" | "bliss_sparse" | "wl" | "auto", wl_threshold=2000)`.
+- `select_subgraph_algorithm`, `algorithm="auto"`, and `MatchSignature` in `graphatoms.system.subiso`.
+
+### Changed
+
+- Delegated `graphatoms.parallel` and `DirDB` thread pools to `arrayff.parallel`.
+- Re-exported mixed-PBC `MICKDTree`, `complete_cell`, `lattice_shifts`, `displacements_mic`, `mic_pairs_within`, `mic_self_pairs_within`, and `aabb_mic_candidates` directly from `arrayff.neighbors`.
+- Deprecated `graphatoms.geometry.{find_sites_pymatgen, find_sites_acat, compute_site_frame, generate_adsorption_poses}` in favour of `adsorption.geometry`.
+- Removed unused `pandas` runtime dependency.
+
+## [4.1.0] - 2026-12-20
+
+- **PyPI**: <https://pypi.org/project/graphatoms/4.1.0/>
 
 ### Breaking changes
 

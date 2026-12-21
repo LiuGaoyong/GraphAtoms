@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Literal
+import warnings
 
 import numpy as np
 from ase.data import covalent_radii as COV_R
@@ -118,6 +119,12 @@ def compute_site_frame(
     neighbouring atoms within ``cutoff``.  Numerically safe for 1-core top,
     2-core bridge, 3-core hollow, 4/6-fold hollow, steps and nanoparticles.
     """
+    warnings.warn(
+        "graphatoms.geometry.compute_site_frame is deprecated; use "
+        "adsorption.geometry.compute_site_frame instead.",
+        DeprecationWarning,
+        stacklevel=2,
+    )
     core = np.unique(np.asarray(core_indices, dtype=np.intp).ravel())
     if core.size == 0:
         raise ValueError("core_indices must be non-empty.")
@@ -276,6 +283,12 @@ def generate_adsorption_poses(
         ``(K, n_gas, 3)`` ``float64`` array of collision-free adsorbate
         coordinates.
     """
+    warnings.warn(
+        "graphatoms.geometry.generate_adsorption_poses is deprecated; use "
+        "adsorption.generate.generate_adsorption_poses instead.",
+        DeprecationWarning,
+        stacklevel=2,
+    )
     n_gas = gas.natoms
     if n_gas == 0:
         return np.empty((0, 0, 3), dtype=float)

@@ -3,9 +3,10 @@
 import os
 import threading
 from collections.abc import Iterable, Iterator, Mapping
-from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Literal, TypeVar, override
+
+from arrayff.parallel.executors import parallel_map as _arrayff_parallel_map
 
 import numpy as np
 from ase import Atoms
@@ -158,10 +159,12 @@ class DirDB(DatabaseABC):
             if int(workers) <= 0
             else int(workers)
         )
-        with ThreadPoolExecutor(max_workers=n_workers) as executor:
-            vals = list(
-                executor.map(lambda k: self.get_graph(k, cls=cls), key_list)
-            )
+        vals = _arrayff_parallel_map(
+            lambda k: self.get_graph(k, cls=cls),
+            key_list,
+            backend="thread",
+            workers=n_workers,
+        )
         return dict(zip(key_list, vals, strict=True))
 
     @override
@@ -190,8 +193,12 @@ class DirDB(DatabaseABC):
         if len(keys) <= 8:
             return {key: self[key] for key in keys}
         n_workers = min(32, (os.cpu_count() or 1) * 2)
-        with ThreadPoolExecutor(max_workers=n_workers) as executor:
-            vals = list(executor.map(self.__getitem__, keys))
+        vals = _arrayff_parallel_map(
+            self.__getitem__,
+            keys,
+            backend="thread",
+            workers=n_workers,
+        )
         return dict(zip(keys, vals, strict=True))
 
     @override
@@ -210,11 +217,10 @@ class DirDB(DatabaseABC):
             for key, value in items:
                 self._save(key, value)
             return
-        n_workers = None if int(workers) <= 0 else int(workers)
-        with ThreadPoolExecutor(max_workers=n_workers) as executor:
-            list(
-                executor.map(
-                    lambda kv: self._save(kv[0], kv[1]),
-                    items,
-                )
-            )
+        n_workers = os.cpu_count() or 1 if int(workers) <= 0 else int(workers)
+        _arrayff_parallel_map(
+            lambda kv: self._save(kv[0], kv[1]),
+            items,
+            backend="thread",
+            workers=n_workers,
+        )

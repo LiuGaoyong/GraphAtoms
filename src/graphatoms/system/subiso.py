@@ -23,9 +23,10 @@ Supported backends:
 All backends return the same rows in the same (lexicographic) order.
 """
 
-from collections import deque
+from collections import Counter, deque
 from collections.abc import Callable
-from typing import TYPE_CHECKING, Literal, get_args
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, Any, Literal, get_args
 
 import numpy as np
 
@@ -45,14 +46,94 @@ def _iter_edges(pair: np.ndarray, step: int = 8192):
 __all__ = [
     "Algorithm",
     "Backend",
+    "MatchSignature",
     "SubgraphMatcher",
     "available_backends",
     "node_colors",
+    "select_subgraph_algorithm",
     "subgraph_isomorphisms",
 ]
 
 Backend = Literal["igraph", "rustworkx", "networkx", "rdkit"]
-Algorithm = Literal["lad", "vf2"]
+Algorithm = Literal["lad", "vf2", "auto"]
+
+
+def select_subgraph_algorithm(
+    target_colors: np.ndarray,
+    pattern_colors: np.ndarray,
+    *,
+    high_multiplicity_threshold: int = 256,
+    has_anchor_constraint: bool = False,
+) -> Literal["lad", "vf2"]:
+    """Choose ``"vf2"`` or ``"lad"`` for igraph based on colour multiplicity.
+
+    On large homogeneous slabs where every pattern colour has hundreds of
+    target candidates, igraph VF2 avoids LAD's O(N^2) domain-pruning overhead.
+    When an anchor constraint (e.g. ``must_intersect``) or rare colour limits
+    the search domain, LAD remains preferable.
+    """
+    if has_anchor_constraint:
+        return "lad"
+    tc = np.asarray(target_colors, dtype=np.int64).ravel()
+    pc = np.asarray(pattern_colors, dtype=np.int64).ravel()
+    if pc.size == 0 or tc.size < high_multiplicity_threshold:
+        return "lad"
+    uniq, counts = np.unique(tc, return_counts=True)
+    p_uniq = np.unique(pc)
+    idx = np.searchsorted(uniq, p_uniq)
+    if np.any(idx >= len(uniq)) or np.any(uniq[idx] != p_uniq):
+        return "lad"
+    min_dom = int(counts[idx].min())
+    return "vf2" if min_dom >= int(high_multiplicity_threshold) else "lad"
+
+
+@dataclass(frozen=True, slots=True)
+class MatchSignature:
+    """Zero-false-negative multiset signature for subgraph pre-filtering."""
+
+    natoms: int
+    nbonds: int
+    number_counts: tuple[tuple[int, int], ...]
+    color_counts: tuple[tuple[int, int], ...]
+    only_number_color: bool = False
+
+    @classmethod
+    def from_graph(
+        cls,
+        graph: Any,
+        *,
+        only_number_color: bool = False,
+    ) -> "MatchSignature":
+        """Build a signature from any ``BondGraph`` / ``SysGraph``."""
+        nums = np.asarray(graph.numbers, dtype=np.int64).ravel()
+        cols = (
+            nums
+            if only_number_color
+            else np.asarray(graph.node_colors, dtype=np.int64).ravel()
+        )
+        return cls(
+            natoms=int(graph.natoms),
+            nbonds=int(graph.nbonds),
+            number_counts=tuple(sorted(Counter(nums.tolist()).items())),
+            color_counts=tuple(sorted(Counter(cols.tolist()).items())),
+            only_number_color=bool(only_number_color),
+        )
+
+    def can_match(self, pattern: "MatchSignature") -> bool:
+        """Return False only when ``pattern`` is provably unmatchable."""
+        if pattern.natoms > self.natoms or pattern.nbonds > self.nbonds:
+            return False
+        t_nums = dict(self.number_counts)
+        for z, cnt in pattern.number_counts:
+            if t_nums.get(z, 0) < cnt:
+                return False
+        if not self.only_number_color and not pattern.only_number_color:
+            t_cols = dict(self.color_counts)
+            for c, cnt in pattern.color_counts:
+                if t_cols.get(c, 0) < cnt:
+                    return False
+        return True
+
 
 # Z <= 118 fits in one byte and CN is stored as uint8, so `Z * 256 + CN`
 # is injective over every valid (Z, CN) pair.
@@ -508,9 +589,15 @@ def subgraph_isomorphisms(
         algorithm = "lad" if backend == "igraph" else "vf2"
     if algorithm not in get_args(Algorithm):
         raise ValueError(
-            f"algorithm must be 'lad' or 'vf2', got {algorithm!r}."
+            f"algorithm must be 'lad', 'vf2' or 'auto', got {algorithm!r}."
         )
-    if algorithm == "lad" and backend != "igraph":
+    if algorithm == "auto":
+        resolved_algo: Literal["lad", "vf2"] = (
+            select_subgraph_algorithm(tc, pc) if backend == "igraph" else "vf2"
+        )
+    else:
+        resolved_algo = algorithm
+    if resolved_algo == "lad" and backend != "igraph":
         raise ValueError("Only the igraph backend implements LAD.")
     if backend != "igraph" and (
         target_graph is not None or pattern_graph is not None
@@ -539,7 +626,7 @@ def subgraph_isomorphisms(
             run_tc,
             pp,
             pc,
-            algorithm,
+            resolved_algo,
             induced,
             run_target_graph,
             pattern_graph,
@@ -588,17 +675,21 @@ class SubgraphMatcher:
                 f"Unknown backend {backend!r}; "
                 f"choose one of {get_args(Backend)}."
             )
-        if algorithm is None:
-            algorithm = "lad" if backend == "igraph" else "vf2"
-        if algorithm not in get_args(Algorithm):
-            raise ValueError(
-                f"algorithm must be 'lad' or 'vf2', got {algorithm!r}."
+        if algorithm is None or algorithm == "auto":
+            resolved: Literal["lad", "vf2"] = (
+                "lad" if backend == "igraph" else "vf2"
             )
-        if algorithm == "lad" and backend != "igraph":
+        elif algorithm in ("lad", "vf2"):
+            resolved = algorithm
+        else:
+            raise ValueError(
+                f"algorithm must be 'lad', 'vf2' or 'auto', got {algorithm!r}."
+            )
+        if resolved == "lad" and backend != "igraph":
             raise ValueError("Only the igraph backend implements LAD.")
         _import_backend(backend)
         self.backend: Backend = backend
-        self.algorithm: Algorithm = algorithm
+        self.algorithm: Literal["lad", "vf2"] = resolved
         self.induced = bool(induced)
         self.tc = np.asarray(target_colors, dtype=np.int64).ravel()
         self.n = len(self.tc)
@@ -619,7 +710,7 @@ class SubgraphMatcher:
             self._igraph_g = IGraph(
                 self.n, _iter_edges(self.tp), directed=False
             )
-            if algorithm == "lad":
+            if self.algorithm == "lad":
                 uniq, inv = np.unique(self.tc, return_inverse=True)
                 order = np.argsort(inv, kind="stable")
                 bounds = np.searchsorted(inv[order], np.arange(len(uniq) + 1))

@@ -1,23 +1,29 @@
 """Parallel execution helpers for high-throughput GraphAtoms workflows.
 
-The backend is chosen according to whether the operation releases the GIL:
+Delegates thread pinning, process/thread/joblib/ray pools, and shared-state
+broadcasting to :mod:`arrayff.parallel`, while preserving GraphAtoms domain
+helpers and GIL-aware backend defaults:
 
-* Numeric / NumPy / SciPy / ``cKDTree`` work releases the GIL and uses threads
-  (low startup overhead, zero-copy sharing of NumPy arrays).
+* Numeric / NumPy / SciPy / ``cKDTree`` work releases the GIL and uses threads.
 * ``igraph`` (BLISS/LAD/VF2) and ``pynauty`` hold the GIL, so batch operations
-  use a process pool instead.  Our lazy imports keep worker startup small and
-  ``__getstate__`` keeps pickled systems slim.
-
-All existing single-object APIs keep ``workers=1`` by default to avoid
-oversubscription inside external ``joblib`` / ``dask`` / MPI jobs.
+  use a process pool instead.
 """
 
 from __future__ import annotations
 
 from collections.abc import Callable, Iterable, Mapping, Sequence
-import multiprocessing
 import os
 from typing import Any, Literal
+
+from arrayff.parallel.executors import (
+    ProcessExecutor,
+    ThreadExecutor,
+    parallel_map as _arrayff_parallel_map,
+)
+from arrayff.parallel.threads import (
+    DEFAULT_THREAD_ENV as _BLAS_ENV_VARS,
+    limit_threads,
+)
 
 __all__ = [
     "canonical_keys",
@@ -29,22 +35,12 @@ __all__ = [
     "select_clusters_many",
 ]
 
-_BLAS_ENV_VARS = (
-    "OMP_NUM_THREADS",
-    "OPENBLAS_NUM_THREADS",
-    "MKL_NUM_THREADS",
-    "VECLIB_MAXIMUM_THREADS",
-    "NUMEXPR_NUM_THREADS",
-)
-
-
 _WORKER_STATE: dict[str, Any] = {}
 
 
 def _init_worker() -> None:
     """Restrict BLAS threads in workers to avoid oversubscription."""
-    for key in _BLAS_ENV_VARS:
-        os.environ.setdefault(key, "1")
+    limit_threads(1, env_names=_BLAS_ENV_VARS, overwrite=False)
 
 
 def _process_map_with_init[T, R](
@@ -56,21 +52,17 @@ def _process_map_with_init[T, R](
     initargs: tuple[Any, ...],
     chunksize: int | None = None,
 ) -> list[R]:
-    """Run ``fn`` in a spawn process pool with once-per-worker shared state."""
-    from concurrent.futures import ProcessPoolExecutor
-
+    """Run ``fn`` in a process pool with once-per-worker shared state."""
     n_workers = os.cpu_count() or 1 if int(workers) <= 0 else int(workers)
     n_workers = max(1, min(n_workers, len(seq)))
-    if chunksize is None:
-        chunksize = max(1, len(seq) // (n_workers * 4))
-    mp_ctx = multiprocessing.get_context("spawn")
-    with ProcessPoolExecutor(
-        max_workers=n_workers,
-        mp_context=mp_ctx,
+    with ProcessExecutor(
+        nworkers=n_workers,
+        worker_threads=1,
         initializer=initializer,
         initargs=initargs,
+        mp_context="spawn",
     ) as executor:
-        return list(executor.map(fn, seq, chunksize=chunksize))
+        return executor.map(fn, seq, chunksize=chunksize)
 
 
 def parallel_map[T, R](
@@ -78,23 +70,28 @@ def parallel_map[T, R](
     items: Iterable[T],
     *,
     workers: int = 1,
-    backend: Literal["auto", "thread", "process"] = "auto",
+    backend: Literal[
+        "auto",
+        "serial",
+        "thread",
+        "process",
+        "multiprocessing",
+        "joblib",
+        "ray",
+    ] = "auto",
     chunksize: int | None = None,
 ) -> list[R]:
     """Apply ``fn`` to ``items`` in parallel and return results in order.
 
     Args:
-        fn: Picklable callable when ``backend="process"`` or ``"auto"`` falls
-            back to processes.
+        fn: Picklable callable when running in process/joblib/ray backends.
         items: Input items.
-        workers: Number of workers.  ``1`` runs serially with no pool
-            overhead; ``<= 0`` uses ``os.cpu_count()``.
-        backend: ``"thread"`` (``ThreadPoolExecutor``), ``"process"``
-            (``ProcessPoolExecutor``) or ``"auto"`` (currently threads, which
-            is safe for GIL-releasing numeric code; callers whose work is
-            GIL-bound pass ``"process"`` explicitly).
-        chunksize: Optional batch size for process execution. Defaults to
-            ``max(1, len(items) // (workers * 4))``.
+        workers: Number of workers. ``1`` runs serially; ``<= 0`` uses
+            ``os.cpu_count()``.
+        backend: ``"thread"``, ``"process"`` / ``"multiprocessing"``,
+            ``"joblib"``, ``"ray"``, ``"serial"`` or ``"auto"`` (threads,
+            suited to GIL-releasing numeric code).
+        chunksize: Optional batch size for process execution.
 
     Returns:
         List of results in the same order as ``items``.
@@ -102,30 +99,29 @@ def parallel_map[T, R](
     seq = list(items)
     if workers == 1 or len(seq) <= 1:
         return [fn(item) for item in seq]
-    n_workers = os.cpu_count() or 1 if int(workers) <= 0 else int(workers)
-    n_workers = max(1, min(n_workers, len(seq)))
-    if backend == "auto":
-        backend = "thread"
-    if backend not in ("thread", "process"):
+    resolved = "thread" if backend == "auto" else backend
+    if resolved == "process":
+        resolved = "multiprocessing"
+    if resolved not in (
+        "serial",
+        "thread",
+        "multiprocessing",
+        "joblib",
+        "ray",
+    ):
         raise ValueError(
-            f"backend must be 'auto', 'thread' or 'process', got {backend!r}."
+            "backend must be 'auto', 'serial', 'thread', 'process', "
+            f"'multiprocessing', 'joblib' or 'ray', got {backend!r}."
         )
-    if backend == "thread":
-        from concurrent.futures import ThreadPoolExecutor
-
-        with ThreadPoolExecutor(max_workers=n_workers) as executor:
-            return list(executor.map(fn, seq))
-    from concurrent.futures import ProcessPoolExecutor
-
-    if chunksize is None:
-        chunksize = max(1, len(seq) // (n_workers * 4))
-    mp_ctx = multiprocessing.get_context("spawn")
-    with ProcessPoolExecutor(
-        max_workers=n_workers,
-        mp_context=mp_ctx,
-        initializer=_init_worker,
-    ) as executor:
-        return list(executor.map(fn, seq, chunksize=chunksize))
+    return _arrayff_parallel_map(
+        fn,
+        seq,
+        backend=resolved,
+        workers=workers,
+        chunksize=chunksize,
+        worker_threads=1,
+        mp_context="spawn",
+    )
 
 
 def _from_ase_worker(
@@ -151,15 +147,18 @@ def from_ase_many(
     parse_bonds: Mapping[str, Any] | None = {"method": "raw"},
     parse_atoms_is_outer_or_not: bool = False,
     workers: int = 1,
-    backend: Literal["auto", "thread", "process"] = "auto",
+    backend: Literal[
+        "auto",
+        "serial",
+        "thread",
+        "process",
+        "multiprocessing",
+        "joblib",
+        "ray",
+    ] = "auto",
     **kwargs: Any,
 ) -> list[Any]:
-    """Convert many ``ase.Atoms`` objects into ``SysGraph``/``System`` objects.
-
-    With ``parse_atoms_is_outer_or_not=True`` or large structures the raw
-    ``cKDTree``/BLAS work releases the GIL and benefits from threads; pass
-    ``backend="process"`` for CPU-bound pydantic/igraph dominated batches.
-    """
+    """Convert many ``ase.Atoms`` objects into ``SysGraph``/``System``."""
     tasks = [
         (atoms, cls, parse_bonds, parse_atoms_is_outer_or_not, kwargs)
         for atoms in atoms_list
@@ -182,12 +181,17 @@ def canonical_keys(
     method: str = "bliss",
     distance_digits: int | None = None,
     workers: int = 1,
-    backend: Literal["auto", "thread", "process"] = "process",
+    backend: Literal[
+        "auto",
+        "serial",
+        "thread",
+        "process",
+        "multiprocessing",
+        "joblib",
+        "ray",
+    ] = "process",
 ) -> list[str]:
-    """Compute canonical keys for many systems in parallel.
-
-    BLISS and nauty hold the GIL, so ``backend="process"`` is the default.
-    """
+    """Compute canonical keys for many systems in parallel."""
     tasks = [(sys, method, distance_digits) for sys in systems]
     return parallel_map(
         _canonical_key_worker, tasks, workers=workers, backend=backend
@@ -246,7 +250,15 @@ def local_adsorption_keys(
     reference: Any = None,
     is_adsorbate: Any = None,
     workers: int = 1,
-    backend: Literal["auto", "thread", "process"] = "process",
+    backend: Literal[
+        "auto",
+        "serial",
+        "thread",
+        "process",
+        "multiprocessing",
+        "joblib",
+        "ray",
+    ] = "process",
     **kwargs: Any,
 ) -> list[Any]:
     """Compute local adsorption canonical keys for many configurations.
@@ -286,7 +298,7 @@ def local_adsorption_keys(
             _local_adsorption_key_worker((structure, reference, mask, kwargs))
             for structure, mask in zip(items, masks, strict=True)
         ]
-    if backend in ("process", "auto"):
+    if backend in ("process", "multiprocessing", "auto"):
         return _process_map_with_init(
             _local_adsorption_key_shared_worker,
             list(zip(items, masks, strict=True)),
@@ -335,24 +347,7 @@ def match_many(
     backend: str = "auto",
     **kwargs: Any,
 ) -> list[Any]:
-    """Match many patterns against one target system.
-
-    In process mode ``target`` is broadcast once per worker via pool
-    initialization rather than pickled alongside every pattern, eliminating
-    repeated IPC copies and target graph reconstruction on 10k-50k systems.
-
-    Args:
-        target: Target ``SysGraph`` / ``System``.
-        patterns: Iterable of pattern ``BondGraph`` objects.
-        workers: Number of workers (``1`` = serial).
-        backend: Subgraph matching backend (``"igraph"``, ``"rdkit"``,
-            ``"rustworkx"``, ``"networkx"`` or ``"auto"`` meaning use
-            ``kwargs["backend"]`` if given else ``"igraph"``).
-        **kwargs: Forwarded to :meth:`SysGraph.get_match_mode`.
-
-    Returns:
-        List of results in the same order as ``patterns``.
-    """
+    """Match many patterns against one target system."""
     pats = list(patterns)
     if backend != "auto":
         kwargs = dict(kwargs)
@@ -360,8 +355,6 @@ def match_many(
     sub_backend = kwargs.get("backend", "igraph")
     if workers == 1 or len(pats) <= 1:
         return [target.get_match_mode(pat, **kwargs) for pat in pats]
-    # RDKit target mol construction is reusable across patterns; a cached
-    # SubgraphMatcher inside threads avoids rebuilding it per pattern.
     allowed_fast = {
         "backend",
         "algorithm",
@@ -405,7 +398,6 @@ def _match_many_rdkit_threads(
     **kwargs: Any,
 ) -> list[Any]:
     import numpy as np
-    from concurrent.futures import ThreadPoolExecutor
 
     from graphatoms.system.bonds import (
         BondGraph,
@@ -463,8 +455,8 @@ def _match_many_rdkit_threads(
 
     n_workers = os.cpu_count() or 1 if int(workers) <= 0 else int(workers)
     n_workers = max(1, min(n_workers, len(patterns)))
-    with ThreadPoolExecutor(max_workers=n_workers) as executor:
-        return list(executor.map(run_one, patterns))
+    with ThreadExecutor(nworkers=n_workers, thread_limit=1) as executor:
+        return executor.map(run_one, patterns)
 
 
 def match_targets(
@@ -551,21 +543,26 @@ def select_clusters_many(
     max_moved_threshold: float | int | None = None,
     env_threshold: float | int | None = None,
     workers: int = 1,
-    backend: Literal["auto", "thread", "process"] = "thread",
+    backend: Literal[
+        "auto",
+        "serial",
+        "thread",
+        "process",
+        "multiprocessing",
+        "joblib",
+        "ray",
+    ] = "thread",
     **kwargs: Any,
 ) -> list[Any]:
-    """Select a :class:`Cluster` around each core in parallel.
-
-    Builds one :class:`MICKDTree` spatial index (for ``method="distance"``)
-    and reuses the compact ``int32`` symmetric CSR adjacency across all cores,
-    reducing batch complexity from ``O(S * N log N)`` to
-    ``O(N log N + S * k log N)``.  In process mode ``system`` is broadcast once
-    per worker instead of pickled with every core.
-    """
+    """Select a :class:`Cluster` around each core in parallel."""
     core_list = list(cores)
     if not core_list:
         return []
-    if backend == "process" and workers != 1 and len(core_list) > 1:
+    if (
+        backend in ("process", "multiprocessing")
+        and workers != 1
+        and len(core_list) > 1
+    ):
         return _process_map_with_init(
             _select_cluster_shared_worker,
             core_list,

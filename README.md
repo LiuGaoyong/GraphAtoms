@@ -494,6 +494,20 @@ These are the same checks CI runs. `pixi` is only used to keep
 These functions only use Array API standard operations, so the same code runs
 on NumPy, PyTorch and JAX arrays.
 
+## Version Compatibility
+
+`GraphAtoms` depends only on [`arrayff`](https://pypi.org/project/arrayff/#history). Verified [PyPI](https://pypi.org/project/graphatoms/#history) version combinations:
+
+| [`graphatoms`](https://pypi.org/project/graphatoms/#history) | Python | [`arrayff`](https://pypi.org/project/arrayff/#history) | Notes |
+| --- | --- | --- | --- |
+| `>4.1.0` (`HEAD`, Unreleased) | `3.12 - 3.13` | `>0.3.0` (`HEAD`) | Delegates parallel engine (`arrayff.parallel`) and mixed-PBC MIC (`arrayff.neighbors`) to `arrayff` |
+| `4.1.0` (Latest PyPI) | `3.12 - 3.13` | `0.2.0 - 0.3.0` | Compact `int32` subgraph matching and two-level local BLISS motifs |
+| `4.0.0` | `3.12 - 3.13` | `0.2.0 - 0.3.0` | BLISS canonical DB key and module layout overhaul |
+| `3.1.0 - 3.1.1` | `3.12 - 3.13` | `0.0.1 - 0.1.0` | First `graphatoms` release depending on `arrayff` |
+| `3.0.0` | `3.12 - 3.13` | — | Standalone (prior to `arrayff` dependency) |
+| `1.1.0 - 2.3.3` | `3.12 - 3.13` | — | Legacy 3-round WL hash era; standalone |
+| `0.0.2 - 1.0.0` | `>=3.10` | — | Initial prototype releases; standalone |
+
 ## License
 
 GPL-3.0-or-later

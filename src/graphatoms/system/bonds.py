@@ -318,7 +318,7 @@ class BondGraph(Matter, OurFrozenModel):
     def get_match_mode(
         self,
         pattern: "BondGraph",
-        algorithm: Literal["lad", "vf2"] = "lad",
+        algorithm: Algorithm = "lad",
         return_match_target: bool | Literal["sparse"] = False,
         only_number_color: bool = False,
         only_count: bool = False,
@@ -464,13 +464,38 @@ class BondGraph(Matter, OurFrozenModel):
         self,
         i: int | list[int] | np.ndarray,
         exclude_i: bool = False,
+        *,
+        hop: int = 1,
     ) -> np.ndarray:
-        """Get the first neighbors of index `i`."""
-        if isinstance(i, np.ndarray):
-            i = i.astype(int).tolist()
-        nbrs = self._get_neighbor_igraph(i, hop=1)  # type: ignore
+        """Get neighbours within ``hop`` bond hops of atom index(es) ``i``.
+
+        Uses the compact symmetric CSR adjacency via :func:`k_hop_neighbors`
+        so calling this method does not trigger lazy igraph construction.
+
+        Args:
+            i: Single atom index or sequence/array of seed indices.
+            exclude_i: When True, remove the seed indices from the result.
+            hop: Maximum bond-hop distance (must be ``>= 0``). Defaults to 1.
+
+        Returns:
+            Sorted 1D NumPy array of reachable atom indices.
+        """
+        from graphatoms.geometry.neighbors import k_hop_neighbors
+
+        hop_int = int(hop)
+        if hop_int < 0:
+            raise ValueError(f"hop must be >= 0, got {hop}.")
+        seeds = (
+            np.asarray([i], dtype=np.intp)
+            if isinstance(i, (int, np.integer))
+            else np.asarray(i, dtype=np.intp).ravel()
+        )
+        if seeds.size == 0:
+            return np.empty(0, dtype=np.intp)
+        indptr, indices = self._neighbor_csr()
+        nbrs, _ = k_hop_neighbors(seeds, hop_int, indptr, indices)
         if exclude_i:
-            nbrs = np.setdiff1d(nbrs, np.array(i))
+            nbrs = np.setdiff1d(nbrs, seeds)
         return nbrs
 
     @cached_property
@@ -975,7 +1000,7 @@ def subgraph_isomorphisms_between(
 def match(
     pattern: BondGraph,
     pattern4match: BondGraph,  # big graph
-    algorithm: Literal["lad", "vf2"] = "lad",
+    algorithm: Algorithm = "lad",
     return_match_target: bool | Literal["sparse"] = False,
     only_number_color: bool = False,
     only_count: bool = False,

@@ -15,7 +15,11 @@ from graphatoms.system.bonds import (
     match_rows_to_sparse,
     subgraph_isomorphisms_between,
 )
-from graphatoms.system.subiso import Backend, subgraph_isomorphisms
+from graphatoms.system.subiso import (
+    Algorithm,
+    Backend,
+    subgraph_isomorphisms,
+)
 
 if TYPE_CHECKING:
     from graphatoms.system.graph import SysGraph
@@ -27,7 +31,7 @@ def _get_subisomorphisms(
     pattern: BondGraph,
     target: BondGraph,
     only_number_color: bool,
-    algorithm: Literal["lad", "vf2"],
+    algorithm: Algorithm,
     backend: Backend,
     induced: bool,
     *,
@@ -200,7 +204,7 @@ def _build_match_result(
 def match_itlee(
     pattern: "SysGraph",  # small graph
     pattern4match: "SysGraph",  # big graph
-    algorithm: Literal["lad", "vf2"] = "lad",
+    algorithm: Algorithm = "lad",
     return_match_target: bool | Literal["sparse"] = False,
     only_number_color: bool = False,
     only_count: bool = False,

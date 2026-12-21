@@ -858,38 +858,83 @@ class SysGraph(BondGraph, Structure, AtomTag, GasMixin):
         """Build a reusable :class:`SpatialNeighborIndex` for this structure."""
         return SpatialNeighborIndex.from_sysgraph(self, max_cutoff=cutoff)
 
-    def get_key_for_metadata(self, use_positions_uuid: bool = False) -> str:
-        """Return the storage key ``"<formula>-<bliss key>[-<positions>]"``.
+    def to_array_bundle(
+        self,
+    ) -> tuple[dict[str, np.ndarray], dict[str, Any]]:
+        """Serialize all model fields into ``(arrays, meta)`` for SHM/IPC.
 
-        The key uses the BLISS canonical key, which is complete for the
-        coloured bond graph: two structures share it only if their graphs are
-        isomorphic. The WL :attr:`hash` is not used here because 3 rounds of
-        WL cannot separate some regular graphs (e.g. cyclohexane and two
-        cyclopropanes), which would make different molecules collide.
-
-        Note: Do not use ``use_positions_uuid`` if you want to reuse records
-        across geometries.
+        Uses ``type(self).model_fields`` so subclass fields (e.g. ``is_core``,
+        ``sticking``, ``coordination``, ``distance``, ``frequencies``) are
+        never silently dropped.
         """
+        arrays: dict[str, np.ndarray] = {}
+        meta: dict[str, Any] = {}
+        for name in type(self).model_fields:
+            val = getattr(self, name)
+            if isinstance(val, np.ndarray):
+                arrays[name] = val
+            elif val is not None:
+                meta[name] = val
+        return arrays, meta
+
+    @classmethod
+    def from_array_bundle(
+        cls,
+        arrays: Mapping[str, np.ndarray],
+        meta: Mapping[str, Any],
+    ) -> Self:
+        """Reconstruct a model instance from :meth:`to_array_bundle` output."""
+        kwargs: dict[str, Any] = dict(meta)
+        kwargs.update(arrays)
+        return cls(**kwargs)
+
+    def get_key_for_metadata(
+        self,
+        use_positions_uuid: bool = False,
+        *,
+        method: Literal["bliss", "bliss_sparse", "wl", "auto"] = "bliss",
+        wl_threshold: int = 2000,
+    ) -> str:
+        """Return the storage key ``"<formula>-<key>[-<positions>]"``.
+
+        Args:
+            use_positions_uuid: Append a quantized coordinate digest.
+            method: Canonical key strategy: ``"bliss"`` (default, exact),
+                ``"bliss_sparse"``, ``"wl"`` (3-round WL hash prefixed with
+                ``wl-``), or ``"auto"`` (uses ``"wl"`` when
+                ``self.natoms > wl_threshold`` and ``"bliss"`` otherwise).
+            wl_threshold: Atom-count threshold used when ``method="auto"``.
+        """
+        if method not in ("bliss", "bliss_sparse", "wl", "auto"):
+            raise ValueError(
+                "method must be 'bliss', 'bliss_sparse', 'wl' or 'auto', "
+                f"got {method!r}."
+            )
         symbols: Symbols = Symbols(self.numbers)
         fml: str = symbols.get_chemical_formula("metal")
-        key = self.get_canonical_key("bliss")
+        chosen = (
+            ("wl" if self.natoms > int(wl_threshold) else "bliss")
+            if method == "auto"
+            else method
+        )
+        if chosen == "wl":
+            key = f"wl-{self.hash}"
+        else:
+            key = self.get_canonical_key(chosen)
         if use_positions_uuid:
             geometry: np.ndarray = np.asarray(self.positions, dtype=float)
-            # Round to 2 decimal places, byte-identical to the legacy
-            # `np.char.rjust(..., 20)` format without O(N) UCS-4 copies.
             pos_str = "".join(
                 f"{x:20.2f}{y:20.2f}{z:20.2f} \n"
                 for x, y, z in geometry.tolist()
             )
             return f"{fml}-{key}-{hash_string(pos_str)}"
-        else:
-            return f"{fml}-{key}"
+        return f"{fml}-{key}"
 
     @override
     def get_match_mode(  # type: ignore
         self,
         pattern: "SysGraph",
-        algorithm: Literal["lad", "vf2"] = "lad",
+        algorithm: Literal["lad", "vf2", "auto"] = "lad",
         return_match_target: bool | Literal["sparse"] = False,
         only_number_color: bool = False,
         only_count: bool = False,

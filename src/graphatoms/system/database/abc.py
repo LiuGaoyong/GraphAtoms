@@ -102,6 +102,63 @@ class DatabaseABC(Mapping[str, Atoms]):
         for key, value in items:
             self._save(key, value)
 
+    def put(
+        self,
+        key: str,
+        value: SysGraph,
+        *,
+        overwrite: bool = False,
+    ) -> bool:
+        """Store ``value`` directly under a precomputed ``key``.
+
+        Useful when copying or merging records whose canonical keys were
+        already computed in a compatible database.
+
+        Args:
+            key: Record key string.
+            value: The :class:`SysGraph` to store.
+            overwrite: When False (default), skip writing if ``key`` already
+                exists and return False.
+
+        Returns:
+            bool: True if written, False if already present and skipped.
+        """
+        if not isinstance(key, str) or not key:
+            raise ValueError("key must be a non-empty string.")
+        if not overwrite and self._contains(key):
+            return False
+        self._save(key, value)
+        return True
+
+    def put_many(
+        self,
+        items: Iterable[tuple[str, SysGraph]],
+        *,
+        overwrite: bool = False,
+        workers: int = 1,
+    ) -> int:
+        """Store multiple ``(key, value)`` pairs under precomputed keys.
+
+        Args:
+            items: Iterable of ``(key, value)`` pairs.
+            overwrite: When False (default), skip keys already present.
+            workers: Worker threads forwarded to ``_save_many``.
+
+        Returns:
+            int: Number of records written.
+        """
+        to_write: dict[str, SysGraph] = {}
+        for key, value in items:
+            if not isinstance(key, str) or not key:
+                raise ValueError("key must be a non-empty string.")
+            if not overwrite and (key in to_write or self._contains(key)):
+                continue
+            to_write[key] = value
+        if not to_write:
+            return 0
+        self._save_many(list(to_write.items()), workers=workers)
+        return len(to_write)
+
     def get_graph(
         self,
         key: str,

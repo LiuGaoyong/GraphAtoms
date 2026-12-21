@@ -18,6 +18,7 @@ pymatgen); ``indices`` lists the surface atoms that form each site.
 import contextlib
 import importlib.util
 import threading
+import warnings
 from collections.abc import Iterator, Sequence
 from typing import Literal
 
@@ -91,6 +92,12 @@ def find_sites_pymatgen(
     Returns:
         list[AdsorptionSite]: sites in pymatgen's order.
     """
+    warnings.warn(
+        "graphatoms.geometry.find_sites_pymatgen is deprecated; use "
+        "adsorption.geometry.PymatgenSites instead.",
+        DeprecationWarning,
+        stacklevel=2,
+    )
     from pymatgen.analysis.adsorption import AdsorbateSiteFinder
     from pymatgen.io.ase import AseAtomsAdaptor
 
@@ -189,6 +196,12 @@ def find_sites_acat(
         ImportError: if acat (or ``asap3`` for clusters) is missing.
         ValueError: for a slab without ``surface``.
     """
+    warnings.warn(
+        "graphatoms.geometry.find_sites_acat is deprecated; use "
+        "adsorption.geometry.AcatSites instead.",
+        DeprecationWarning,
+        stacklevel=2,
+    )
     try:
         import acat  # noqa: F401
     except ImportError as e:

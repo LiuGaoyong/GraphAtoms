@@ -37,7 +37,6 @@ dependencies = [
     "array-api-compat>=1.10",
     "array-api-extra>=0.11",
     "pyarrow>=21",
-    "pandas>=2",
     "igraph>=0.11",
     "numpydantic",
     "pydantic>=2.10",
@@ -185,7 +184,6 @@ rdkit = ">=2025.9.5"
 numpy = ">=2.0.0"
 scipy = ">=1.10"
 pyarrow = ">=21.0.0"
-pandas = "*"
 python-igraph = ">=0.11.9"
 numpydantic = ">=1.8.1"
 pydantic = ">=2.10.0"
