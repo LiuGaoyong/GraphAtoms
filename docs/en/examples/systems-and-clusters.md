@@ -14,11 +14,11 @@ sys_ = System.from_ase(
     parse_atoms_is_outer_or_not=True,
 )
 
-# Compact int32 site-core enumeration grouped by core size k with WL orbits
+# Compact int32 site-core enumeration grouped by core size k with BLISS orbits
 cores_by_k, counts_by_k, groups_by_k = sys_.get_site_cores(
     max_ncore=3,
     surface_only=True,
-    reduce_method="wl",
+    reduce_method="bliss",
     return_orbits=True,
 )
 for k, cores in cores_by_k.items():

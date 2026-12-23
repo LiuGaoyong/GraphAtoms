@@ -9,22 +9,22 @@ backends.
 `graphatoms.geometry.bond_list` supports two bond-perception strategies:
 
 1. **`method="raw"` (default, fast C KD-tree)**:
-   Connects pairs $(i, j)$ satisfying
+    Connects pairs $(i, j)$ satisfying
 
-   $$
-   10^{-3}\,\text{\AA} < d_{ij}^{\text{MIC}} < (r_i^{\text{cov}} + r_j^{\text{cov}}) \times \text{multiply\_factor} + \text{plus\_factor}
-   $$
+    $$
+    10^{-3}\,\text{Å} < d_{ij}^{\text{MIC}} < (r_i^{\text{cov}} + r_j^{\text{cov}}) \times \text{multiply\_factor} + \text{plus\_factor}
+    $$
 
-   with defaults `multiply_factor=1.0`, `plus_factor=0.3` Å, optional per-element
-   `pair_overrides={(Z_a, Z_b): cutoff}`, and multithreaded C search via
-   `workers=`. Passing `parse_bond_distance=True` to `SysGraph.from_ase(...)`
-   records both bonds and shortest MIC bond lengths in a single neighbour pass.
-   Rank-deficient periodic cells fall back automatically to
-   `ase.neighborlist.primitive_neighbor_list`.
+    with defaults `multiply_factor=1.0`, `plus_factor=0.3` Å, optional per-element
+    `pair_overrides={(Z_a, Z_b): cutoff}`, and multithreaded C search via
+    `workers=`. Passing `parse_bond_distance=True` to `SysGraph.from_ase(...)`
+    records both bonds and shortest MIC bond lengths in a single neighbour pass.
+    Rank-deficient periodic cells fall back automatically to
+    `ase.neighborlist.primitive_neighbor_list`.
 2. **`method="pymatgen"` (requires `graphatoms[hydra]`)**:
-   Instantiates any `pymatgen.analysis.local_env.NearNeighbors` strategy (e.g.,
-   `CrystalNN`, `VoronoiNN`, `JmolNN`, `MinimumDistanceNN`, `EconNN`) via a
-   Hydra `_target_` config mapping.
+    Instantiates any `pymatgen.analysis.local_env.NearNeighbors` strategy (e.g.,
+    `CrystalNN`, `VoronoiNN`, `JmolNN`, `MinimumDistanceNN`, `EconNN`) via a
+    Hydra `_target_` config mapping.
 
 ## Graph Colouring & CSR Traversal
 
@@ -53,7 +53,7 @@ graph digests:
 | `"bliss"` (default) | Exact isomorphism | Fast for small–medium graphs | Canonical igraph BLISS labelling; default database key |
 | `"bliss_sparse"` | Exact isomorphism | $O(E \log E)$ | Hashes sorted canonical edge list instead of $O(N^2)$ upper-triangle bitmap; distinct digest domain from `"bliss"` |
 | `"nauty"` | Exact isomorphism | Exact via nauty/Traces | Requires `pip install "graphatoms[nauty]"` |
-| `"weisfeiler_lehman"` | Fast invariant hash | $O(E)$ | Zero `igraph` construction; can collide on rare non-isomorphic graphs |
+| `"weisfeiler_lehman"` | Fast invariant hash | $O(E)$ | Zero `igraph` construction; delimiter-safe hashing prevents heteronuclear collisions |
 
 - Pass `distance_digits=2` to include quantized bond lengths:
   `distance_mode="star"` (default) appends a permutation-invariant

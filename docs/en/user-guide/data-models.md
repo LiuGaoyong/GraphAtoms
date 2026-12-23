@@ -15,6 +15,7 @@ specialise it for catalytic workflows:
 classDiagram
     class OurBaseModel {
         +model_copy()
+        +is_close()
         +get_pyarrow_schema()
         +to_dict() / from_dict()
         +write() / read()
@@ -125,17 +126,24 @@ classDiagram
   `Cluster.from_select(...)` or `Cluster.batch_from_select(...)` (by hop count
   or MIC distance, with optional MIC unwrapping `unwrap_to_core=True` and
   `as_isolated_cluster=True`).
-- **`Gas`**: Isolated gas-phase molecule with point-group rotational symmetry
-  detection, ideal-gas `get_enthalpy()`, `get_entropy()`, `get_free_energy()`,
+- **`Gas`**: Isolated (or periodic-box MIC-unwrapped) gas-phase molecule with
+  point-group rotational symmetry detection, open-shell ground-state spin
+  defaults, ideal-gas `get_enthalpy()`, `get_entropy()`, `get_free_energy()`
+  (Truhlar entropy clamping with $G = H - T S$), `sticking >= 0.0`,
   `from_name()` / `new_from_smiles()`, and `get_anchor_candidates()`.
 
-## Immutability & Copy Semantics
+## Immutability, Equality & Copy Semantics
 
 All `SysGraph` subclasses are frozen Pydantic models:
 
 - Never mutate arrays or attributes in place. Use `model_copy(update={...})`,
   `update_geometry(...)`, `update_local_geometry(...)`, or
   `update_energetics(...)` to build new validated instances.
+- **Exact `==` and symmetric `is_close()`**: `OurBaseModel.__eq__` performs
+  exact, symmetric, transitive value comparisons (canonicalizing `-0.0 -> +0.0`
+  so `a == b => hash(a) == hash(b)` always holds for frozen models). Use
+  `a.is_close(b, rtol=1e-5, atol=1e-8)` for approximate floating-point
+  comparisons across scalars, arrays, and nested models.
 - `update_geometry(...)` drops stale `energy`, `fmax`, and `frequencies` by
   default (`exclude_energetics=True`) and clears derived caches (such as
   `__IGRAPH`, `__NEIGHBOR_CSR`, `area`, and cached BLISS keys).

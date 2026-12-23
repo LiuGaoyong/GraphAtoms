@@ -87,12 +87,16 @@ surface reconstructions. `graphatoms.geometry.itlee` implements **ITLEE**
   `adsorption_contact_area` evaluate Shrake–Rupley solvent-accessible surface
   areas using real element van der Waals radii on an automatically sized
   multi-image MIC shell via direct C++ RDKit `RWMol` — supercell-invariant to
-  $< 10^{-4}\,\text{\AA}^2$ across $3\times 3$ vs. $5\times 5$ slabs.
+  $< 10^{-4}\,\text{Å}^2$ across $3\times 3$ vs. $5\times 5$ slabs.
 
 ## Array API Compatibility
 
-`graphatoms.arrayapi.get_namespace` (with a zero-overhead NumPy fast path),
-`graphatoms.geometry.mic` (`find_mic`, `wrap_positions`, `translate_pretty`),
-and `graphatoms.utils.subgraph` (`subgraph`, `map_index`, `index_to_mask`,
-`maybe_num_nodes`) use pure Python Array API operations so the exact same code
-executes on NumPy, PyTorch (with autograd), JAX (with `jax.grad`), and CuPy.
+`graphatoms.arrayapi.get_namespace` (returning `array_api_compat.numpy` by
+default for standard Array API calls such as `xp.finfo(arr)`, `xp.clip`,
+`xp.count_nonzero`, and `xp.unique_values`; pass `use_compat=False` for raw
+`numpy`, while honoring custom `__array_namespace__` overrides on `np.ndarray`
+subclasses), `graphatoms.geometry.mic` (`find_mic`, `wrap_positions`,
+`translate_pretty`), and `graphatoms.utils.subgraph` (`subgraph`, `map_index`,
+`index_to_mask`, `maybe_num_nodes`) use pure Python Array API operations so the
+exact same code executes on NumPy, PyTorch (with autograd), JAX (with
+`jax.grad`), and CuPy.

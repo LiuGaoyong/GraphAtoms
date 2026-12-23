@@ -70,4 +70,4 @@ homogeneous nanoparticles where many atoms share the same colour.
 | `System.update_local_geometry` | Pt(111) 10,000 atoms | **13.1 ms** | **~80× faster** than full `from_ase` (1,050 ms), bit-identical |
 | `Cluster.batch_from_select` (50 cores) | Pt(111) 10,000 atoms | **33.4 ms** | `0.67 ms/core` sharing one `MICKDTree` + CSR |
 | `get_match_mode(..., must_intersect=...)` | Pt(111) 10,000 atoms | **21.5 ms** | Compact `int32` rows, local induced subgraph |
-| `adsorption_contact_area` (local MIC SASA) | CO / Pt(111) 10,000 atoms | **46.0 ms** | Supercell-invariant ($< 10^{-4}\,\text{\AA}^2$) |
+| `adsorption_contact_area` (local MIC SASA) | CO / Pt(111) 10,000 atoms | **46.0 ms** | Supercell-invariant ($< 10^{-4}\,\text{Å}^2$) |

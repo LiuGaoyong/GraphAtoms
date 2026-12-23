@@ -4,14 +4,14 @@
 
 ## 统一数据库接口（`graphatoms.system.database`）
 
-通过统一工厂函数 `get_db(format=..., path=..., append=True, key_method="bliss")` 打开或创建任意后端：
+通过统一工厂函数 `get_db(format=..., path=..., append=True, key_method="bliss", read_only=False)` 打开或创建任意后端：
 
 | `format` | 实现类 | 所需额外依赖 | 适用场景 | 核心特性 |
 | --- | --- | --- | --- | --- |
 | `"dict"`（默认） | `DictDB` | 内置 | 内存缓存与单元测试 | 直接存储 `SysGraph` 对象，零序列化开销 |
 | `"folder"` / `"dir"` | `DirDB` | 内置 | 超算并行文件系统与并发读写 | 默认 256 桶前缀分片（`shard_depth=1`）、兼容读取旧扁平目录、内存 $O(1)$ 键索引、多线程批量 I/O |
-| `"hdf5"` / `"h5"` | `AseH5DB` | `graphatoms[hdf5]` | 紧凑单文件归档 | 内存键缓存、`RLock` 线程安全、支持 `with db.session():` 持久化句柄 |
-| `"sqlite"` | `AseSqliteDB` | 内置 | 事务型关系存储 | WAL + `busy_timeout`、`RLock` 并发安全、`with db.session():` 持久连接，无损保存 `AtomTag`/`coordination`/`distance`/`sticking` |
+| `"hdf5"` / `"h5"` | `AseH5DB` | `graphatoms[hdf5]` | 紧凑单文件归档 | 临时子组原子覆盖、每线程 `with db.session():` 句柄、`read_only=True` 只读模式、内存键缓存 |
+| `"sqlite"` | `AseSqliteDB` | 内置 | 事务型关系存储 | 单事务原子覆盖回滚、每线程 `with db.session():` 持久连接、`read_only=True` 只读目录安全、无损保存 `AtomTag`/`coordination`/`distance`/`sticking` 及 `NaN` 能量 |
 
 ### 统一契约（`DatabaseABC`）
 
@@ -40,8 +40,8 @@
 | `check_atoms_is_inner`、`bond_list`、`itlee_check_rows`、`Cluster.batch_from_select` | 释放 GIL（BLAS / `cKDTree`） | `"thread"`（`worker_threads=1`） | `workers=N` 参数 |
 | `DirDB.get_many_graphs`、`DirDB._save_many`、`DirDB.allthing` | 磁盘 I/O 密集 | `"thread"`（`worker_threads=None`） | `workers=N` 参数 |
 | `local_adsorption_keys`、`DatabaseABC.add_many`、`canonical_keys`、`match_many`（`igraph`） | 持有 GIL（`igraph` / BLISS） | `"process"` 或 `"joblib"`（每进程仅广播一次 `SubstrateReference`） | `workers=N, backend=...` |
-| `match_many(..., backend="rdkit")` | 释放 GIL（C++ RDKit） | `"thread"` | `workers=N, backend="rdkit"` |
-| 多节点 Slurm 超算批量计算 | 跨节点 | `"ray"` / `"dask"` / `"dask-mpi"` / `"mpi"`（需安装 `graphatoms[arrayff]`） | `local_adsorption_keys(..., backend=...)` 或外层 `arrayff.parallel` |
+| `match_many(..., backend="rdkit")` | 释放 GIL（C++ RDKit） | `"thread"`（可通过 `exec_backend=...` 独立指定） | `workers=N, backend="rdkit", exec_backend=...` |
+| 多节点 Slurm 超算批量计算 | 跨节点 | `"ray"` / `"dask"` / `"dask-mpi"` / `"mpi"`（需安装 `graphatoms[arrayff]`） | `local_adsorption_keys(..., backend=...)`、`match_many(..., exec_backend=...)` 或外层 `arrayff.parallel` |
 
 !!! tip "无 `arrayff` 环境调用分布式后端"
     未安装 `arrayff` 时若显式指定 `backend="ray"` / `"dask"` / `"dask-mpi"` / `"mpi"`，会立即抛出带明确安装提示 `pip install "graphatoms[arrayff]"` 的 `ImportError`。

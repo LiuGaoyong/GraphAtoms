@@ -18,16 +18,19 @@ For a clean catalyst slab or nanoparticle, precompute its substrate topology,
 WL symmetry ranks, and lazy `MICKDTree` **once**:
 
 ```python
-from graphatoms import SubstrateReference, local_adsorption_key
+from ase.build import fcc111
 
+from graphatoms import SubstrateReference
+
+clean_slab = fcc111("Cu", size=(3, 3, 4), vacuum=10.0)
 ref = SubstrateReference.from_substrate(clean_slab)
 ```
 
 For each adsorbed configuration sharing that substrate,
 `local_adsorption_key(atoms, is_adsorbate=n_sub, reference=ref, ...)` skips
 substrate–substrate bond perception altogether and builds only the bipartite
-local motif (adsorbate + contacting substrate atoms coloured by clean-substrate
-WL orbit rank + optional virtual H-bond vertices):
+local motif (adsorbate + contacting substrate atoms coloured by deterministic
+3-hop clean-substrate WL digests + optional virtual H-bond vertices):
 
 - **Methods**: `method="bliss"` (exact canonical BLISS digest, ~0.56 ms/frame),
   `method="wl"` (zero `igraph` construction, ~0.52 ms/frame), or
@@ -56,14 +59,17 @@ WL orbit rank + optional virtual H-bond vertices):
 `System` enumerates candidate surface adsorption sites (top, bridge, 3-fold and
 4-fold hollow chordless cycles) with automatic graph-symmetry reduction:
 
-- **`System.get_site_cores(max_ncore=3, surface_only=True, reduce_method="wl" | "bliss", return_orbits=True)`**
+- **`System.get_site_cores(max_ncore=3, surface_only=True, reduce_method="bliss" | "wl", return_orbits=True)`**
   and **`get_site_core_idx(...)`** return compact `int32` index tuples without
-  allocating dense `(S, N)` boolean matrices.
-- `reduce_method="wl"` sorts per-atom WL hashes within each candidate site so
-  heteronuclear bridges such as `(Pt, Cu)` and `(Cu, Pt)` collapse cleanly.
-- `reduce_method="bliss"` uses a single `automorphism_group()` call to group
-  strictly isomorphic surface sites and return `(unique_cores, orbit_counts, orbit_groups)`
-  degeneracies for KMC rate multiplicity.
+  allocating dense `(S, N)` boolean matrices, while filtering out
+  non-contractible periodic winding cycles, collinear cycles, and thin
+  slab-spanning vertical cycles.
+- `reduce_method="bliss"` (default) uses a single `automorphism_group()` call
+  to group strictly isomorphic surface sites and return
+  `(unique_cores, orbit_counts, orbit_groups)` degeneracies for KMC rate
+  multiplicity (cleanly separating fcc vs. hcp and alloy sites).
+- `reduce_method="wl"` combines sorted per-atom WL hashes with shared-neighbor
+  multiplicities for fast zero-automorphism reduction.
 
 ## Incremental $O(\text{local})$ KMC Operators
 

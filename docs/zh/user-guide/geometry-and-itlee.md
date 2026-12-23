@@ -36,8 +36,8 @@
 
 - **晶体对称性（`graphatoms.geometry.symmetry`）**：基于 `spglib>=2` 提供 `get_symmetry_dataset` 与 `get_equivalent_atoms`。
 - **外部结构比对（`graphatoms.geometry.compare`）**：封装 `ase_equivalent`（`SymmetryEquivalenceCheck`）与 `pymatgen_equivalent`（周期晶体用 `StructureMatcher`，分子/团簇用 `HungarianOrderMatcher`）。
-- **周期局域 SASA（`graphatoms.geometry.sasa`）**：`local_sasa` 与 `adsorption_contact_area` 采用真实元素范德华半径并在自动计算的物理遮蔽多周期镜像壳层上经由 C++ RDKit `RWMol` 计算 Shrake–Rupley 溶剂可及表面积，跨 $3\times 3$ 与 $5\times 5$ 超胞满足超胞不变性（误差 $< 10^{-4}\,\text{\AA}^2$）。
+- **周期局域 SASA（`graphatoms.geometry.sasa`）**：`local_sasa` 与 `adsorption_contact_area` 采用真实元素范德华半径并在自动计算的物理遮蔽多周期镜像壳层上经由 C++ RDKit `RWMol` 计算 Shrake–Rupley 溶剂可及表面积，跨 $3\times 3$ 与 $5\times 5$ 超胞满足超胞不变性（误差 $< 10^{-4}\,\text{Å}^2$）。
 
 ## Array API 多数组后端兼容
 
-`graphatoms.arrayapi.get_namespace`（内置零开销 NumPy 快路径）、`graphatoms.geometry.mic`（`find_mic`、`wrap_positions`、`translate_pretty`）及 `graphatoms.utils.subgraph`（`subgraph`、`map_index`、`index_to_mask`、`maybe_num_nodes`）均严格基于 Python Array API 标准算子编写，同一份代码可直接在 NumPy、PyTorch（支持自动微分）、JAX（支持 `jax.grad`）与 CuPy 数组上运行。
+`graphatoms.arrayapi.get_namespace`（默认返回标准兼容的 `array_api_compat.numpy` 命名空间，确保 `xp.finfo(arr)`、`xp.clip`、`xp.count_nonzero` 与 `xp.unique_values` 符合 Array API 规范；传入 `use_compat=False` 可获取原生 `numpy`，并自动尊重覆盖 `__array_namespace__` 的 `np.ndarray` 子类）、`graphatoms.geometry.mic`（`find_mic`、`wrap_positions`、`translate_pretty`）及 `graphatoms.utils.subgraph`（`subgraph`、`map_index`、`index_to_mask`、`maybe_num_nodes`）均严格基于 Python Array API 标准算子编写，同一份代码可直接在 NumPy、PyTorch（支持自动微分）、JAX（支持 `jax.grad`）与 CuPy 数组上运行。

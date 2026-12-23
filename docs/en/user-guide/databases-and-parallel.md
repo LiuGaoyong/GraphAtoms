@@ -7,14 +7,14 @@ is installed.
 
 ## Unified Database Interface (`graphatoms.system.database`)
 
-Create or open any backend through `get_db(format=..., path=..., append=True, key_method="bliss")`:
+Create or open any backend through `get_db(format=..., path=..., append=True, key_method="bliss", read_only=False)`:
 
 | `format` | Class | Extra Needed | Best For | Key Features |
 | --- | --- | --- | --- | --- |
 | `"dict"` (default) | `DictDB` | Built-in | In-memory caches & unit tests | Stores `SysGraph` directly with zero serialization overhead |
 | `"folder"` / `"dir"` | `DirDB` | Built-in | HPC filesystems & parallel I/O | 256-bucket prefix sharding (`shard_depth=1`), transparent legacy flat-dir reads, $O(1)$ in-memory key index, threaded batch I/O |
-| `"hdf5"` / `"h5"` | `AseH5DB` | `graphatoms[hdf5]` | Compact single-file archives | In-memory key cache, `RLock` thread safety, persistent `with db.session():` handle |
-| `"sqlite"` | `AseSqliteDB` | Built-in | Transactional relational storage | WAL + `busy_timeout`, `RLock` concurrency, persistent `with db.session():` handle, lossless `AtomTag` + `coordination` + `distance` + `sticking` persistence |
+| `"hdf5"` / `"h5"` | `AseH5DB` | `graphatoms[hdf5]` | Compact single-file archives | Staged atomic overwrites, per-thread `with db.session():` handle, `read_only=True` support, in-memory key cache |
+| `"sqlite"` | `AseSqliteDB` | Built-in | Transactional relational storage | Atomic single-transaction overwrite rollback, per-thread `with db.session():`, `read_only=True` (immutable WAL-safe), lossless `AtomTag`/`coordination`/`distance`/`sticking`/`NaN` energy persistence |
 
 ### Common Contract (`DatabaseABC`)
 
@@ -62,8 +62,8 @@ Every backend enforces identical keying (`"<formula>-<BLISS key>"`, or
 | `check_atoms_is_inner`, `bond_list`, `itlee_check_rows`, `Cluster.batch_from_select` | Releases GIL (BLAS / `cKDTree`) | `"thread"` (`worker_threads=1`) | `workers=N` parameter |
 | `DirDB.get_many_graphs`, `DirDB._save_many`, `DirDB.allthing` | Disk I/O bound | `"thread"` (`worker_threads=None`) | `workers=N` parameter |
 | `local_adsorption_keys`, `DatabaseABC.add_many`, `canonical_keys`, `match_many` (`igraph`) | Holds GIL (`igraph` / BLISS) | `"process"` or `"joblib"` (broadcasts `SubstrateReference` once per worker) | `workers=N, backend=...` |
-| `match_many(..., backend="rdkit")` | Releases GIL (C++ RDKit) | `"thread"` | `workers=N, backend="rdkit"` |
-| Multi-node Slurm HPC batches | Cross-node | `"ray"` / `"dask"` / `"dask-mpi"` / `"mpi"` (requires `graphatoms[arrayff]`) | `local_adsorption_keys(..., backend=...)` or outer `arrayff.parallel` |
+| `match_many(..., backend="rdkit")` | Releases GIL (C++ RDKit) | `"thread"` (override via `exec_backend=...`) | `workers=N, backend="rdkit", exec_backend=...` |
+| Multi-node Slurm HPC batches | Cross-node | `"ray"` / `"dask"` / `"dask-mpi"` / `"mpi"` (requires `graphatoms[arrayff]`) | `local_adsorption_keys(..., backend=...)`, `match_many(..., exec_backend=...)`, or outer `arrayff.parallel` |
 
 !!! tip "Requesting distributed backends without `arrayff`"
     Passing `backend="ray"`, `"dask"`, `"dask-mpi"`, or `"mpi"` when `arrayff`

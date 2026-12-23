@@ -60,4 +60,4 @@ Pt(111) 周期板坯（`benchmarks/bench_memory.py --scales 1k,10k,30k,50k`）�
 | `System.update_local_geometry` | Pt(111) 10,000 原子 | **13.1 ms** | 较完整 `from_ase`（1,050 ms）快 **~80×**，逐位一致 |
 | `Cluster.batch_from_select`（50 核心） | Pt(111) 10,000 原子 | **33.4 ms** | `0.67 ms/核心`，共享单棵 `MICKDTree` 与 CSR |
 | `get_match_mode(..., must_intersect=...)` | Pt(111) 10,000 原子 | **21.5 ms** | 紧凑 `int32` 匹配行，局域诱导子图 |
-| `adsorption_contact_area`（局域 MIC SASA） | CO / Pt(111) 10,000 原子 | **46.0 ms** | 满足超胞不变性（$< 10^{-4}\,\text{\AA}^2$） |
+| `adsorption_contact_area`（局域 MIC SASA） | CO / Pt(111) 10,000 原子 | **46.0 ms** | 满足超胞不变性（$< 10^{-4}\,\text{Å}^2$） |

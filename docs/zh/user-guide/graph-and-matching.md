@@ -7,15 +7,15 @@
 `graphatoms.geometry.bond_list` 支持两种成键策略：
 
 1. **`method="raw"`（默认，高速 C KD-tree）**：
-   当原子对 $(i, j)$ 满足
+    当原子对 $(i, j)$ 满足
 
-   $$
-   10^{-3}\,\text{\AA} < d_{ij}^{\text{MIC}} < (r_i^{\text{cov}} + r_j^{\text{cov}}) \times \text{multiply\_factor} + \text{plus\_factor}
-   $$
+    $$
+    10^{-3}\,\text{Å} < d_{ij}^{\text{MIC}} < (r_i^{\text{cov}} + r_j^{\text{cov}}) \times \text{multiply\_factor} + \text{plus\_factor}
+    $$
 
-   时判定成键（默认 `multiply_factor=1.0`、`plus_factor=0.3` Å），支持按元素对自定义截断 `pair_overrides={(Z_a, Z_b): cutoff}` 及多线程 C 检索 `workers=`。在 `SysGraph.from_ase(..., parse_bond_distance=True)` 下，单次近邻扫描即可同时返回成键对与最短 MIC 键长；遇降秩周期晶胞自动回退至 `ase.neighborlist.primitive_neighbor_list`。
+    时判定成键（默认 `multiply_factor=1.0`、`plus_factor=0.3` Å），支持按元素对自定义截断 `pair_overrides={(Z_a, Z_b): cutoff}` 及多线程 C 检索 `workers=`。在 `SysGraph.from_ase(..., parse_bond_distance=True)` 下，单次近邻扫描即可同时返回成键对与最短 MIC 键长；遇降秩周期晶胞自动回退至 `ase.neighborlist.primitive_neighbor_list`。
 2. **`method="pymatgen"`（需 `graphatoms[hydra]`）**：
-   通过 Hydra `_target_` 配置动态实例化任意 `pymatgen.analysis.local_env.NearNeighbors` 策略（如 `CrystalNN`、`VoronoiNN`、`JmolNN`、`MinimumDistanceNN`、`EconNN` 等）。
+    通过 Hydra `_target_` 配置动态实例化任意 `pymatgen.analysis.local_env.NearNeighbors` 策略（如 `CrystalNN`、`VoronoiNN`、`JmolNN`、`MinimumDistanceNN`、`EconNN` 等）。
 
 ## 节点着色与 CSR 局域遍历
 
@@ -38,7 +38,7 @@ $$
 | `"bliss"`（默认） | 严格图同构 | 中小体系极快 | `igraph` BLISS 规范标记；所有数据库的默认主键 |
 | `"bliss_sparse"` | 严格图同构 | $O(E \log E)$ | 对排序后的规范边表哈希，避免 $O(N^2)$ 上三角位图；与 `"bliss"` 摘要域独立 |
 | `"nauty"` | 严格图同构 | nauty/Traces 精确解 | 需安装 `pip install "graphatoms[nauty]"` |
-| `"weisfeiler_lehman"` | 快速不变量哈希 | $O(E)$ | 零 `igraph` 构建开销；极少数非同构图可能存在碰撞 |
+| `"weisfeiler_lehman"` | 快速不变量哈希 | $O(E)$ | 零 `igraph` 构建开销；带显式分隔符的哈希消除异核碰撞 |
 
 - 传入 `distance_digits=2` 可将量化键长纳入规范键：默认 `distance_mode="star"` 附加置换不变的星形键长多重集签名（`get_distance_signature`），传入 `distance_mode="edge"` 则通过着色边中点细分执行严格边权图规范化（可区分具有相同顶点星形多重集的边长异构体）。
 - `SysGraph.get_key_for_metadata(use_positions_uuid=False, method="auto", wl_threshold=2000)` 在原子数超过 `wl_threshold` 时自动从 `"bliss"` 切换至 `"wl"`，兼顾超大体系 KMC 索引速度。

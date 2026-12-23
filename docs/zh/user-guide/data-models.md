@@ -10,6 +10,7 @@
 classDiagram
     class OurBaseModel {
         +model_copy()
+        +is_close()
         +get_pyarrow_schema()
         +to_dict() / from_dict()
         +write() / read()
@@ -115,13 +116,14 @@ classDiagram
 
 - **`System`**：完整扩展周期板坯、体相晶体或纳米颗粒；提供带 WL/BLISS 对称轨道归约的表面位点枚举（`get_site_core`、`get_site_cores`、`get_site_core_idx`）。
 - **`Cluster`**：通过 `Cluster.from_select(...)` 或 `Cluster.batch_from_select(...)` 围绕指定核心切分出的可动区 + 固定环境区子结构（支持按图跳数或 MIC 距离选取，可选 `unwrap_to_core=True` 解缠绕与 `as_isolated_cluster=True`）。
-- **`Gas`**：孤立气相分子模型，内置点群转动对称数识别、理想气体 `get_enthalpy()`/`get_entropy()`/`get_free_energy()`、`from_name()`/`new_from_smiles()` 构建以及 `get_anchor_candidates()` 吸附锚点识别。
+- **`Gas`**：孤立或周期盒内（自动 MIC 解包）气相分子模型，内置点群转动对称数识别、开壳基态默认自旋、理想气体 `get_enthalpy()`/`get_entropy()`/`get_free_energy()`（Truhlar 熵截断与 $G = H - T S$ 一致性）、`sticking >= 0.0`、`from_name()`/`new_from_smiles()` 构建以及 `get_anchor_candidates()` 吸附锚点识别。
 
-## 不可变性与拷贝约定
+## 不可变性、相等性契约与拷贝约定
 
 所有 `SysGraph` 子类均为冻结模型：
 
 - 严禁就地修改数组或通过 `object.__setattr__` 绕过校验；所有状态演化均经由 `model_copy(update={...})`、`update_geometry(...)`、`update_local_geometry(...)` 或 `update_energetics(...)` 产生新实例。
+- **精确 `==` 与对称 `is_close()`**：`OurBaseModel.__eq__` 执行严格、对称且可传递的值比较（内部自动将 `-0.0` 归一化为 `+0.0`，确保冻结模型严格满足 `a == b => hash(a) == hash(b)`）。浮点近似比较请使用 `a.is_close(b, rtol=1e-5, atol=1e-8)`。
 - `update_geometry(...)` 默认丢弃失效的 `energy`/`fmax`/`frequencies`（`exclude_energetics=True`），并自动清空 `__IGRAPH`、`__NEIGHBOR_CSR`、`area` 与缓存的规范键。
 - 支持通过多继承自定义 Mixin 扩展 `System` 并完整保持 Pydantic 模型契约。
 

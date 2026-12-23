@@ -11,12 +11,15 @@
 对洁净催化剂表面或纳米团簇，仅需构建**一次** `SubstrateReference`，缓存其基底拓扑、Weisfeiler–Lehman 对称轨道秩以及懒加载 `MICKDTree`：
 
 ```python
-from graphatoms import SubstrateReference, local_adsorption_key
+from ase.build import fcc111
 
+from graphatoms import SubstrateReference
+
+clean_slab = fcc111("Cu", size=(3, 3, 4), vacuum=10.0)
 ref = SubstrateReference.from_substrate(clean_slab)
 ```
 
-随后对共享该基底的每一帧吸附构型，`local_adsorption_key(atoms, is_adsorbate=n_sub, reference=ref, ...)` 彻底跳过基底内部成键检测，仅构造二部局域基元图（吸附物 + 按洁净基底 WL 轨道秩着色的接触基底原子 + 可选氢键虚拟节点）：
+随后对共享该基底的每一帧吸附构型，`local_adsorption_key(atoms, is_adsorbate=n_sub, reference=ref, ...)` 彻底跳过基底内部成键检测，仅构造二部局域基元图（吸附物 + 按洁净基底确定性 3 跳 WL 摘要着色的接触基底原子 + 可选氢键虚拟节点）：
 
 - **方法可选**：`method="bliss"`（精确 BLISS 摘要，~0.56 ms/帧）、`method="wl"`（零 `igraph` 构造，~0.52 ms/帧）或 `method="nauty"`。
 - **基底拓扑上下文（可选）**：`substrate_topology="none"`（默认）省略基底-基底边；`"binding"` 加入结合基底原子间的洁净静态基底边（区分共吸附物近邻间距）；`"shell"` 进一步纳入结合原子的 1 跳洁净基底壳层（在保持抗弛豫抖动的同时从拓扑上区分 fcc 与 hcp 穴位）。
@@ -29,9 +32,9 @@ ref = SubstrateReference.from_substrate(clean_slab)
 
 `System` 支持直接基于 CSR 邻接表枚举顶位、桥位、三配位/四配位穴位等无弦环位点核心，并自动执行图对称性归约：
 
-- **`System.get_site_cores(max_ncore=3, surface_only=True, reduce_method="wl" | "bliss", return_orbits=True)`** 与 **`get_site_core_idx(...)`** 返回紧凑 `int32` 索引，绝不分配稠密 `(S, N)` 布尔矩阵。
-- `reduce_method="wl"` 在哈希前对位点内各原子的 WL 哈希排序，保证双金属异核桥位（如 `(Pt, Cu)` 与 `(Cu, Pt)`）稳定归并。
-- `reduce_method="bliss"` 仅通过一次 `automorphism_group()` 调用即可获得严格同构等价类与 `(unique_cores, orbit_counts, orbit_groups)` 简并度，直接用于 KMC 事件速率多重度计算。
+- **`System.get_site_cores(max_ncore=3, surface_only=True, reduce_method="bliss" | "wl", return_orbits=True)`** 与 **`get_site_core_idx(...)`** 返回紧凑 `int32` 索引，绝不分配稠密 `(S, N)` 布尔矩阵，并自动过滤跨周期不可缩环、共线伪环与薄板穿透环。
+- `reduce_method="bliss"`（默认）仅通过一次 `automorphism_group()` 调用即可获得严格同构等价类与 `(unique_cores, orbit_counts, orbit_groups)` 简并度（精确区分 fcc/hcp 与合金位点），直接用于 KMC 事件速率多重度计算。
+- `reduce_method="wl"` 结合排序后原子 WL 哈希与共享近邻重数，提供免自同构群计算的快速归约模式。
 
 ## $O(\text{local})$ 增量 KMC 算子
 

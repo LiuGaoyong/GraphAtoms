@@ -14,11 +14,11 @@ sys_ = System.from_ase(
     parse_atoms_is_outer_or_not=True,
 )
 
-# 按位点尺寸 k 分组返回紧凑 int32 位点核心及 WL 对称轨道简并度
+# 按位点尺寸 k 分组返回紧凑 int32 位点核心及 BLISS 精确对称轨道简并度
 cores_by_k, counts_by_k, groups_by_k = sys_.get_site_cores(
     max_ncore=3,
     surface_only=True,
-    reduce_method="wl",
+    reduce_method="bliss",
     return_orbits=True,
 )
 for k, cores in cores_by_k.items():
