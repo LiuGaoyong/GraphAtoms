@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import inspect
 import logging
 import threading
 import warnings
@@ -9,10 +10,83 @@ from typing import TYPE_CHECKING, Any
 _WARNINGS_LOCK = threading.RLock()
 _LOGGER = logging.getLogger(__name__)
 
+# Modules that must never be invoked via Hydra ``_target_`` (top-level or
+# nested), preventing arbitrary code execution before post-instantiation type
+# checks run.
+_BLOCKED_TARGET_MODULES: frozenset[str] = frozenset(
+    {
+        "code",
+        "codeop",
+        "ctypes",
+        "http",
+        "importlib",
+        "marshal",
+        "nt",
+        "operator",
+        "os",
+        "pdb",
+        "pickle",
+        "posix",
+        "pty",
+        "runpy",
+        "shelve",
+        "shutil",
+        "signal",
+        "socket",
+        "subprocess",
+        "sys",
+        "urllib",
+        "webbrowser",
+    }
+)
+
+_BLOCKED_BUILTINS: frozenset[str] = frozenset(
+    {
+        "__import__",
+        "breakpoint",
+        "compile",
+        "delattr",
+        "eval",
+        "exec",
+        "getattr",
+        "globals",
+        "input",
+        "locals",
+        "open",
+        "setattr",
+        "vars",
+    }
+)
+
 __all__ = ["hydra_parse"]
 
 if TYPE_CHECKING:
     from omegaconf import DictConfig
+
+
+def _check_safe_target(raw_target: str, target_obj: Any) -> None:
+    """Reject non-callables and dangerous stdlib/builtin execution targets."""
+    if not callable(target_obj):
+        raise TypeError(
+            f"Refusing to instantiate non-callable target {raw_target!r}."
+        )
+    raw_root = raw_target.split(".", 1)[0]
+    mod_name = getattr(target_obj, "__module__", "") or ""
+    mod_root = mod_name.split(".", 1)[0]
+    if (
+        raw_root in _BLOCKED_TARGET_MODULES
+        or mod_root in _BLOCKED_TARGET_MODULES
+    ):
+        raise TypeError(
+            f"Refusing to instantiate disallowed target {raw_target!r}."
+        )
+    obj_name = getattr(target_obj, "__name__", "")
+    if (raw_root == "builtins" or mod_root == "builtins") and (
+        obj_name in _BLOCKED_BUILTINS or not isinstance(target_obj, type)
+    ):
+        raise TypeError(
+            f"Refusing to instantiate disallowed builtin target {raw_target!r}."
+        )
 
 
 def hydra_parse(
@@ -35,7 +109,8 @@ def hydra_parse(
 
     Raises:
         ImportError: If ``hydra-core`` is not installed.
-        TypeError: If the target class or resulting instance is not ``cls``.
+        TypeError: If the target is disallowed, incompatible with ``cls``,
+            or the resulting instance is not an instance of ``cls``.
     """
     from omegaconf import OmegaConf
 
@@ -67,18 +142,25 @@ def hydra_parse(
                         f"Invalid _target_ value {raw_target!r}; expected str."
                     )
                 target_obj = _locate(raw_target)
-                if not isinstance(target_obj, type):
-                    raise TypeError(
-                        f"Refusing to instantiate non-class target "
-                        f"{raw_target!r}."
-                    )
-                if expected_cls is not None and not issubclass(
-                    target_obj, expected_cls
-                ):
-                    raise TypeError(
-                        f"Refusing to instantiate {target_obj.__name__}: "
-                        f"expected a subclass of {expected_cls.__name__}."
-                    )
+                _check_safe_target(raw_target, target_obj)
+                if expected_cls is not None:
+                    if isinstance(target_obj, type):
+                        if not issubclass(target_obj, expected_cls):
+                            raise TypeError(
+                                f"Refusing to instantiate "
+                                f"{target_obj.__name__}: expected a subclass "
+                                f"of {expected_cls.__name__}."
+                            )
+                    elif inspect.ismethod(target_obj) and isinstance(
+                        target_obj.__self__, type
+                    ):
+                        owner = target_obj.__self__
+                        if not issubclass(owner, expected_cls):
+                            raise TypeError(
+                                f"Refusing to instantiate {raw_target!r}: "
+                                f"owner {owner.__name__} is not a subclass "
+                                f"of {expected_cls.__name__}."
+                            )
             for key, val in node.items():
                 if key != "_target_":
                     _validate_targets(val, expected_cls=None)

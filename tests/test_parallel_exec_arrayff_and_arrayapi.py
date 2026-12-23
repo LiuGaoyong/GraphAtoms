@@ -1,4 +1,4 @@
-"""Regression tests for v4.2 Batch 6: parallel package, _arrayff, arrayapi."""
+"""Tests for parallel execution, arrayff probing, and Array API compat."""
 
 from __future__ import annotations
 
@@ -64,13 +64,14 @@ def test_exec_distributed_no_short_circuit_and_preserves_workers(
         assert calls[0]["backend"] == backend
         assert calls[0]["workers"] == 1
 
-    # 2) Distributed backends preserve workers=None and workers=0 verbatim.
-    for w in (None, 0):
+    # 2) Distributed backends pass workers=0 for None/0/-1 (arrayff 0.4.x
+    #    cluster-auto convention) instead of clamping to local CPU count.
+    for w in (None, 0, -1):
         calls.clear()
         out = parallel_map(lambda x: x * 2, [3, 4], workers=w, backend="ray")
         assert out == [6, 8]
         assert len(calls) == 1
-        assert calls[0]["workers"] is w
+        assert calls[0]["workers"] == 0
 
     # 3) "AUTO" and " Auto " normalize properly.
     out_auto = parallel_map(lambda x: x + 2, [1, 2], workers=1, backend="AUTO")

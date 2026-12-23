@@ -1,4 +1,4 @@
-"""Tests for v4.1.0 local_key performance, motifs, H-bonds, and rigid BLISS."""
+"""Tests for local adsorption keys, motifs, H-bonds, and rigid BLISS."""
 
 from __future__ import annotations
 

@@ -95,7 +95,7 @@ jobs:
           uv run --no-sync python -c
           "import importlib.util;
           assert importlib.util.find_spec('arrayff') is None;
-          from graphatoms._arrayff import active_neighbors_backend, active_parallel_backend;
+          from graphatoms.utils._arrayff import active_neighbors_backend, active_parallel_backend;
           assert active_neighbors_backend() == 'builtin';
           assert active_parallel_backend() == 'builtin'"
       - run: uv run --no-sync pytest -n auto -o addopts="-rf"

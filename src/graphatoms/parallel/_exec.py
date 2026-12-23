@@ -116,10 +116,13 @@ def _dispatch_parallel_map[T, R](
     _validate_workers(workers)
     valid_chunk = _validate_chunksize(chunksize)
     is_distributed = canonical in DISTRIBUTED_BACKENDS
-    # Preserve workers=None/0/-1 for distributed backends so cluster size is
-    # not artificially clamped to the driver node's local CPU count.
-    eff_workers: int | None = (
-        workers if is_distributed else _resolve_nworkers(workers)
+    # For distributed backends, pass 0 for None/<=0 so arrayff.parallel
+    # uses the full cluster (arrayff expects int ``workers <= 0`` for auto,
+    # not ``None``) without clamping to the driver node's local CPU count.
+    eff_workers: int = (
+        (0 if workers is None or workers <= 0 else int(workers))
+        if is_distributed
+        else _resolve_nworkers(workers)
     )
     aff_par = get_arrayff_parallel()
     if aff_par is not None:

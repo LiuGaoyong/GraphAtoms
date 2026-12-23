@@ -1,4 +1,4 @@
-"""Regression tests for v4.2 Batch 3: canonical, sites, local_key, match."""
+"""Tests for canonical keys, surface sites, local keys, and ITLEE matching."""
 
 from __future__ import annotations
 

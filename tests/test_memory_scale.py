@@ -35,7 +35,7 @@ from graphatoms.system.subiso import (
 # --- Phase 5 audit fixes ----------------------------------------------------
 
 
-def test_pickle_preserves_pydantic_v2_slots() -> None:
+def test_pickle_preserves_pydantic_slots() -> None:
     """Unpickled models must support model_copy() and exclude_unset=True."""
     slab = fcc111("Pt", size=(2, 2, 2), vacuum=8.0)
     sys_ = System.from_ase(slab, parse_atoms_is_outer_or_not=True)
@@ -55,7 +55,7 @@ def test_pickle_preserves_pydantic_v2_slots() -> None:
     assert deep_copied == sys_
 
 
-def test_exclude_bond_attributes_spelling_and_legacy_alias() -> None:
+def test_exclude_bond_attributes_spelling_and_alias() -> None:
     slab = fcc111("Pt", size=(2, 2, 2), vacuum=8.0)
     sys_ = SysGraph.from_ase(slab)
     d_new = sys_.to_dict(exclude_bond_attributes=True)

@@ -150,13 +150,13 @@ def test_first_class_parallel_apis_work_in_both_modes(
     assert not dep_warns
     assert len(keys) == 2 and len(clusters) == 2
     assert has_arrayff_neighbors() is (
-        not force_builtin and _arrayff_v04_present()
+        not force_builtin and _arrayff_compatible_present()
     )
     monkeypatch.delenv(ENV_VAR, raising=False)
     _reset_arrayff_cache()
 
 
-def _arrayff_v04_present() -> bool:
+def _arrayff_compatible_present() -> bool:
     try:
         import arrayff.neighbors as mod
     except ImportError:

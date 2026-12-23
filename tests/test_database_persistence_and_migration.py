@@ -1,4 +1,4 @@
-"""Regression tests for the storage backends and key migration."""
+"""Tests for storage backend persistence and key migration."""
 
 import subprocess
 import sys

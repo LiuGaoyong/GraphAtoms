@@ -1,4 +1,4 @@
-"""Regression tests for v4.2 Batch 1: PBC, MIC, and core geometry fixes."""
+"""Tests for PBC, minimum-image convention, sites, symmetry, and inner/outer."""
 
 from __future__ import annotations
 

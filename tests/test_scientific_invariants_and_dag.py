@@ -1,4 +1,4 @@
-"""Comprehensive regression tests for the v4.2 scientific & layout audit."""
+"""Scientific invariants, physical geometry contracts, and package DAG tests."""
 
 from __future__ import annotations
 

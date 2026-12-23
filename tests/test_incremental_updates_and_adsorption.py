@@ -1,4 +1,4 @@
-"""Tests for v4.1.0 spatial index, local updates, SASA, adsorption & poses."""
+"""Tests for spatial index, local updates, SASA, adsorption, and poses."""
 
 from __future__ import annotations
 

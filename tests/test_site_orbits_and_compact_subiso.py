@@ -1,4 +1,4 @@
-"""Tests for v4.1.0 site cores, orbits, subgraph edge cases, and matching."""
+"""Tests for site cores, symmetry orbits, subgraph edge cases, and matching."""
 
 from __future__ import annotations
 

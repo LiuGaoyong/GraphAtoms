@@ -1,4 +1,4 @@
-"""Regression tests for v4.2 Batch 2: RDKit, Gas thermo, adsorption, SASA."""
+"""Tests for RDKit SMILES, ideal-gas thermochemistry, adsorption, and SASA."""
 
 from __future__ import annotations
 

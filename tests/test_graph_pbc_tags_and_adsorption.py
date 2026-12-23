@@ -1,4 +1,4 @@
-"""Regression tests for the P1 graph/geometry fixes."""
+"""Tests for graph PBC handling, atom tags, distances, and adsorption."""
 
 from typing import Any
 

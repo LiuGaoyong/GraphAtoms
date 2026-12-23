@@ -1,4 +1,4 @@
-"""Tests for v4.1.0 databases, AtomTag round-trip, sharding, and sessions."""
+"""Tests for database backends, AtomTag round-trip, sharding, and sessions."""
 
 from __future__ import annotations
 
@@ -92,7 +92,7 @@ def test_all_backends_lossless_graph_and_atomtag_roundtrip(
     assert many[k_gas].sticking == pytest.approx(0.75)
 
 
-def test_dirdb_sharding_and_legacy_flat_compat(tmp_path: Path) -> None:
+def test_dirdb_sharding_and_flat_dir_compat(tmp_path: Path) -> None:
     """GA-20: DirDB shards writes by default and reads legacy flat files."""
     g1 = SysGraph.from_ase(molecule("H2O"), parse_bonds={"method": "raw"})
     g2 = SysGraph.from_ase(molecule("CH4"), parse_bonds={"method": "raw"})

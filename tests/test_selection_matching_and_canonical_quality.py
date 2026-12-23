@@ -1,4 +1,4 @@
-"""Regression tests for P0/P1/P2 correctness, quality and performance fixes."""
+"""Tests for cluster selection, subgraph matching, and canonical quality."""
 
 from __future__ import annotations
 
@@ -490,7 +490,7 @@ def test_itlee_check_rows_workers_equal_serial() -> None:
 # --- P2-8: select2dct fast path ---------------------------------------------
 
 
-def test_select2dct_fast_matches_legacy_path() -> None:
+def test_select2dct_fast_matches_reference_path() -> None:
     slab = fcc111("Pt", size=(3, 3, 3), vacuum=8.0)
     base = SysGraph.from_ase(slab, parse_atoms_is_outer_or_not=True)
     dist = base.get_bond_distance_from_positions()

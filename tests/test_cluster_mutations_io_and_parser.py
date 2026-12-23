@@ -1,4 +1,4 @@
-"""Regression tests for v4.2 Batch 4: Cluster, mutations, IO, security."""
+"""Tests for Cluster selection, graph mutations, IO round-trips, and parser."""
 
 from __future__ import annotations
 
@@ -213,10 +213,11 @@ def test_energetics_nan_fixatoms_fmax_smarts_frozen_cache_and_parser() -> None:
     ig_copy.delete_edges(None)
     assert g_ro.get_igraph().ecount() == orig_ec
 
-    # 5) hydra_parse rejects non-class function targets (top & nested).
-    with pytest.raises(TypeError, match="non-class"):
+    # 5) hydra_parse rejects disallowed execution targets (top & nested),
+    #    while allowing legitimate scientific factory callables/classmethods.
+    with pytest.raises(TypeError, match="disallowed"):
         hydra_parse({"_target_": "builtins.eval", "source": "1+1"}, object)
-    with pytest.raises(TypeError, match="non-class"):
+    with pytest.raises(TypeError, match="disallowed"):
         hydra_parse(
             {
                 "_target_": "builtins.dict",
@@ -224,3 +225,21 @@ def test_energetics_nan_fixatoms_fmax_smarts_frozen_cache_and_parser() -> None:
             },
             dict,
         )
+    with pytest.raises(TypeError, match="disallowed"):
+        hydra_parse(
+            {"_target_": "subprocess.Popen", "args": ["echo", "nope"]},
+            object,
+        )
+    parsed_sys = hydra_parse(
+        {
+            "_target_": "graphatoms.system.System.from_ase",
+            "atoms": {"_target_": "ase.build.molecule", "name": "H2"},
+        },
+        System,
+    )
+    assert isinstance(parsed_sys, System) and parsed_sys.natoms == 2
+    parsed_atoms = hydra_parse(
+        {"_target_": "ase.build.molecule", "name": "H2O"},
+        Atoms,
+    )
+    assert isinstance(parsed_atoms, Atoms) and len(parsed_atoms) == 3

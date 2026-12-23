@@ -1,4 +1,4 @@
-"""Tests for v4.1.0 lazy startup, memory caps, pickle slimming, and mixins."""
+"""Tests for lazy package startup, memory caps, pickle slimming, and mixins."""
 
 from __future__ import annotations
 

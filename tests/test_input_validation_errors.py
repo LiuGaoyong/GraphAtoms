@@ -1,8 +1,4 @@
-"""Regression tests: user input errors raise ValueError, not AssertionError.
-
-These checks used to be ``assert`` statements. They were skipped under
-``python -O`` and raised ``AssertionError`` instead of ``ValueError``.
-"""
+"""Tests that user input errors raise ValueError, not AssertionError."""
 
 from typing import Any, cast
 

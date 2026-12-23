@@ -1,4 +1,4 @@
-"""Regression tests for v4.2 Batch 5: Base contracts, serde, and databases."""
+"""Tests for base model equality/hashing, serde, and database atomicity."""
 
 from __future__ import annotations
 

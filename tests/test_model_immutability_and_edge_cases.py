@@ -1,4 +1,4 @@
-"""Regression tests for the P2 robustness fixes."""
+"""Tests for model immutability, frequency checks, and geometric edge cases."""
 
 import numpy as np
 import pytest
