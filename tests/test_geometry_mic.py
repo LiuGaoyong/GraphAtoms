@@ -10,7 +10,20 @@ from graphatoms.geometry import mic as this_geometry
 @pytest.mark.parametrize(
     "test_arr, function_name",
     [
-        (np.random.randint(100, size=(5, 3)) / 50.0, "translate_pretty"),
+        # Distinct fractional coordinates in [0, 1) where ASE's translate_pretty
+        # has no duplicate-coordinate or >1.0 wrapping bugs.
+        (
+            np.array(
+                [
+                    [0.12, 0.42, 0.66],
+                    [0.02, 0.40, 0.38],
+                    [0.58, 0.36, 0.04],
+                    [0.48, 0.04, 0.70],
+                    [0.96, 0.70, 0.16],
+                ]
+            ),
+            "translate_pretty",
+        ),
         (np.random.rand(5, 3), "naive_find_mic"),
         (np.random.rand(5, 3), "find_mic"),
         (np.random.rand(3), "find_mic"),

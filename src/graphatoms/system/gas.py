@@ -29,10 +29,34 @@ if TYPE_CHECKING:
 
 _WARNINGS_LOCK = threading.Lock()
 _DEFAULT_PARSE_BONDS: Mapping[str, Any] = MappingProxyType({"method": "raw"})
-# Relative singular-value threshold for linear molecules (s[1] / max(s[0], 1)).
-# Absorbs typical DFT bending noise (~0.005 A on CO2) while remaining well
-# below any genuinely bent molecule (H2O ~ 0.41, NO2 ~ 0.24, SO2 ~ 0.26).
-_LINEAR_SVD_TOL = 0.03
+# Absolute perpendicular-distance tolerance (Angstrom) for linear molecules
+# and out-of-plane tolerance for planar molecules. Bounded independently of
+# chain length so long bent molecules (e.g. H-(C#C)_8-OH) are never classified
+# as linear.
+_LINEAR_MAX_PERP_TOL = 0.05
+_PLANAR_MAX_OOP_TOL = 0.10
+# Threshold (cm^-1) below which a negative frequency is counted as a genuine
+# imaginary transition-state mode rather than translational/rotational noise.
+_TS_IMAG_FREQ_THRESHOLD = -50.0
+# Common open-shell monatomic ground-state total spins S (Hund's rule).
+_MONATOMIC_GROUND_SPIN: dict[int, float] = {
+    6: 1.0,  # C (3P)
+    7: 1.5,  # N (4S)
+    8: 1.0,  # O (3P)
+    14: 1.0,  # Si (3P)
+    15: 1.5,  # P (4S)
+    16: 1.0,  # S (3P)
+}
+# Common even-electron triplet molecular ground states (sorted atomic numbers).
+_TRIPLET_MOLECULE_NUMS: frozenset[tuple[int, ...]] = frozenset(
+    {
+        (5, 5),  # B2
+        (1, 7),  # NH
+        (1, 1, 6),  # CH2 (triplet ground state)
+        (8, 8),  # O2
+        (16, 16),  # S2
+    }
+)
 
 __all__ = ["Gas"]
 
@@ -55,6 +79,13 @@ class Gas(System):
     def __some_keys_should_be_none(self) -> Self:
         if not self.is_gas:
             raise ValueError("A Gas needs a `sticking` coefficient.")
+        if self.spin is not None:
+            two_s = 2.0 * float(self.spin)
+            if not np.isfinite(two_s) or abs(two_s - round(two_s)) > 1e-9:
+                raise ValueError(
+                    "spin must be a half-integer (2*S integer), "
+                    f"got {self.spin}."
+                )
         if self.is_fix is not None and self.nfix != 0:
             raise ValueError("A Gas cannot have fixed atoms (`is_fix`).")
         if self.is_outer is not None and len(self.idx_outer) != 0:
@@ -64,6 +95,20 @@ class Gas(System):
             arr.setflags(write=False)
             object.__setattr__(self, "is_adsorbate", arr)
         return self
+
+    @cached_property
+    def _unwrapped_positions(self) -> np.ndarray:
+        """Return MIC-unwrapped Cartesian coordinates for periodic Gas cells."""
+        pos = np.asarray(self.positions, dtype=float)
+        if not self.is_periodic or len(pos) <= 1:
+            out = pos.copy()
+            out.setflags(write=False)
+            return out
+        from graphatoms.system._tags import _unwrap_periodic_cluster_positions
+
+        unwrapped = _unwrap_periodic_cluster_positions(self)
+        unwrapped.setflags(write=False)
+        return unwrapped
 
     @cached_property
     def smiles(self) -> str:
@@ -82,7 +127,7 @@ class Gas(System):
             numbers=self.numbers,
             source=self.source,
             target=self.target,
-            geometry=self.positions,
+            geometry=self._unwrapped_positions,
             canonical=True,
         )
 
@@ -179,9 +224,14 @@ class Gas(System):
             return "monatomic"
         if self.natoms == 2:
             return "linear"
-        centered = self.positions - self.positions.mean(axis=0)
-        s = np.linalg.svd(centered, compute_uv=False)
-        if s.size < 2 or s[1] <= _LINEAR_SVD_TOL * max(float(s[0]), 1.0):
+        pos = self._unwrapped_positions
+        centered = pos - pos.mean(axis=0)
+        _, _, vt = np.linalg.svd(centered, full_matrices=True)
+        axis = vt[0]
+        proj = centered @ axis
+        perp = centered - proj[:, None] * axis[None, :]
+        max_perp = float(np.max(np.linalg.norm(perp, axis=1)))
+        if max_perp <= _LINEAR_MAX_PERP_TOL:
             return "linear"
         return "nonlinear"
 
@@ -212,16 +262,12 @@ class Gas(System):
         if n == 1:
             return [(0,)]
 
-        centered = self.positions - self.positions.mean(axis=0)
-        s = np.linalg.svd(centered, compute_uv=False)
-        is_linear = s.size < 2 or s[1] <= _LINEAR_SVD_TOL * max(
-            float(s[0]), 1.0
-        )
-        is_planar = (
-            n >= 3
-            and not is_linear
-            and (s.size < 3 or s[2] <= 0.05 * max(float(s[0]), 1.0))
-        )
+        pos = self._unwrapped_positions
+        centered = pos - pos.mean(axis=0)
+        _, _, vt = np.linalg.svd(centered, full_matrices=True)
+        is_linear = self.geometry_type == "linear"
+        max_oop = float(np.max(np.abs(centered @ vt[2])))
+        is_planar = n >= 3 and not is_linear and max_oop <= _PLANAR_MAX_OOP_TOL
 
         atom_hashes = self.hashes
         seen_single: set[str] = set()
@@ -276,7 +322,11 @@ class Gas(System):
         from pymatgen.core.structure import Molecule as PmgMol
         from pymatgen.symmetry.analyzer import PointGroupAnalyzer
 
-        mol = PmgMol(self.numbers.tolist(), self.positions)
+        mol = PmgMol(
+            self.numbers.tolist(),
+            self._unwrapped_positions,
+            charge_spin_check=False,
+        )
         with _WARNINGS_LOCK, warnings.catch_warnings():
             warnings.simplefilter("ignore")
             return int(PointGroupAnalyzer(mol).get_rotational_symmetry_number())
@@ -285,13 +335,19 @@ class Gas(System):
     def total_spin(self) -> float:
         """Total electronic spin ``S`` used by the ideal-gas model.
 
-        Uses ``spin`` when explicitly provided. Otherwise defaults to ``1.0``
-        for O2 (triplet ground state), ``0.5`` for odd-electron neutral
-        radicals (e.g. H, OH, NO, CH3), and ``0.0`` for even-electron species.
+        Uses ``spin`` when explicitly provided. Otherwise defaults to Hund's
+        rule ground states for common catalytic open-shell atoms (C, N, O, Si,
+        P, S) and triplets (O2, S2, B2, NH, CH2), ``0.5`` for odd-electron
+        neutral radicals (H, OH, NO, CH3, ...), and ``0.0`` otherwise.
         """
         if self.spin is not None:
             return float(self.spin)
-        if self.natoms == 2 and np.all(self.numbers == 8):
+        if self.natoms == 1:
+            z0 = int(self.numbers[0])
+            if z0 in _MONATOMIC_GROUND_SPIN:
+                return _MONATOMIC_GROUND_SPIN[z0]
+        sorted_nums = tuple(sorted(int(z) for z in self.numbers.tolist()))
+        if sorted_nums in _TRIPLET_MOLECULE_NUMS:
             return 1.0
         if int(np.sum(self.numbers)) % 2 == 1:
             return 0.5
@@ -305,14 +361,15 @@ class Gas(System):
             return max(0, 3 * self.natoms - 5)
         return max(0, 3 * self.natoms - 6)
 
-    def _clamped_gas_vib_energies(self, fqmin: float) -> np.ndarray:
-        """Select real vibrational modes and apply Truhlar ``fqmin`` floor.
+    def _selected_gas_vib_freqs(self) -> np.ndarray:
+        """Select genuine positive vibrational frequencies (in cm^-1).
 
-        Rather than deleting low-frequency modes (< ``fqmin``) before passing
-        them to ``IdealGasThermo`` (which crashes when real torsions lie below
-        ``fqmin`` or for gas-phase TS), selects the ``n_vib`` highest positive
-        modes (or all positive modes for a TS with ``n_vib - 1`` real modes)
-        and clamps any mode below ``fqmin`` up to ``fqmin``.
+        When full ``3N`` Hessian frequencies are supplied for a gas-phase
+        transition state (with ``n_imag`` genuine imaginary modes below
+        ``_TS_IMAG_FREQ_THRESHOLD``), reserves ``n_vib - n_imag`` positive
+        vibrational modes so small positive translational/rotational numerical
+        noise (e.g. ``+0.3 .. +5 cm^-1``) is never promoted into a real
+        vibrational mode.
         """
         n_vib = self._expected_vib_modes()
         if n_vib == 0:
@@ -323,19 +380,41 @@ class Gas(System):
                 "`frequencies` (cm^-1)."
             )
         freqs = np.asarray(self.frequencies, dtype=float).ravel()
+        if np.any(~np.isfinite(freqs)):
+            raise ValueError("frequencies must contain only finite values.")
         pos_freqs = np.sort(freqs[freqs > 0.0])
-        selected = pos_freqs[-n_vib:] if pos_freqs.size >= n_vib else pos_freqs
-        floor = abs(float(fqmin))
-        clamped = np.maximum(selected, floor)
-        return clamped * invcm
+        target_n = n_vib
+        if freqs.size > n_vib:
+            n_imag = int(np.sum(freqs < _TS_IMAG_FREQ_THRESHOLD))
+            if n_imag > 0:
+                target_n = max(0, n_vib - n_imag)
+        if target_n == 0:
+            return np.empty(0, dtype=float)
+        return (
+            pos_freqs[-target_n:] if pos_freqs.size >= target_n else pos_freqs
+        )
+
+    def _clamped_gas_vib_energies(
+        self, fqmin: float, *, clamp: bool = True
+    ) -> np.ndarray:
+        """Return selected vibrational energies (eV), optionally clamped."""
+        selected = self._selected_gas_vib_freqs()
+        if selected.size == 0:
+            return np.empty(0, dtype=float)
+        if clamp:
+            floor = abs(float(fqmin))
+            selected = np.maximum(selected, floor)
+        return selected * invcm
 
     @validate_call
-    def _get_thermo(self, fqmin: PositiveFloat = 10.0) -> Any:
+    def _get_thermo(
+        self, fqmin: PositiveFloat = 10.0, *, clamp_vib: bool = True
+    ) -> Any:
         from ase.thermochemistry import IdealGasThermo
 
-        evib = self._clamped_gas_vib_energies(float(fqmin))
+        evib = self._clamped_gas_vib_energies(float(fqmin), clamp=clamp_vib)
         return IdealGasThermo(
-            atoms=Atoms(self.numbers, self.positions),
+            atoms=Atoms(self.numbers, self._unwrapped_positions),
             vib_energies=evib,  # type: ignore
             geometry=self.geometry_type,
             symmetrynumber=self.rotational_symmetry_number,
@@ -354,11 +433,16 @@ class Gas(System):
         fqmin: PositiveFloat = 10.0,
         temp: NonNegativeFloat = 300,
     ) -> float:
-        """Calculate the vibrational internal energy change ``0 -> T`` (eV)."""
-        evib = self._clamped_gas_vib_energies(float(fqmin))
+        """Calculate the vibrational internal energy change ``0 -> T`` (eV).
+
+        Following Truhlar's quasi-harmonic convention, ``fqmin`` is applied
+        only to vibrational entropy; ZPE and vibrational thermal energy use
+        unclamped genuine frequencies.
+        """
+        evib = self._clamped_gas_vib_energies(float(fqmin), clamp=False)
         if evib.size == 0 or float(temp) == 0.0:
             return 0.0
-        thermo: IdealGasThermo = self._get_thermo(fqmin=fqmin)  # type: ignore
+        thermo: IdealGasThermo = self._get_thermo(fqmin=fqmin, clamp_vib=False)  # type: ignore
         return float(
             thermo.get_vib_energy_contribution(temperature=float(temp))
         )
@@ -372,10 +456,10 @@ class Gas(System):
         temp: NonNegativeFloat = 300,
     ) -> float:
         """Calculate the vibrational entropy contribution (eV/K)."""
-        evib = self._clamped_gas_vib_energies(float(fqmin))
+        evib = self._clamped_gas_vib_energies(float(fqmin), clamp=True)
         if evib.size == 0 or float(temp) == 0.0:
             return 0.0
-        thermo: IdealGasThermo = self._get_thermo(fqmin=fqmin)  # type: ignore
+        thermo: IdealGasThermo = self._get_thermo(fqmin=fqmin, clamp_vib=True)  # type: ignore
         return float(
             thermo.get_vib_entropy_contribution(
                 temperature=float(temp),
@@ -393,17 +477,21 @@ class Gas(System):
     ) -> float:
         """Calculate the enthalpy in the ideal gas approximation (eV).
 
+        Following Truhlar's quasi-harmonic convention, ZPE and enthalpy use
+        unclamped genuine vibrational frequencies.
+
         Args:
-            fqmin: Low-frequency Truhlar floor in cm^-1. Defaults to 10.0.
+            fqmin: Low-frequency Truhlar floor in cm^-1 (retained for API
+                symmetry; applied only to entropy). Defaults to 10.0.
             temp: Temperature in Kelvin. Defaults to 300.
 
         Returns:
             Ideal-gas enthalpy in eV.
         """
         if float(temp) == 0.0:
-            evib = self._clamped_gas_vib_energies(float(fqmin))
+            evib = self._clamped_gas_vib_energies(float(fqmin), clamp=False)
             return float(self.E + 0.5 * float(np.sum(evib)))
-        thermo: IdealGasThermo = self._get_thermo(fqmin=fqmin)  # type: ignore
+        thermo: IdealGasThermo = self._get_thermo(fqmin=fqmin, clamp_vib=False)  # type: ignore
         return float(
             thermo.get_enthalpy(temperature=float(temp), verbose=False)
         )
@@ -428,7 +516,7 @@ class Gas(System):
         Returns:
             Ideal-gas entropy in eV/K.
         """
-        thermo: IdealGasThermo = self._get_thermo(fqmin=fqmin)  # type: ignore
+        thermo: IdealGasThermo = self._get_thermo(fqmin=fqmin, clamp_vib=True)  # type: ignore
         return float(
             thermo.get_entropy(
                 temperature=float(temp),
@@ -448,6 +536,10 @@ class Gas(System):
     ) -> float:
         """Calculate the Gibbs free energy in the ideal gas approximation (eV).
 
+        Computed as ``H(T) - T * S(T, P)`` using unclamped genuine frequencies
+        for ``H(T)`` and Truhlar-clamped frequencies (``>= fqmin``) for
+        ``S(T, P)``.
+
         Args:
             fqmin: Low-frequency Truhlar floor in cm^-1. Defaults to 10.0.
             temp: Temperature in Kelvin (strictly positive). Defaults to 300.0.
@@ -457,14 +549,9 @@ class Gas(System):
         Returns:
             Ideal-gas Gibbs free energy in eV.
         """
-        thermo: IdealGasThermo = self._get_thermo(fqmin=fqmin)  # type: ignore
-        return float(
-            thermo.get_gibbs_energy(
-                temperature=float(temp),
-                pressure=float(pressure),
-                verbose=False,
-            )
-        )
+        h_val = self.get_enthalpy(fqmin=fqmin, temp=temp)
+        s_val = self.get_entropy(fqmin=fqmin, temp=temp, pressure=pressure)
+        return float(h_val - float(temp) * s_val)
 
     @override
     def get_key_for_metadata(self, *args: Any, **kwargs: Any) -> str:

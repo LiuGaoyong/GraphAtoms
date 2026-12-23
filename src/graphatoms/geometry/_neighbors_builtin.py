@@ -17,6 +17,7 @@ from __future__ import annotations
 import itertools
 import threading
 from collections import OrderedDict
+from collections.abc import Sequence
 from typing import TYPE_CHECKING, Any, Literal, cast
 
 import numpy as np
@@ -165,6 +166,106 @@ def _orthogonal_periodic_cell(
     complement = vt[n_per:]
     full[np.flatnonzero(~periodic)] = complement[: 3 - n_per]
     return full
+
+
+def _ensure_orthogonal_pbc_cell(
+    cell: np.ndarray,
+    pbc: np.ndarray | bool | None,
+    positions: np.ndarray,
+    *,
+    min_vacuum: float = 20.0,
+    avoid_lengths: Sequence[float] | None = None,
+    avoid_tol: float = 0.5,
+    shift_to_box: bool = True,
+    cubic_nonperiodic: bool = False,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Return ``(cell_3d, shift)`` with orthogonal vacuum along non-PBC axes.
+
+    Always replaces non-periodic axes—even when the input cell already has
+    ``rank == 3``—so that tilted or short non-periodic lattice vectors never
+    introduce cross-vacuum periodic folding or break symmetry equivalence.
+
+    Args:
+        cell: ``(3, 3)`` input lattice matrix.
+        pbc: ``(3,)`` periodic flags or bool.
+        positions: ``(N, 3)`` Cartesian coordinates.
+        min_vacuum: Minimum vacuum padding in Angstrom along each non-periodic
+            axis.
+        avoid_lengths: Optional lengths to stay away from (e.g. periodic axis
+            lengths in spglib so a vacuum axis never creates spurious 3D cubic
+            symmetry).
+        avoid_tol: Minimum separation from any length in ``avoid_lengths``.
+        shift_to_box: If ``True``, returns a Cartesian shift that centers the
+            atoms inside ``(0, length)`` along each non-periodic axis so
+            fractional wrapping never folds atoms across the non-periodic
+            boundary.
+        cubic_nonperiodic: If ``True`` and no axis is periodic, builds a cubic
+            vacuum box ``diag(L, L, L)`` so molecular point-group symmetries
+            (including cubic/tetrahedral groups) are preserved.
+
+    Returns:
+        Tuple ``(ortho_cell, shift)`` where ``ortho_cell`` has shape ``(3, 3)``
+        and ``shift`` has shape ``(3,)`` to add to ``positions``.
+    """
+    cell_arr, periodic = _normalize_cell_pbc(cell, pbc)
+    pos = np.asarray(positions, dtype=float).reshape(-1, 3)
+    shift = np.zeros(3, dtype=float)
+    if bool(np.all(periodic)):
+        return cell_arr.copy(), shift
+
+    n_per = int(np.sum(periodic))
+    if n_per == 0:
+        ortho = np.eye(3, dtype=float)
+        if len(pos):
+            mins = pos.min(axis=0)
+            maxs = pos.max(axis=0)
+            spans = maxs - mins
+        else:
+            mins = np.zeros(3, dtype=float)
+            spans = np.zeros(3, dtype=float)
+        if cubic_nonperiodic:
+            length = max(
+                float(np.max(spans)) + float(min_vacuum), float(min_vacuum)
+            )
+            ortho = np.diag([length, length, length])
+            if shift_to_box and len(pos):
+                shift = 0.5 * (length - spans) - mins
+        else:
+            for axis in range(3):
+                length = max(
+                    float(spans[axis]) + float(min_vacuum), float(min_vacuum)
+                )
+                ortho[axis, axis] = length
+                if shift_to_box and len(pos):
+                    shift[axis] = 0.5 * (length - float(spans[axis])) - float(
+                        mins[axis]
+                    )
+        return ortho, shift
+
+    ortho = _orthogonal_periodic_cell(cell_arr, periodic)
+    avoid: list[float] = (
+        [float(x) for x in avoid_lengths] if avoid_lengths is not None else []
+    )
+    for axis in range(3):
+        if periodic[axis]:
+            continue
+        unit = ortho[axis] / max(float(np.linalg.norm(ortho[axis])), 1e-12)
+        if len(pos):
+            proj = pos @ unit
+            p_min = float(proj.min())
+            span = float(proj.max() - p_min)
+        else:
+            p_min = 0.0
+            span = 0.0
+        length = max(span + float(min_vacuum), float(min_vacuum))
+        if avoid:
+            while any(abs(length - target) <= avoid_tol for target in avoid):
+                length += 3.71
+            avoid.append(length)
+        ortho[axis] = unit * length
+        if shift_to_box and len(pos):
+            shift = shift + unit * (0.5 * (length - span) - p_min)
+    return ortho, shift
 
 
 def _reduced_cell(
@@ -571,7 +672,7 @@ class MICKDTree:
             )
         self.natoms = len(pos)
         self.cutoff = float(cutoff)
-        if self.cutoff < 0:
+        if np.isnan(self.cutoff) or self.cutoff < 0:
             raise ValueError(f"cutoff must be non-negative; got {cutoff}.")
         cell_array, periodic = _normalize_cell_pbc(cell, pbc)
         if not np.isfinite(self.cutoff) and np.any(periodic):
@@ -798,7 +899,10 @@ def aabb_mic_candidates(
     or triclinic cells.
     """
     n = len(positions)
-    if n == 0 or len(seeds) == 0 or float(cutoff) < 0.0:
+    cutoff_val = float(cutoff)
+    if np.isnan(cutoff_val):
+        raise ValueError(f"cutoff must not be NaN; got {cutoff}.")
+    if n == 0 or len(seeds) == 0 or cutoff_val < 0.0:
         return np.empty(0, dtype=np.intp)
     periodic = np.asarray(pbc, dtype=bool).reshape(3) & np.any(
         cell != 0.0, axis=1
@@ -942,6 +1046,8 @@ def mic_pairs_within(
     if p2_arr.ndim != 2 or p2_arr.shape[1] != 3:
         raise ValueError(f"p2 must have shape (n, 3); got {p2_arr.shape}.")
     cutoff = float(cutoff)
+    if np.isnan(cutoff):
+        raise ValueError("cutoff must not be NaN.")
     cell_array, periodic = _normalize_cell_pbc(cell, pbc)
     if not np.isfinite(cutoff) and np.any(periodic):
         raise ValueError("cutoff must be finite for periodic queries.")
@@ -972,6 +1078,8 @@ def mic_self_pairs_within(
         raise ValueError(f"positions must have shape (n, 3); got {pos.shape}.")
     n = len(pos)
     cutoff = float(cutoff)
+    if np.isnan(cutoff):
+        raise ValueError("cutoff must not be NaN.")
     cell_array, periodic = _normalize_cell_pbc(cell, pbc)
     if not np.isfinite(cutoff) and np.any(periodic):
         raise ValueError("cutoff must be finite for periodic queries.")

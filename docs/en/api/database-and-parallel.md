@@ -52,7 +52,7 @@
 
 ## Optional `ArrayFF` Backend Inspection
 
-::: graphatoms._arrayff
+::: graphatoms.utils._arrayff
     options:
       members:
         - ENV_VAR

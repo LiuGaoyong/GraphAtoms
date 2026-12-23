@@ -26,19 +26,146 @@ def _freeze_model_arrays(
 ) -> None:
     """Ensure every ``np.ndarray`` field on a frozen model is read-only.
 
-    Copies arrays that are still writeable (e.g. after ``deepcopy`` or
-    ``pickle.loads``) or supplied via ``model_copy(update=...)`` so the model
-    never shares mutable memory with caller-held arrays.
+    Copies arrays that are still writeable (e.g. after ``__init__``,
+    ``deepcopy``, or ``pickle.loads``) or supplied via ``model_copy(update=)``
+    and canonicalizes ``-0.0 -> +0.0`` on float scalars and arrays so equal
+    frozen models always serialize and hash identically.
     """
     state: dict[str, Any] = vars(instance)
     for k in type(instance).__pydantic_fields__:
         val = state.get(k)
-        if isinstance(val, np.ndarray) and (
-            val.flags.writeable or k in force_copy_keys
+        if isinstance(val, np.ndarray):
+            needs_zero_fix = bool(
+                np.issubdtype(val.dtype, np.floating)
+                and val.size
+                and np.any((val == 0.0) & np.signbit(val))
+            )
+            if val.flags.writeable or k in force_copy_keys or needs_zero_fix:
+                arr = np.array(val, copy=True)
+                if needs_zero_fix:
+                    arr[arr == 0.0] = 0.0
+                arr.setflags(write=False)
+                state[k] = arr
+        elif (
+            isinstance(val, float | np.floating)
+            and val == 0.0
+            and math.copysign(1.0, float(val)) < 0.0
         ):
-            arr = np.array(val, copy=True)
-            arr.setflags(write=False)
-            state[k] = arr
+            state[k] = 0.0 if isinstance(val, float) else type(val)(0.0)
+
+
+def _values_equal(v0: Any, v1: Any) -> bool:
+    """Exact, symmetric, transitive equality supporting NumPy arrays."""
+    if (v0 is None) != (v1 is None):
+        return False
+    if v0 is None and v1 is None:
+        return True
+    if np.isscalar(v0) and np.isscalar(v1):
+        is_bool0 = isinstance(v0, bool | np.bool_)
+        is_bool1 = isinstance(v1, bool | np.bool_)
+        if is_bool0 != is_bool1:
+            return False
+        if (
+            isinstance(v0, int | np.integer)
+            and isinstance(v1, int | np.integer)
+            and not is_bool0
+        ):
+            return int(v0) == int(v1)
+        if isinstance(v0, Real) and isinstance(v1, Real) and not is_bool0:
+            f0, f1 = float(v0), float(v1)
+            if math.isnan(f0) or math.isnan(f1):
+                return False
+            return f0 == f1
+        return bool(v0 == v1)
+
+    type0, type1 = type(v0), type(v1)
+    if type0 is not type1:
+        return False
+    if isinstance(v0, np.ndarray) and isinstance(v1, np.ndarray):
+        if v0.shape != v1.shape:
+            return False
+        if (v0.dtype == np.bool_) != (v1.dtype == np.bool_):
+            return False
+        return bool(np.array_equal(v0, v1))
+    if isinstance(v0, Mapping):
+        if len(v0) != len(v1) or set(v0.keys()) != set(v1.keys()):
+            return False
+        return all(_values_equal(v0[k], v1[k]) for k in v0)
+    if isinstance(v0, Sequence) and not isinstance(v0, str | bytes | bytearray):
+        if len(v0) != len(v1):
+            return False
+        return all(_values_equal(a, b) for a, b in zip(v0, v1, strict=True))
+    return bool(v0 == v1)
+
+
+def _values_close(v0: Any, v1: Any, *, rtol: float, atol: float) -> bool:
+    """Symmetric approximate equality for scalars, arrays, and containers."""
+    if (v0 is None) != (v1 is None):
+        return False
+    if v0 is None and v1 is None:
+        return True
+    if np.isscalar(v0) and np.isscalar(v1):
+        is_bool0 = isinstance(v0, bool | np.bool_)
+        is_bool1 = isinstance(v1, bool | np.bool_)
+        if is_bool0 != is_bool1:
+            return False
+        if (
+            isinstance(v0, int | np.integer)
+            and isinstance(v1, int | np.integer)
+            and not is_bool0
+        ):
+            return int(v0) == int(v1)
+        if isinstance(v0, Real) and isinstance(v1, Real) and not is_bool0:
+            f0, f1 = float(v0), float(v1)
+            if math.isnan(f0) or math.isnan(f1):
+                return False
+            if f0 == f1:
+                return True
+            if math.isinf(f0) or math.isinf(f1):
+                return False
+            return abs(f0 - f1) <= atol + rtol * max(abs(f0), abs(f1))
+        return bool(v0 == v1)
+
+    type0, type1 = type(v0), type(v1)
+    if type0 is not type1:
+        return False
+    if isinstance(v0, np.ndarray) and isinstance(v1, np.ndarray):
+        if v0.shape != v1.shape:
+            return False
+        if (v0.dtype == np.bool_) != (v1.dtype == np.bool_):
+            return False
+        is_inexact = (
+            np.issubdtype(v0.dtype, np.floating)
+            or np.issubdtype(v0.dtype, np.complexfloating)
+            or np.issubdtype(v1.dtype, np.floating)
+            or np.issubdtype(v1.dtype, np.complexfloating)
+        )
+        if not is_inexact:
+            return bool(np.array_equal(v0, v1))
+        if np.array_equal(v0, v1):
+            return True
+        if np.any(np.isnan(v0)) or np.any(np.isnan(v1)):
+            return False
+        # Symmetric tolerance: |a - b| <= atol + rtol * max(|a|, |b|).
+        diff = np.abs(v0 - v1)
+        bound = atol + rtol * np.maximum(np.abs(v0), np.abs(v1))
+        return bool(np.all((v0 == v1) | (diff <= bound)))
+    if isinstance(v0, OurBaseModel):
+        return v0.is_close(v1, rtol=rtol, atol=atol)
+    if isinstance(v0, Mapping):
+        if len(v0) != len(v1) or set(v0.keys()) != set(v1.keys()):
+            return False
+        return all(
+            _values_close(v0[k], v1[k], rtol=rtol, atol=atol) for k in v0
+        )
+    if isinstance(v0, Sequence) and not isinstance(v0, str | bytes | bytearray):
+        if len(v0) != len(v1):
+            return False
+        return all(
+            _values_close(a, b, rtol=rtol, atol=atol)
+            for a, b in zip(v0, v1, strict=True)
+        )
+    return bool(v0 == v1)
 
 
 class _IndexMaskMixin:
@@ -164,72 +291,34 @@ class OurBaseModel(PydanticFactoryMixin, _IndexMaskMixin):
         if type(self) is not type(other):
             return NotImplemented
         for k in self.__pydantic_fields__:
-            v0 = getattr(self, k, None)
-            v1 = getattr(other, k, None)
-            if (v0 is None) != (v1 is None):
+            if not _values_equal(
+                getattr(self, k, None), getattr(other, k, None)
+            ):
                 return False
-            if v0 is None and v1 is None:
-                continue
-            if np.isscalar(v0) and np.isscalar(v1):
-                is_bool0 = isinstance(v0, bool | np.bool_)
-                is_bool1 = isinstance(v1, bool | np.bool_)
-                if is_bool0 != is_bool1:
-                    return False
-                if (
-                    isinstance(v0, int | np.integer)
-                    and isinstance(v1, int | np.integer)
-                    and not is_bool0
-                ):
-                    if int(v0) != int(v1):
-                        return False
-                elif (
-                    isinstance(v0, Real)
-                    and isinstance(v1, Real)
-                    and not is_bool0
-                ):
-                    f0, f1 = float(v0), float(v1)
-                    if math.isnan(f0) or math.isnan(f1):
-                        return False
-                    if f0 != f1 and (
-                        math.isinf(f0) or math.isinf(f1) or abs(f0 - f1) > 1e-9
-                    ):
-                        return False
-                elif v0 != v1:
-                    return False
-                continue
+        return True
 
-            type0, type1 = type(v0), type(v1)
-            if type0 is not type1:
+    def is_close(
+        self,
+        other: object,
+        *,
+        rtol: float = 1e-5,
+        atol: float = 1e-8,
+    ) -> bool:
+        """Symmetric approximate equality across all model fields."""
+        if type(self) is not type(other):
+            return False
+        if not np.isfinite(rtol) or rtol < 0.0:
+            raise ValueError(f"rtol must be finite >= 0, got {rtol!r}.")
+        if not np.isfinite(atol) or atol < 0.0:
+            raise ValueError(f"atol must be finite >= 0, got {atol!r}.")
+        for k in self.__pydantic_fields__:
+            if not _values_close(
+                getattr(self, k, None),
+                getattr(other, k, None),
+                rtol=float(rtol),
+                atol=float(atol),
+            ):
                 return False
-            if issubclass(type0, pydantic.BaseModel | Sequence | Mapping):
-                if v0 != v1:
-                    return False
-            elif type0 is np.ndarray:
-                assert isinstance(v0, np.ndarray)  # noqa: S101 - type narrowing
-                assert isinstance(v1, np.ndarray)  # noqa: S101 - type narrowing
-                if v0.shape != v1.shape:
-                    return False
-                is_bool_arr0 = v0.dtype == np.bool_
-                is_bool_arr1 = v1.dtype == np.bool_
-                if is_bool_arr0 != is_bool_arr1:
-                    return False
-                is_inexact = (
-                    np.issubdtype(v0.dtype, np.floating)
-                    or np.issubdtype(v0.dtype, np.complexfloating)
-                    or np.issubdtype(v1.dtype, np.floating)
-                    or np.issubdtype(v1.dtype, np.complexfloating)
-                )
-                if is_inexact:
-                    if np.array_equal(v0, v1) or np.allclose(v0, v1):
-                        continue
-                    return False
-                if np.array_equal(v0, v1):
-                    continue
-                return False
-            else:
-                raise NotImplementedError(
-                    "Unsupported type for __eq__: ", type0
-                )
         return True
 
     @override
@@ -254,6 +343,11 @@ class OurFrozenModel(OurBaseModel):
     """
 
     model_config = pydantic.ConfigDict(frozen=True, ser_json_inf_nan="strings")
+
+    @override
+    def model_post_init(self, __context: Any) -> None:
+        super().model_post_init(__context)
+        _freeze_model_arrays(self)
 
     @override
     def model_copy(

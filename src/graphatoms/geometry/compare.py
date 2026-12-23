@@ -50,7 +50,13 @@ def _same_composition(a: Atoms, b: Atoms) -> bool:
     )
 
 
-def _full_pbc(atoms: Atoms) -> Atoms:
+def _full_pbc(atoms: Atoms) -> tuple[Atoms, float]:
+    """Return ``(periodic_atoms, stol_scale)`` with orthogonalized vacuum.
+
+    ``stol_scale`` rescales pymatgen's volume-normalized ``stol`` back to the
+    physical slab/wire atomic density so adding artificial vacuum along
+    non-periodic axes does not silently inflate the Cartesian site tolerance.
+    """
     if not atoms.pbc.any():
         raise ValueError("A periodic comparison needs at least one PBC axis.")
     cell_arr = np.asarray(atoms.cell.array, dtype=float)
@@ -64,24 +70,36 @@ def _full_pbc(atoms: Atoms) -> Atoms:
     if np.linalg.matrix_rank(cell_arr[periodic]) < int(periodic.sum()):
         raise ValueError("Periodic cell vectors are linearly dependent.")
     out = atoms.copy()
-    if out.cell.rank < 3:
+    stol_scale = 1.0
+    if not bool(periodic.all()):
         from graphatoms.geometry._neighbors_builtin import (
-            _orthogonal_periodic_cell,
+            _ensure_orthogonal_pbc_cell,
         )
 
-        ortho = _orthogonal_periodic_cell(cell_arr, periodic)
         pos = np.asarray(out.positions, dtype=float)
-        for axis in range(3):
-            if not periodic[axis]:
-                unit = ortho[axis] / max(
-                    float(np.linalg.norm(ortho[axis])), 1e-12
-                )
-                proj = pos @ unit if len(pos) else np.zeros(1)
-                span = float(proj.max() - proj.min()) if len(pos) else 0.0
-                ortho[axis] = unit * max(span + 20.0, 20.0)
+        ortho, shift = _ensure_orthogonal_pbc_cell(
+            cell_arr,
+            periodic,
+            pos,
+            min_vacuum=20.0,
+            shift_to_box=True,
+        )
+        if np.any(shift != 0.0):
+            out.positions = pos + shift
         out.set_cell(ortho, scale_atoms=False)
+        if len(pos) > 0:
+            ratio = 1.0
+            for axis in range(3):
+                if not periodic[axis]:
+                    vec = ortho[axis]
+                    length = float(np.linalg.norm(vec))
+                    unit = vec / max(length, 1e-12)
+                    proj = pos @ unit
+                    phys_span = max(float(proj.max() - proj.min()), 3.0)
+                    ratio *= min(1.0, phys_span / max(length, 1e-12))
+            stol_scale = float(ratio ** (1.0 / 3.0))
     out.pbc = True
-    return out
+    return out, stol_scale
 
 
 def ase_equivalent(
@@ -112,7 +130,7 @@ def ase_equivalent(
     x, y = as_atoms(a), as_atoms(b)
     if not _same_composition(x, y):
         return False
-    px, py = _full_pbc(x), _full_pbc(y)
+    (px, _), (py, _) = _full_pbc(x), _full_pbc(y)
     if len(px) == 0:
         return True
     check = SymmetryEquivalenceCheck(
@@ -157,14 +175,15 @@ def pymatgen_equivalent(
     if not _same_composition(x, y):
         return False
     if x.pbc.any():
-        px, py = _full_pbc(x), _full_pbc(y)
+        (px, scale_x), (py, scale_y) = _full_pbc(x), _full_pbc(y)
         if len(px) == 0:
             return True
         from pymatgen.analysis.structure_matcher import StructureMatcher
 
+        eff_stol = float(stol) * min(scale_x, scale_y)
         matcher = StructureMatcher(
             ltol=ltol,
-            stol=stol,
+            stol=eff_stol,
             angle_tol=angle_tol,
             primitive_cell=primitive_cell,
             scale=scale,
@@ -179,9 +198,39 @@ def pymatgen_equivalent(
     if len(x) == 0:
         return True
     from pymatgen.analysis.molecule_matcher import HungarianOrderMatcher
+    from pymatgen.core import Molecule
 
-    matcher = HungarianOrderMatcher(
-        AseAtomsAdaptor.get_molecule(x)  # type: ignore
+    # Construct Molecule directly with charge_spin_check=False so neutral
+    # odd-electron radicals/clusters (OH, NO, CH3, Cu3, ...) do not crash on
+    # default (charge=0, spin_multiplicity=1) validation.
+    mol_x = Molecule(
+        x.get_chemical_symbols(),
+        np.asarray(x.positions, dtype=float),
+        charge_spin_check=False,
     )
-    *_, rmsd = matcher.fit(AseAtomsAdaptor.get_molecule(y))  # type: ignore
-    return bool(rmsd <= rmsd_tol)
+    mol_y = Molecule(
+        y.get_chemical_symbols(),
+        np.asarray(y.positions, dtype=float),
+        charge_spin_check=False,
+    )
+    matcher = HungarianOrderMatcher(mol_x)
+    *_, rmsd = matcher.fit(mol_y)
+    if rmsd <= rmsd_tol:
+        return True
+    # HungarianOrderMatcher aligns principal inertia axes, which are not unique
+    # for symmetric-top molecules (e.g. NH3, PH3, Cu3H) and can miss valid
+    # rigid rotations. Verify with exact isometric matching (ITLEE) as fallback.
+    if rmsd_tol > 0.0:
+        from graphatoms.geometry.itlee import itlee_equiv
+
+        res = itlee_equiv(
+            np.asarray(x.positions, dtype=float),
+            np.asarray(y.positions, dtype=float),
+            delta=float(rmsd_tol) * float(np.sqrt(len(x))) + 1e-12,
+            ref_colors=np.asarray(x.numbers, dtype=np.int64),
+            cur_colors=np.asarray(y.numbers, dtype=np.int64),
+            allow_reflection=False,
+        )
+        if res is not None and res.rmsd <= rmsd_tol + 1e-12:
+            return True
+    return False

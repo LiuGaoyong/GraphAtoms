@@ -15,7 +15,7 @@ from typing import TYPE_CHECKING, Any, Self
 
 import numpy as np
 
-from graphatoms._arrayff import get_arrayff_neighbors
+from graphatoms.utils._arrayff import get_arrayff_neighbors
 from graphatoms.geometry._neighbors_builtin import _normalize_cell_pbc
 
 if TYPE_CHECKING:
@@ -180,6 +180,8 @@ class SpatialNeighborIndex:
         self.cell = cell_arr
         self.pbc = periodic
         self.cutoff = float(cutoff)
+        if np.isnan(self.cutoff) or self.cutoff < 0.0:
+            raise ValueError(f"cutoff must be non-negative; got {cutoff}.")
         tree_cls = _resolve_mic_attr("MICKDTree")
         self._tree: MICKDTree = tree_cls(
             pos, cell=cell_arr, pbc=periodic, cutoff=cutoff
@@ -269,6 +271,18 @@ class SpatialNeighborIndex:
             raise ValueError(
                 f"query_numbers length {len(q_num)} != "
                 f"query_positions length {len(q_pos)}."
+            )
+        if int(q_num.min()) < 0 or int(q_num.max()) >= len(cov_r):
+            raise ValueError(
+                f"query_numbers must lie in [0, {len(cov_r) - 1}], "
+                f"got [{int(q_num.min())}, {int(q_num.max())}]."
+            )
+        if int(self._numbers.min()) < 0 or int(self._numbers.max()) >= len(
+            cov_r
+        ):
+            raise ValueError(
+                f"indexed numbers must lie in [0, {len(cov_r) - 1}], "
+                f"got [{int(self._numbers.min())}, {int(self._numbers.max())}]."
             )
         q_rad = cov_r[q_num]
         max_r = float(np.max(q_rad) + np.max(cov_r[self._numbers])) * float(

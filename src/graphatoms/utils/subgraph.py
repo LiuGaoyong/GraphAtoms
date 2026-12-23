@@ -94,7 +94,18 @@ def map_index(
     # 4. Map src indices (values > table_max stay -1).
     out = assoc[src]
 
-    # 5. Handle inclusive flag and mask
+    # 5. Handle inclusive flag and mask. Avoid silent integer narrowing
+    # overflow when src has a narrow integer dtype (e.g. int8) and mapped
+    # indices exceed its maximum representable value.
+    target_dtype = src.dtype
+    try:
+        info = xp.iinfo(src.dtype)
+        idx_len = index.shape[0]
+        if idx_len is not None and int(idx_len) > int(info.max):
+            target_dtype = xp.int64
+    except (ValueError, TypeError):
+        pass
+
     if inclusive:
         if xp.any(out == -1):
             raise ValueError(
@@ -102,9 +113,9 @@ def map_index(
                 "a corresponding entry in 'index'. Set `inclusive=False` "
                 "to ignore these entries."
             )
-        return xp.astype(out, src.dtype), None
+        return xp.astype(out, target_dtype), None
     mask = out != -1
-    return xp.astype(out[mask], src.dtype), mask
+    return xp.astype(out[mask], target_dtype), mask
 
 
 def subgraph(
@@ -174,7 +185,12 @@ def subgraph(
         )
 
     if isinstance(subset, list | tuple):
-        subset = xp.asarray(subset, dtype=xp.int64)
+        if len(subset) > 0 and all(
+            isinstance(x, bool) or type(x).__name__ == "bool_" for x in subset
+        ):
+            subset = xp.asarray(subset, dtype=xp.bool)
+        else:
+            subset = xp.asarray(subset, dtype=xp.int64)
 
     if n_edges == 0:
         empty_attr = edge_attr[:0] if edge_attr is not None else None

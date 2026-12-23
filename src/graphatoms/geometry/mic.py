@@ -36,6 +36,12 @@ def pbc2pbc(pbc: bool, np: ArrayNamespace) -> Array:
     return np.full(3, fill_value=bool(pbc))
 
 
+def _is_bool_scalar(value: object) -> bool:
+    import numpy as _np
+
+    return isinstance(value, (bool, _np.bool_))
+
+
 def _orthogonalize_cell_array(cell: Array, pbc: Array) -> Array:
     """Orthogonalize non-periodic axes for mixed-PBC array-API calls."""
     xp: ArrayNamespace = get_namespace(cell)
@@ -59,12 +65,16 @@ def translate_pretty(fractional: Array, pbc: Array) -> Array:
         return fractional
 
     frac_T = fractional.T
-    indices = np.argsort(frac_T, axis=1)  # (3, N)
-    sp = np.take_along_axis(frac_T, indices, axis=1)  # (3, N)
+    wrapped_T = frac_T % 1.0
+    indices = np.argsort(wrapped_T, axis=1)  # (3, N)
+    sp = np.take_along_axis(wrapped_T, indices, axis=1)  # (3, N)
     rolled = np.concat([sp[:, -1:], sp[:, :-1]], axis=1)  # (3, N)
-    widths = (rolled - sp) % 1.0  # (3, N)
-    min_idx = np.argmin(widths, axis=1)  # (3,)
-    shifts = sp[np.arange(3), min_idx]  # (3,)
+    # Use the largest cyclic gap rather than argmin of (rolled - sp) % 1.0:
+    # duplicate fractional coordinates produce a 0 gap, which (rolled - sp) % 1
+    # mistakenly turns into width 0 and picks as the origin.
+    gaps = (sp - rolled) % 1.0  # (3, N)
+    max_idx = np.argmax(gaps, axis=1)  # (3,)
+    shifts = sp[np.arange(3), max_idx]  # (3,)
     new_frac_T = (frac_T - shifts[:, np.newaxis]) % 1.0  # (3, N)
     return np.where(pbc[:, np.newaxis], new_frac_T, frac_T).T
 
@@ -89,8 +99,10 @@ def wrap_positions(
     if not hasattr(center, "__len__"):
         center = (center,) * 3  # type: ignore
     center = np.asarray(center)  # type: ignore
-    if isinstance(pbc, bool):
-        pbc = pbc2pbc(pbc, np)  # type: ignore
+    if _is_bool_scalar(pbc):
+        pbc = pbc2pbc(bool(pbc), np)  # type: ignore
+    if not bool(np.any(pbc)):
+        return np.asarray(positions, copy=True)
     cell = _orthogonalize_cell_array(complete_cell, pbc)  # type: ignore[arg-type]
     shift = np.asarray(center) - 0.5 - eps
 
@@ -150,10 +162,18 @@ def general_find_mic(
     """
     np: ArrayNamespace = get_namespace(minkowski_rcell, v)
     linalg = _get_linalg(np)
-    if isinstance(pbc, bool):
-        pbc = pbc2pbc(pbc, np)
+    if _is_bool_scalar(pbc):
+        pbc = pbc2pbc(bool(pbc), np)
+    if not bool(np.any(pbc)):
+        vmin = np.asarray(v, copy=True)
+        vlen = linalg.vector_norm(vmin, axis=1, ord=2)
+        return vmin, vlen
     rcell = _orthogonalize_cell_array(minkowski_rcell, pbc)  # type: ignore[arg-type]
-    positions = wrap_positions(v, rcell, pbc=pbc, eps=0)
+    # Center periodic fractional coordinates into [-0.5, 0.5) so searching
+    # {-1, 0, 1}^d covers [-1.5, 1.5)^d symmetrically (required for 3D
+    # Minkowski-reduced triclinic cells where [0, 1)^3 + {-1, 0, 1}^3 misses
+    # shifts such as (-2, 0, 0)).
+    positions = wrap_positions(v, rcell, pbc=pbc, center=(0.0, 0.0, 0.0), eps=0)
     npos = int(v.shape[0])  # type: ignore
 
     # Define ranges [-1, 0, 1] for periodic directions and [0] for aperiodic
@@ -195,8 +215,8 @@ def find_mic(
         raise ValueError(f"Invalid vector shape: {v.shape}.")
 
     cell = minkowski_rcell
-    if isinstance(pbc, bool):
-        pbc = pbc2pbc(pbc, np)  # type: ignore
+    if _is_bool_scalar(pbc):
+        pbc = pbc2pbc(bool(pbc), np)  # type: ignore
     pbc = np.any(cell, axis=1) & pbc
     dim = int(np.sum(pbc))
     vmin, vlen = None, None

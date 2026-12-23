@@ -142,6 +142,10 @@ def _bond_pairs_raw(
             f"plus_factor ({plus_factor!r}) and multiply_factor "
             f"({multiply_factor!r}) must be finite numbers."
         )
+    if multiply_factor < 0.0:
+        raise ValueError(
+            f"multiply_factor must be non-negative, got {multiply_factor!r}."
+        )
     cfg_overrides = (
         None if cfg is None else cfg.get("pair_overrides")  # type: ignore[arg-type]
     )
@@ -233,27 +237,26 @@ bond_pairs_raw = _bond_pairs_raw
 def _prepare_pymatgen_periodic_atoms(
     atoms: Atoms, *, force_3d_pbc: bool
 ) -> Atoms:
-    """Complete missing non-periodic cell axes with generous vacuum."""
+    """Orthogonalize and pad non-periodic axes with generous vacuum."""
     work = atoms.copy()
     cell_arr = np.asarray(work.cell.array, dtype=float)
     periodic = np.asarray(work.pbc, dtype=bool).reshape(3) & cell_arr.any(
         axis=1
     )
-    if work.cell.rank < 3:
+    if not bool(periodic.all()):
         from graphatoms.geometry._neighbors_builtin import (
-            _orthogonal_periodic_cell,
+            _ensure_orthogonal_pbc_cell,
         )
 
-        ortho = _orthogonal_periodic_cell(cell_arr, periodic)
-        pos = np.asarray(work.positions, dtype=float)
-        for axis in range(3):
-            if not periodic[axis]:
-                unit = ortho[axis] / max(
-                    float(np.linalg.norm(ortho[axis])), 1e-12
-                )
-                proj = pos @ unit if len(pos) else np.zeros(1)
-                span = float(proj.max() - proj.min()) if len(pos) else 0.0
-                ortho[axis] = unit * max(span + 20.0, 20.0)
+        ortho, shift = _ensure_orthogonal_pbc_cell(
+            cell_arr,
+            periodic,
+            work.positions,
+            min_vacuum=20.0,
+            shift_to_box=True,
+        )
+        if np.any(shift != 0.0):
+            work.positions = np.asarray(work.positions, dtype=float) + shift
         work.set_cell(ortho, scale_atoms=False)
     if force_3d_pbc:
         work.pbc = True

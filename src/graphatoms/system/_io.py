@@ -16,7 +16,7 @@ from graphatoms.system._tags import (
     AtomTag,
     _build_symmetric_csr,
 )
-from graphatoms.system.atoms import Box, Energetics, Matter, Structure
+from graphatoms.system.atoms import Box, Matter, Structure
 from graphatoms.system.bonds import _iter_edges
 
 if TYPE_CHECKING:
@@ -43,6 +43,8 @@ def _sysgraph_from_dict[SysT: "SysGraph"](
             "when parse_atoms_is_outer_or_not is True"
         )
     merged: dict[str, Any] = {**data, **kwargs}
+    if isinstance(merged.get("pbc"), (bool, np.bool_)):
+        merged["pbc"] = np.full(3, bool(merged["pbc"]), dtype=bool)
     # Fast single-validation path for raw bond inference.
     if (
         merged.get("pair") is None
@@ -66,11 +68,12 @@ def _sysgraph_from_dict[SysT: "SysGraph"](
                 if raw_cell is None
                 else np.asarray(raw_cell, dtype=float)
             )
-            pbc_arr = (
-                np.zeros(3, dtype=bool)
-                if raw_pbc is None
-                else np.asarray(raw_pbc, dtype=bool).reshape(3)
-            )
+            if raw_pbc is None:
+                pbc_arr = np.zeros(3, dtype=bool)
+            elif isinstance(raw_pbc, (bool, np.bool_)):
+                pbc_arr = np.full(3, bool(raw_pbc), dtype=bool)
+            else:
+                pbc_arr = np.asarray(raw_pbc, dtype=bool).reshape(3)
             if cell_arr.shape == (3, 3):
                 if parse_bond_distance:
                     pair_arr, dist_arr = _bond_pairs_raw(
@@ -149,7 +152,14 @@ def _sysgraph_from_dict[SysT: "SysGraph"](
     else:
         pair = obj.P
     if len(dct) != ndata:
-        obj = cls.model_validate({**dct, **kwargs})
+        # Preserve newly parsed bond attributes (pair/order) even if kwargs
+        # explicitly passed pair=None.
+        clean_kw = {
+            k: v
+            for k, v in kwargs.items()
+            if not (v is None and k in dct and dct[k] is not None)
+        }
+        obj = cls.model_validate({**dct, **clean_kw})
     if parse_bond_distance and obj.pair is not None and obj.distance is None:
         obj = obj.model_copy(
             update={"distance": obj.get_bond_distance_from_positions()}
@@ -196,8 +206,21 @@ def _sysgraph_from_ase[SysT: "SysGraph"](
                     fix_mask[idx_fix] = True
         if fix_mask is not None:
             kwargs["is_fix"] = fix_mask
+    dct = Structure._ase2dct(atoms=atoms, **kwargs)
+    # When the caller explicitly passes a new parse_bonds spec (rather than the
+    # default singleton), drop any stale pair/distance/order carried in
+    # atoms.info from an earlier to_ase() so bonds are recomputed for the
+    # current coordinates.
+    if (
+        parse_bonds is not None
+        and parse_bonds is not _DEFAULT_PARSE_BONDS
+        and "pair" not in kwargs
+    ):
+        dct.pop("pair", None)
+        dct.pop("distance", None)
+        dct.pop("order", None)
     return cls.from_dict(
-        Structure._ase2dct(atoms=atoms, **kwargs),
+        dct,
         parse_atoms_is_outer_or_not=parse_atoms_is_outer_or_not,
         parse_bonds=parse_bonds,
         **kwargs,
@@ -213,6 +236,17 @@ def _sysgraph_to_ase(
 ) -> Atoms:
     """Convert a :class:`SysGraph` into an ``ase.Atoms`` instance."""
     drop_bonds = bool(exclude_bond_attributes or exclude_bond_attibutes)
+    # Only exclude is_fix from atoms.info when encoded via FixAtoms constraint;
+    # keep all-False is_fix (nfix == 0, e.g. Cluster) in atoms.info so
+    # Cluster.from_ase(cl.to_ase()) round-trips cleanly.
+    has_fix_constraint = obj.is_fix is not None and obj.nfix != 0
+    excl_fields: set[str] = (
+        {"positions"}
+        | Box.__pydantic_fields__.keys()
+        | Matter.__pydantic_fields__.keys()
+    )
+    if has_fix_constraint:
+        excl_fields.add("is_fix")
     atoms = Atoms(
         numbers=obj.numbers,
         positions=obj.positions,
@@ -223,16 +257,12 @@ def _sysgraph_to_ase(
             exclude_computed_fields=True,
             exclude_bond_attributes=drop_bonds,
             exclude_energetics=exclude_energetics,
-            exclude=(
-                {"positions", "is_fix"}
-                | Box.__pydantic_fields__.keys()
-                | Matter.__pydantic_fields__.keys()
-            ),
+            exclude=excl_fields,
             numpy_ndarray_compatible=True,
             numpy_convert_to_list=False,
         ),
     )
-    if obj.is_fix is not None and obj.nfix != 0:
+    if has_fix_constraint:
         from ase.constraints import FixAtoms
 
         atoms.set_constraint(FixAtoms(mask=obj.is_fix))
@@ -277,7 +307,11 @@ def _sysgraph_from_igraph[SysT: "SysGraph"](
         elif np.issubdtype(arr.dtype, np.floating) and np.all(np.isnan(arr)):
             continue
         attrs[k] = arr
-    dct["pair"] = pair
+    has_pair = graph["_has_pair"] if "_has_pair" in graph.attributes() else True
+    if not has_pair and len(pair) == 0:
+        dct["pair"] = None
+    else:
+        dct["pair"] = pair
     dct.update(attrs)
     return cls.from_dict(dct, **kwargs)
 
@@ -287,6 +321,7 @@ def _sysgraph_to_igraph(obj: SysGraph) -> IGraph:
     from igraph import Graph as IGraph
 
     G = IGraph(n=obj.natoms, edges=_iter_edges(obj.P), directed=False)
+    G["_has_pair"] = obj.pair is not None
     G.vs["numbers"] = np.asarray(obj.numbers)
     for i, k in enumerate("xyz"):
         G.vs[f"positions_{k}"] = obj.positions[:, i]
@@ -300,9 +335,17 @@ def _sysgraph_to_igraph(obj: SysGraph) -> IGraph:
     G.es["target"] = np.asarray(obj.target)
     if obj.distance is not None:
         G.es["distance"] = np.asarray(obj.distance)
-    for k in (
-        Box.__pydantic_fields__.keys() | Energetics.__pydantic_fields__.keys()
-    ):
+    skip_graph_attrs = {
+        "numbers",
+        "positions",
+        "coordination",
+        "pair",
+        "distance",
+        "order",
+    } | set(AtomTag.__pydantic_fields__.keys())
+    for k in type(obj).__pydantic_fields__:
+        if k in skip_graph_attrs:
+            continue
         v = getattr(obj, k)
         if v is not None:
             G[k] = v

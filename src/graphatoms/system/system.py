@@ -57,7 +57,7 @@ class System(SysGraph):
         exclude_adsorbate_atoms: bool = False,
         *,
         active: np.ndarray | None = None,
-        reduce_method: Literal["wl", "bliss"] = "wl",
+        reduce_method: Literal["wl", "bliss"] = "bliss",
         return_orbits: Literal[False] = False,
     ) -> np.ndarray: ...
 
@@ -68,7 +68,7 @@ class System(SysGraph):
         exclude_adsorbate_atoms: bool = False,
         *,
         active: np.ndarray | None = None,
-        reduce_method: Literal["wl", "bliss"] = "wl",
+        reduce_method: Literal["wl", "bliss"] = "bliss",
         return_orbits: Literal[True],
     ) -> tuple[np.ndarray, np.ndarray, list[list[tuple[int, ...]]]]: ...
 
@@ -78,7 +78,7 @@ class System(SysGraph):
         exclude_adsorbate_atoms: bool = False,
         *,
         active: np.ndarray | None = None,
-        reduce_method: Literal["wl", "bliss"] = "wl",
+        reduce_method: Literal["wl", "bliss"] = "bliss",
         return_orbits: bool = False,
     ) -> (
         np.ndarray | tuple[np.ndarray, np.ndarray, list[list[tuple[int, ...]]]]
@@ -92,7 +92,7 @@ class System(SysGraph):
             active: Optional boolean mask restricting candidate atoms
                 (intersected with ``self.is_outer``). Defaults to
                 ``self.is_outer``.
-            reduce_method: ``"wl"`` (default) or ``"bliss"``.
+            reduce_method: ``"bliss"`` (default) or ``"wl"``.
             return_orbits: If True, return
                 ``(unique_masks, orbit_counts, orbit_groups)``.
         """
@@ -124,7 +124,7 @@ class System(SysGraph):
         exclude_adsorbate_atoms: bool = False,
         *,
         active: np.ndarray | None = None,
-        reduce_method: Literal["wl", "bliss"] = "wl",
+        reduce_method: Literal["wl", "bliss"] = "bliss",
         return_orbits: Literal[False] = False,
     ) -> np.ndarray: ...
 
@@ -135,7 +135,7 @@ class System(SysGraph):
         exclude_adsorbate_atoms: bool = False,
         *,
         active: np.ndarray | None = None,
-        reduce_method: Literal["wl", "bliss"] = "wl",
+        reduce_method: Literal["wl", "bliss"] = "bliss",
         return_orbits: Literal[True],
     ) -> tuple[np.ndarray, np.ndarray, list[list[tuple[int, ...]]]]: ...
 
@@ -145,7 +145,7 @@ class System(SysGraph):
         exclude_adsorbate_atoms: bool = False,
         *,
         active: np.ndarray | None = None,
-        reduce_method: Literal["wl", "bliss"] = "wl",
+        reduce_method: Literal["wl", "bliss"] = "bliss",
         return_orbits: bool = False,
     ) -> (
         np.ndarray | tuple[np.ndarray, np.ndarray, list[list[tuple[int, ...]]]]
@@ -182,7 +182,7 @@ class System(SysGraph):
         surface_only: bool = True,
         active: np.ndarray | None = None,
         exclude_adsorbate_atoms: bool = False,
-        reduce_method: Literal["wl", "bliss"] = "wl",
+        reduce_method: Literal["wl", "bliss"] = "bliss",
         return_orbits: Literal[False] = False,
     ) -> dict[int, np.ndarray]: ...
 
@@ -194,7 +194,7 @@ class System(SysGraph):
         surface_only: bool = True,
         active: np.ndarray | None = None,
         exclude_adsorbate_atoms: bool = False,
-        reduce_method: Literal["wl", "bliss"] = "wl",
+        reduce_method: Literal["wl", "bliss"] = "bliss",
         return_orbits: Literal[True],
     ) -> tuple[
         dict[int, np.ndarray],
@@ -209,7 +209,7 @@ class System(SysGraph):
         surface_only: bool = True,
         active: np.ndarray | None = None,
         exclude_adsorbate_atoms: bool = False,
-        reduce_method: Literal["wl", "bliss"] = "wl",
+        reduce_method: Literal["wl", "bliss"] = "bliss",
         return_orbits: bool = False,
     ) -> (
         dict[int, np.ndarray]

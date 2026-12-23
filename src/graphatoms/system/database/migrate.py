@@ -62,7 +62,12 @@ def migrate_keys(
         raise ValueError("src and dst must be different paths.")
     if dst_path.exists():
         raise FileExistsError(f"{dst_path} already exists.")
-    old = get_db(format=format, path=src_path, append=True)
+    old = get_db(
+        format=format,
+        path=src_path,
+        append=True,
+        read_only=(format.lower() == "sqlite"),
+    )
     new = get_db(
         format=format,
         path=dst_path,
@@ -95,6 +100,12 @@ def migrate_keys(
                 shutil.rmtree(dst_path)
             elif dst_path.exists():
                 dst_path.unlink()
+        # Clean up SQLite WAL/SHM sidecar files left behind on failed migration.
+        for suffix in ("-wal", "-shm"):
+            sidecar = Path(f"{dst_path}{suffix}")
+            with contextlib.suppress(OSError):
+                if sidecar.exists():
+                    sidecar.unlink()
         raise
     finally:
         old.close()

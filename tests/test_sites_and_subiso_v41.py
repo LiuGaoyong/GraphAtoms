@@ -43,11 +43,13 @@ def test_heteronuclear_wl_site_core_no_false_splitting() -> None:
     c1 = s1.get_site_core(max_ncore=2, reduce_method="wl")
     c2 = s2.get_site_core(max_ncore=2, reduce_method="wl")
     assert c1.shape[0] == c2.shape[0]
-    # All Pt-Cu heteronuclear bridges must merge into 1 WL class (never split
-    # into separate Pt-Cu and Cu-Pt classes depending on atom index order).
+    # Equivalent bridges must stay permutation-invariant and match exact BLISS
+    # symmetry classes (4 distinct bridge classes on checkerboard PtCu(111):
+    # Pt-Pt, Cu-Cu, and two symmetry-inequivalent Pt-Cu subsurface bridges).
     b1_wl = s1.get_site_cores(max_ncore=2, reduce_method="wl")[2]
     b2_wl = s2.get_site_cores(max_ncore=2, reduce_method="wl")[2]
-    assert len(b1_wl) == len(b2_wl) == 3  # Pt-Pt, Cu-Cu, Pt-Cu
+    b1_bliss = s1.get_site_cores(max_ncore=2, reduce_method="bliss")[2]
+    assert len(b1_wl) == len(b2_wl) == len(b1_bliss) == 4
 
 
 def test_site_core_active_mask_and_return_orbits() -> None:

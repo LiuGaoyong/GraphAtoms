@@ -1,7 +1,8 @@
 """Domain parallel batch facades with optional ``arrayff.parallel`` support.
 
-Low-level execution primitives live in :mod:`graphatoms._exec` so lower layers
-(``geometry/``, ``system/``, ``system/database/``) never import this facade.
+Low-level execution primitives live in :mod:`graphatoms.parallel._exec` and
+:mod:`graphatoms.parallel._builtin` with zero top-level imports of
+``geometry/`` or ``system/``, so lower layers can import them without cycles.
 """
 
 from __future__ import annotations
@@ -11,13 +12,16 @@ from collections.abc import Iterable, Mapping
 from types import MappingProxyType
 from typing import Any
 
-from graphatoms._exec import (
+from graphatoms.parallel._builtin import (
+    DISTRIBUTED_BACKENDS,
+    _resolve_nworkers,
+)
+from graphatoms.parallel._exec import (
     _normalize_and_validate_backend,
     _run_map,
     _thread_executor,
     parallel_map,
 )
-from graphatoms._parallel_builtin import _resolve_nworkers
 
 __all__ = [
     "canonical_keys",
@@ -160,18 +164,44 @@ def match_many(
     *,
     workers: int | None = 1,
     backend: str = "auto",
+    exec_backend: str = "auto",
     **kwargs: Any,
 ) -> list[Any]:
-    """Match many patterns against one target system."""
+    """Match many patterns against one target system.
+
+    Args:
+        target: Full ``SysGraph`` / ``System`` target.
+        patterns: Iterable of ``Cluster`` / pattern graphs.
+        workers: Number of parallel workers (``None`` / ``0`` / ``-1`` auto).
+        backend: Subgraph-isomorphism backend (``"auto"``, ``"igraph"``,
+            ``"rdkit"``, etc.).
+        exec_backend: Parallel execution backend (``"auto"``, ``"serial"``,
+            ``"thread"``, ``"process"``, ``"joblib"``, or distributed
+            ``"ray"``/``"dask"``/``"dask-mpi"``/``"mpi"`` with ``arrayff``).
+        **kwargs: Additional keyword arguments forwarded to
+            :meth:`SysGraph.get_match_mode`.
+    """
     pats = list(patterns)
-    if not pats:
-        return []
     if backend != "auto":
         kwargs = dict(kwargs)
         kwargs["backend"] = backend
     sub_backend = kwargs.get("backend", "igraph")
+    default_exec = "thread" if sub_backend == "rdkit" else "multiprocessing"
+    resolved_exec, _ = _normalize_and_validate_backend(
+        exec_backend, default_auto=default_exec
+    )
+    if resolved_exec in DISTRIBUTED_BACKENDS:
+        return _run_map(
+            _match_many_shared_worker,
+            pats,
+            workers=workers,
+            backend=resolved_exec,
+            shared_state=(target, kwargs),
+        )
+    if not pats:
+        return []
     n_workers = _resolve_nworkers(workers, len(pats))
-    if n_workers == 1 or len(pats) <= 1:
+    if resolved_exec == "serial" or n_workers == 1 or len(pats) <= 1:
         return [target.get_match_mode(pat, **kwargs) for pat in pats]
     allowed_fast = {
         "backend",
@@ -183,7 +213,8 @@ def match_many(
         "unique_sites",
     }
     if (
-        sub_backend == "rdkit"
+        resolved_exec == "thread"
+        and sub_backend == "rdkit"
         and not kwargs.get("use_itlee", False)
         and not kwargs.get("return_metrics", False)
         and set(kwargs) <= allowed_fast
@@ -191,12 +222,11 @@ def match_many(
         return _match_many_rdkit_threads(
             target, pats, workers=n_workers, **kwargs
         )
-    par_backend = "thread" if sub_backend == "rdkit" else "multiprocessing"
     return _run_map(
         _match_many_shared_worker,
         pats,
         workers=n_workers,
-        backend=par_backend,
+        backend=resolved_exec,
         shared_state=(target, kwargs),
     )
 
@@ -224,16 +254,13 @@ def _match_many_rdkit_threads(
         raise TypeError("match_many expects BondGraph/SysGraph objects.")
 
     algorithm = kwargs.get("algorithm", "auto")
-    if algorithm == "lad":
-        raise ValueError(
-            "algorithm='lad' is only supported by backend='igraph'; "
-            "got backend='rdkit'."
-        )
-    if algorithm not in ("auto", "vf2"):
+    if algorithm not in ("auto", "vf2", "lad"):
         raise ValueError(
             f"Unknown algorithm {algorithm!r}; "
             "expected 'auto', 'lad', or 'vf2'."
         )
+    # Match subgraph_isomorphisms_between / get_match_mode (workers=1):
+    # LAD is igraph-only, so normalize to VF2 for backend='rdkit'.
 
     return_match_target = kwargs.get("return_match_target", False)
     if return_match_target not in (False, True, "sparse"):
@@ -245,7 +272,7 @@ def _match_many_rdkit_threads(
     if target.check_induced_graph():
         raise ValueError("Target must be a non-CN graph (System / SysGraph).")
     for pat in patterns:
-        if not pat.check_induced_graph():
+        if pat.coordination is None:
             raise ValueError("Pattern must be a has-CN graph (Cluster).")
         if pat.natoms > target.natoms:
             raise ValueError(
@@ -306,20 +333,35 @@ def match_targets(
     *,
     workers: int | None = 1,
     backend: str = "auto",
+    exec_backend: str = "auto",
     **kwargs: Any,
 ) -> list[Any]:
-    """Match one pattern against many target systems in parallel."""
+    """Match one pattern against many target systems in parallel.
+
+    Args:
+        targets: Iterable of full ``SysGraph`` / ``System`` targets.
+        pattern: ``Cluster`` / pattern graph to match.
+        workers: Number of parallel workers (``None`` / ``0`` / ``-1`` auto).
+        backend: Subgraph-isomorphism backend (``"auto"``, ``"igraph"``,
+            ``"rdkit"``, etc.).
+        exec_backend: Parallel execution backend (``"auto"``, ``"serial"``,
+            ``"thread"``, ``"process"``, ``"joblib"``, or distributed
+            ``"ray"``/``"dask"``/``"dask-mpi"``/``"mpi"`` with ``arrayff``).
+        **kwargs: Additional keyword arguments forwarded to
+            :meth:`SysGraph.get_match_mode`.
+    """
     tgts = list(targets)
     if backend != "auto":
         kwargs = dict(kwargs)
         kwargs["backend"] = backend
     sub_backend = kwargs.get("backend", "igraph")
-    par_backend = "thread" if sub_backend == "rdkit" else "multiprocessing"
+    default_exec = "thread" if sub_backend == "rdkit" else "multiprocessing"
     return _run_map(
         _match_targets_shared_worker,
         tgts,
         workers=workers,
-        backend=par_backend,
+        backend=exec_backend,
+        default_auto=default_exec,
         shared_state=(pattern, kwargs),
     )
 

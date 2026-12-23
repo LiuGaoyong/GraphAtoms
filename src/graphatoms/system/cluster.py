@@ -177,6 +177,33 @@ class Cluster(SysGraph):
             if as_isolated_cluster:
                 update["cell"] = None
                 update["pbc"] = None
+                # Remove periodic wrap-around bonds that become unphysically
+                # long once periodicity is dropped, and recompute distances.
+                if cluster.pair is not None and cluster.P.size:
+                    p_arr = cluster.P
+                    euclid = np.linalg.norm(
+                        unwrapped[p_arr[:, 0]] - unwrapped[p_arr[:, 1]],
+                        axis=1,
+                    )
+                    if cluster.distance is not None:
+                        old_d = np.asarray(cluster.distance, dtype=float)
+                        keep_b = np.abs(euclid - old_d) <= 0.25
+                    else:
+                        from ase.data import covalent_radii as cov_r
+
+                        r_sum = (
+                            cov_r[cluster.numbers[p_arr[:, 0]]]
+                            + cov_r[cluster.numbers[p_arr[:, 1]]]
+                        )
+                        keep_b = euclid <= 1.5 * r_sum + 0.5
+                    kept_p = p_arr[keep_b]
+                    update["pair"] = kept_p if kept_p.size else None
+                    if cluster.distance is not None:
+                        update["distance"] = (
+                            euclid[keep_b].astype(np.float32)
+                            if kept_p.size
+                            else None
+                        )
             cluster = cluster.model_copy(update=update)
         elif as_isolated_cluster and (
             cluster.cell is not None or cluster.pbc is not None
@@ -257,7 +284,7 @@ class Cluster(SysGraph):
 
         if workers == 1 or len(core_list) <= 1:
             return [_one(c) for c in core_list]
-        from graphatoms._exec import _thread_executor
+        from graphatoms.parallel._exec import _thread_executor
 
         n_workers = None if int(workers) <= 0 else int(workers)
         with _thread_executor(nworkers=n_workers, thread_limit=1) as executor:
@@ -348,7 +375,23 @@ class Cluster(SysGraph):
         neighbor_ids: tuple[np.ndarray, np.ndarray] | None = None,
     ) -> dict:
         """Return a dictionary for the selected induced subgraph."""
-        idxs = cls.get_index(sub_idxs, sys.natoms)
+        sub_arr = np.asarray(sub_idxs)
+        is_bool_mask = sub_arr.dtype == np.bool_
+        if is_bool_mask:
+            idxs = cls.get_index(sub_idxs, sys.natoms)
+            mft_order: np.ndarray | None = None
+        else:
+            raw_idx = sub_arr.astype(int).ravel()
+            if raw_idx.size:
+                raw_norm = np.where(raw_idx < 0, raw_idx + sys.natoms, raw_idx)
+                if int(raw_norm.min()) < 0 or int(raw_norm.max()) >= sys.natoms:
+                    raise IndexError(
+                        f"Selected indices out of bounds for size {sys.natoms}."
+                    )
+                idxs, mft_order = np.unique(raw_norm, return_index=True)
+            else:
+                idxs = np.empty(0, dtype=int)
+                mft_order = np.empty(0, dtype=int)
         n_sel = len(idxs)
         dct: dict[str, Any] = {
             "numbers": np.asarray(sys.numbers)[idxs],
@@ -426,13 +469,22 @@ class Cluster(SysGraph):
                     dct["distance"] = np.asarray(sys.distance)[keep]
 
         if movefixtag is not None:
-            if len(movefixtag) != n_sel:
+            mft = np.asarray(movefixtag).ravel()
+            if mft_order is not None:
+                if len(mft) == len(sub_arr.ravel()):
+                    mft = mft[mft_order]
+                elif len(mft) != n_sel:
+                    raise ValueError(
+                        f"Invalid movefixtag: got {len(mft)} values for "
+                        f"{n_sel} selected atoms."
+                    )
+            if len(mft) != n_sel:
                 raise ValueError(
-                    f"Invalid movefixtag: got {len(movefixtag)} values for "
+                    f"Invalid movefixtag: got {len(mft)} values for "
                     f"{n_sel} selected atoms."
                 )
-            is_core: np.ndarray = movefixtag == 0
-            is_fix: np.ndarray = movefixtag < 0
+            is_core: np.ndarray = mft == 0
+            is_fix: np.ndarray = mft < 0
             if "is_fix" in dct:
                 is_fix = np.logical_or(is_fix, dct["is_fix"])
             dct.update({"is_core": is_core, "is_fix": is_fix})

@@ -221,7 +221,7 @@ count_distinct_sites = count_match_sites
 
 
 def matchmode2nmatch(matchmode: np.ndarray) -> int:
-    """Return legacy per-column match count (prefer ``count_match_sites``)."""
+    """Return the number of distinct matched sites."""
     if matchmode.ndim != 2:
         raise ValueError("matchmode must be 2D.")
     if _is_dense_target_layout(matchmode):
@@ -233,9 +233,4 @@ def matchmode2nmatch(matchmode: np.ndarray) -> int:
         )
     if matchmode.size == 0:
         return 0
-    s = np.sort(matchmode, axis=1)
-    s = np.sort(s, axis=0)
-    eq = s[1:] == s[:-1]
-    if np.issubdtype(s.dtype, np.floating):
-        eq |= np.isnan(s[1:]) & np.isnan(s[:-1])
-    return int((1 + (~eq).sum(axis=0)).max())
+    return count_match_sites(matchmode)

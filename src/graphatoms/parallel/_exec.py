@@ -1,9 +1,9 @@
 """Low-level parallel execution primitives (Layer 0, zero domain imports).
 
-This module deliberately imports only :mod:`graphatoms._arrayff` and
-:mod:`graphatoms._parallel_builtin` so that lower layers (``geometry/``,
+This module deliberately imports only :mod:`graphatoms.utils._arrayff` and
+:mod:`graphatoms.parallel._builtin` so that lower layers (``geometry/``,
 ``system/``, ``system/database/``) can execute parallel maps and thread pools
-without creating circular imports with :mod:`graphatoms.parallel`.
+without creating circular imports with domain code.
 """
 
 from __future__ import annotations
@@ -11,15 +11,18 @@ from __future__ import annotations
 from collections.abc import Callable, Iterable
 from typing import Any
 
-from graphatoms._arrayff import get_arrayff_parallel
-from graphatoms._parallel_builtin import (
+from graphatoms.parallel._builtin import (
     ALL_KNOWN_BACKENDS,
     BUILTIN_BACKENDS,
+    DISTRIBUTED_BACKENDS,
     BuiltInThreadExecutor,
     _resolve_nworkers,
+    _validate_chunksize,
+    _validate_workers,
     builtin_parallel_map,
     normalize_backend as _builtin_normalize_backend,
 )
+from graphatoms.utils._arrayff import get_arrayff_parallel
 
 __all__ = [
     "_dispatch_parallel_map",
@@ -38,7 +41,7 @@ class _NullStateFactoryAdapter:
     ``arrayff.parallel.parallel_map`` skips ``state_factory`` when
     ``shared_state is None``. Passing :data:`_NULL_STATE_SENTINEL` with this
     adapter preserves exact ``state_factory(None)`` semantics across both
-    ``arrayff.parallel`` and :mod:`graphatoms._parallel_builtin`.
+    ``arrayff.parallel`` and :mod:`graphatoms.parallel._builtin`.
     """
 
     def __init__(self, factory: Callable[[Any], Any]) -> None:
@@ -71,11 +74,14 @@ def _normalize_and_validate_backend(
     default_auto: str,
 ) -> tuple[str, Any | None]:
     """Normalize backend aliases identically with or without ``arrayff``."""
+    if not isinstance(backend, str):
+        raise TypeError(f"backend must be a str, got {type(backend).__name__}.")
+    normalized = backend.strip().lower()
     aff_par = get_arrayff_parallel()
     canonical = (
         default_auto
-        if backend == "auto"
-        else _builtin_normalize_backend(backend)
+        if normalized == "auto"
+        else _builtin_normalize_backend(normalized)
     )
     if aff_par is not None:
         resolved = aff_par.normalize_backend(canonical)
@@ -107,7 +113,14 @@ def _dispatch_parallel_map[T, R](
 ) -> list[R]:
     """Dispatch to ``arrayff.parallel.parallel_map`` or built-in fallback."""
     canonical = _builtin_normalize_backend(backend)
-    n_workers = _resolve_nworkers(workers)
+    _validate_workers(workers)
+    valid_chunk = _validate_chunksize(chunksize)
+    is_distributed = canonical in DISTRIBUTED_BACKENDS
+    # Preserve workers=None/0/-1 for distributed backends so cluster size is
+    # not artificially clamped to the driver node's local CPU count.
+    eff_workers: int | None = (
+        workers if is_distributed else _resolve_nworkers(workers)
+    )
     aff_par = get_arrayff_parallel()
     if aff_par is not None:
         aff_backend = aff_par.normalize_backend(canonical)
@@ -120,10 +133,10 @@ def _dispatch_parallel_map[T, R](
             fn,
             items,
             backend=aff_backend,
-            workers=n_workers,
+            workers=eff_workers,
             shared_state=eff_state,
             state_factory=eff_factory,
-            chunksize=chunksize,
+            chunksize=valid_chunk,
             worker_threads=worker_threads,
             mp_context=mp_context,
         )
@@ -131,10 +144,10 @@ def _dispatch_parallel_map[T, R](
         fn,
         items,
         backend=canonical,
-        workers=n_workers,
+        workers=eff_workers,
         shared_state=shared_state,
         state_factory=state_factory,
-        chunksize=chunksize,
+        chunksize=valid_chunk,
         worker_threads=worker_threads,
         mp_context=mp_context,
     )
@@ -161,23 +174,41 @@ def _run_map[T, R](
             "'arrayff>=0.4.0'; install with "
             "`pip install 'graphatoms[arrayff]'`."
         )
+    _validate_workers(workers)
+    valid_chunk = _validate_chunksize(chunksize)
     seq = list(items)
-    n_workers = _resolve_nworkers(workers)
-    # Never short-circuit collective MPI execution: worker ranks must still
-    # participate in SPMD broadcast/barrier even when their local slice is
-    # empty or length <= 1.
-    if resolved != "mpi":
-        if not seq:
+    is_distributed = resolved in DISTRIBUTED_BACKENDS
+
+    # Never short-circuit collective MPI execution (even on empty slices),
+    # and never silently downgrade explicit distributed backends (ray/dask/
+    # dask-mpi/mpi) to local serial when workers=1 or len(seq) <= 1.
+    if is_distributed:
+        if resolved != "mpi" and not seq:
             return []
-        if resolved == "serial" or n_workers == 1 or len(seq) <= 1:
-            if shared_state is None and state_factory is None:
-                return [fn(item) for item in seq]
-            state = (
-                state_factory(shared_state)
-                if state_factory is not None
-                else shared_state
-            )
-            return [fn(item, state) for item in seq]
+        return _dispatch_parallel_map(
+            fn,
+            seq,
+            backend=resolved,
+            workers=workers,
+            shared_state=shared_state,
+            state_factory=state_factory,
+            chunksize=valid_chunk,
+            worker_threads=1,
+            mp_context="spawn",
+        )
+
+    if not seq:
+        return []
+    n_workers = _resolve_nworkers(workers)
+    if resolved == "serial" or n_workers == 1 or len(seq) <= 1:
+        if shared_state is None and state_factory is None:
+            return [fn(item) for item in seq]
+        state = (
+            state_factory(shared_state)
+            if state_factory is not None
+            else shared_state
+        )
+        return [fn(item, state) for item in seq]
     return _dispatch_parallel_map(
         fn,
         seq,
@@ -185,7 +216,7 @@ def _run_map[T, R](
         workers=n_workers,
         shared_state=shared_state,
         state_factory=state_factory,
-        chunksize=chunksize,
+        chunksize=valid_chunk,
         worker_threads=1,
         mp_context="spawn",
     )

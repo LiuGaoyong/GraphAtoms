@@ -1,7 +1,6 @@
 """The database class based on a folder of ``.npz`` files."""
 
 import contextlib
-import os
 import threading
 from collections.abc import Iterable, Iterator, Mapping
 from pathlib import Path
@@ -112,14 +111,23 @@ class DirDB(DatabaseABC):
         with self.__lock:
             self.__key_paths.clear()
             for p in self.__path.rglob("*.npz"):
-                # Skip hidden or in-flight atomic_write temp files.
-                if p.name.startswith(".") or ".tmp." in p.name:
+                # Skip hidden / in-flight atomic_write temp files
+                # ('.name.tmp.*') and ignore legacy filenames that fail key
+                # safety checks so iter(db) never yields unreadable keys.
+                if p.name.startswith(".") or not _is_safe_key(p.stem):
                     continue
-                self.__key_paths[p.stem] = p
+                prev = self.__key_paths.get(p.stem)
+                if prev is None:
+                    self.__key_paths[p.stem] = p
+                else:
+                    # Prefer the most recently modified copy if a crash left
+                    # both a legacy flat file and a sharded file on disk.
+                    with contextlib.suppress(OSError):
+                        if p.stat().st_mtime_ns >= prev.stat().st_mtime_ns:
+                            self.__key_paths[p.stem] = p
 
-    def _target_path(self, key: str) -> Path:
-        self._validate_key(key)
-        if self.__shard_depth == 0:
+    def _path_for_depth(self, key: str, depth: int) -> Path:
+        if depth == 0:
             target = self.__path / f"{key}.npz"
         else:
             # Prefer the hex canonical digest part after the first '-' for even
@@ -127,7 +135,7 @@ class DirDB(DatabaseABC):
             _, _, rest = key.partition("-")
             seed = rest if len(rest) >= 4 else key
             b0 = _shard_bucket(seed[:2])
-            if self.__shard_depth == 1:
+            if depth == 1:
                 target = self.__path / b0 / f"{key}.npz"
             else:
                 b1 = _shard_bucket(seed[2:4])
@@ -139,6 +147,10 @@ class DirDB(DatabaseABC):
             )
         return target
 
+    def _target_path(self, key: str) -> Path:
+        self._validate_key(key)
+        return self._path_for_depth(key, self.__shard_depth)
+
     def _resolve_path(self, key: str) -> Path | None:
         if not _is_safe_key(key):
             return None
@@ -149,9 +161,23 @@ class DirDB(DatabaseABC):
                 return p
             with self.__lock:
                 self.__key_paths.pop(key, None)
-        # Fallback probe in case another process added the record.
-        for cand in (self._target_path(key), self.__path / f"{key}.npz"):
+        # Fallback probe across all shard depths (0, 1, 2) in case another
+        # process wrote the record using a different shard_depth.
+        depths = (
+            self.__shard_depth,
+            *(d for d in (1, 0, 2) if d != self.__shard_depth),
+        )
+        for d in depths:
+            cand = self._path_for_depth(key, d)
             if cand.exists():
+                # Guard against case-insensitive filesystems returning a
+                # differently-cased sibling file for `cand.exists()`.
+                try:
+                    actual_name = cand.resolve().name
+                except OSError:
+                    actual_name = cand.name
+                if actual_name != cand.name:
+                    continue
                 with self.__lock:
                     self.__key_paths[key] = cand
                 return cand
@@ -197,10 +223,11 @@ class DirDB(DatabaseABC):
             return {}
         if workers == 1 or len(key_list) <= 4:
             return {k: self.get_graph(k, cls=cls) for k in key_list}
-        from graphatoms._exec import _dispatch_parallel_map
+        from graphatoms.parallel._exec import _dispatch_parallel_map
+        from graphatoms.parallel._builtin import _detect_available_cpus
 
         n_workers = (
-            min(32, (os.cpu_count() or 1) * 2)
+            min(32, _detect_available_cpus() * 2)
             if int(workers) <= 0
             else int(workers)
         )
@@ -251,9 +278,10 @@ class DirDB(DatabaseABC):
             keys = sorted(self.__key_paths)
         if len(keys) <= 8:
             return {key: self[key] for key in keys}
-        from graphatoms._exec import _dispatch_parallel_map
+        from graphatoms.parallel._exec import _dispatch_parallel_map
+        from graphatoms.parallel._builtin import _detect_available_cpus
 
-        n_workers = min(32, (os.cpu_count() or 1) * 2)
+        n_workers = min(32, _detect_available_cpus() * 2)
         vals = _dispatch_parallel_map(
             self.__getitem__,
             keys,
@@ -269,12 +297,25 @@ class DirDB(DatabaseABC):
         target.parent.mkdir(parents=True, exist_ok=True)
         with self.__lock:
             old_path = self.__key_paths.get(key)
+            # Detect case-insensitive filesystem collisions with a distinct key.
+            if target.exists():
+                try:
+                    actual_name = target.resolve().name
+                except OSError:
+                    actual_name = target.name
+                if actual_name != target.name:
+                    raise ValueError(
+                        f"Key {key!r} collides case-insensitively with "
+                        f"existing file {actual_name!r}."
+                    )
         value.write_npz(target)
+        # Update in-memory index BEFORE deleting any superseded legacy flat
+        # path so concurrent readers never observe a FileNotFoundError window.
+        with self.__lock:
+            self.__key_paths[key] = target
         if old_path is not None and old_path != target:
             with contextlib.suppress(FileNotFoundError):
                 old_path.unlink()
-        with self.__lock:
-            self.__key_paths[key] = target
 
     @override
     def _save_many(
@@ -286,9 +327,12 @@ class DirDB(DatabaseABC):
             for key, value in items:
                 self._save(key, value)
             return
-        from graphatoms._exec import _dispatch_parallel_map
+        from graphatoms.parallel._exec import _dispatch_parallel_map
+        from graphatoms.parallel._builtin import _detect_available_cpus
 
-        n_workers = os.cpu_count() or 1 if int(workers) <= 0 else int(workers)
+        n_workers = (
+            _detect_available_cpus() if int(workers) <= 0 else int(workers)
+        )
         _dispatch_parallel_map(
             lambda kv: self._save(kv[0], kv[1]),
             items,

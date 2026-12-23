@@ -71,6 +71,259 @@ def _get_subisomorphisms(
 _ITLEE_MATCH_CHUNK = 4096
 
 
+def _bond_forest(
+    pattern: BondGraph,
+) -> tuple[list[tuple[int, int]], list[list[int]]]:
+    """Return ``(within_component_tree_edges, components)`` for ``pattern``."""
+    g = pattern.get_igraph()
+    seen = np.zeros(pattern.natoms, dtype=bool)
+    edges: list[tuple[int, int]] = []
+    components: list[list[int]] = []
+    for root in range(pattern.natoms):
+        if seen[root]:
+            continue
+        vids, _, parents = g.bfs(root)
+        comp: list[int] = []
+        for v in vids:
+            vi = int(v)
+            seen[vi] = True
+            comp.append(vi)
+            if vi != root:
+                p = int(parents[vi])
+                if p >= 0 and p != vi:
+                    edges.append((p, vi))
+        components.append(comp)
+    return edges, components
+
+
+def _unwrap_row_boundary_aware(
+    raw_row: np.ndarray,
+    ref_positions: np.ndarray,
+    pattern_adj: list[list[int]],
+    forest_edges: list[tuple[int, int]],
+    components: list[list[int]],
+    cell: np.ndarray,
+    pbc: np.ndarray,
+    tolerance: float,
+    allow_reflection: bool,
+) -> tuple[bool, float]:
+    """Boundary-aware periodic unwrapping for a single candidate match row.
+
+    Resolves two periodic failure modes of naive BFS ``find_mic``:
+    1. Small supercells (e.g. 2x2 slabs) where a bond sits right on a +-0.5
+       Wigner-Seitz face so a 1e-6 A perturbation flips one edge to the wrong
+       periodic image.
+    2. Disconnected patterns (coadsorbates, bond-breaking TS) whose inter-
+       component distance exceeds or straddles ``L / 2``.
+    """
+    import itertools
+
+    from graphatoms.geometry.itlee import itlee_check_rows
+    from graphatoms.geometry.neighbors import displacements_mic
+
+    k = len(raw_row)
+    periodic_axes = [a for a in range(3) if bool(pbc[a])]
+    # Small shift grid {-1, 0, 1}^d for intra-component Wigner-Seitz ties.
+    intra_ranges = [(-1, 0, 1) if bool(pbc[a]) else (0,) for a in range(3)]
+    intra_shifts = (
+        np.asarray(list(itertools.product(*intra_ranges)), dtype=float) @ cell
+    )
+
+    # 1. Unwrap each connected component, choosing periodic images that match
+    #    both the parent bond length and any cycle-closing edges in `pattern`.
+    placed = np.zeros(k, dtype=bool)
+    out = raw_row.copy()
+    comp_map: dict[int, int] = {}
+    for cid, comp in enumerate(components):
+        for v in comp:
+            comp_map[v] = cid
+        placed[comp[0]] = True
+        out[comp[0]] = raw_row[comp[0]]
+
+    # Build quick lookup of forest edges per component in BFS order.
+    ref_dmat = np.linalg.norm(
+        ref_positions[:, None, :] - ref_positions[None, :, :], axis=-1
+    )
+    edge_tol = max(float(tolerance), 0.35)
+
+    for comp in components:
+        c_edges = [
+            (p, c) for p, c in forest_edges if comp_map[c] == comp_map[comp[0]]
+        ]
+        if not c_edges:
+            continue
+        # Collect near-tied candidate images for each tree edge (p -> c).
+        # Start with greedy best image matching all already-placed neighbors.
+        cand_per_step: list[list[np.ndarray]] = []
+        # First compute greedy baseline and check for Wigner-Seitz ties.
+        for p, c in c_edges:
+            base_disp = displacements_mic(
+                (raw_row[c] - out[p])[None, :], cell, pbc
+            )[0]
+            base_pos = out[p] + base_disp
+            d_ref = float(ref_dmat[p, c])
+            imgs = base_pos[None, :] + intra_shifts
+            dists_p = np.linalg.norm(imgs - out[p], axis=1)
+            # Keep images whose parent bond length is close to d_ref.
+            ok = np.abs(dists_p - d_ref) <= edge_tol + 0.15
+            if not np.any(ok):
+                best_i = int(np.argmin(np.abs(dists_p - d_ref)))
+                chosen = [imgs[best_i]]
+            else:
+                ok_idx = np.flatnonzero(ok)
+                # Score by total error to already-placed bonded neighbors.
+                placed_nbrs = [nb for nb in pattern_adj[c] if placed[nb]]
+                scores = []
+                for idx_im in ok_idx:
+                    pos_im = imgs[idx_im]
+                    err = sum(
+                        abs(
+                            float(np.linalg.norm(pos_im - out[nb]))
+                            - float(ref_dmat[c, nb])
+                        )
+                        for nb in placed_nbrs
+                    )
+                    scores.append(
+                        (err, abs(float(dists_p[idx_im]) - d_ref), int(idx_im))
+                    )
+                scores.sort()
+                best_err = scores[0][0]
+                chosen = [
+                    imgs[idx_im]
+                    for err, _, idx_im in scores[:3]
+                    if err <= best_err + edge_tol
+                ]
+            out[c] = chosen[0]
+            placed[c] = True
+            cand_per_step.append(chosen)
+
+        # If a small component had tied images (e.g. 2x2 hollow triangle where
+        # the first child has two valid images before the closing edge is seen),
+        # pick the combination minimizing total intra-component distance error.
+        n_combos = 1
+        for lst in cand_per_step:
+            n_combos *= len(lst)
+        if 1 < n_combos <= 64:
+            # Re-evaluate relative displacements from root using shifts.
+            # Collect per-child shift offsets relative to raw_row[c].
+            c_nodes = comp
+            best_comp_err = float("inf")
+            best_comp_pos: np.ndarray | None = None
+            step_shifts: list[list[np.ndarray]] = []
+            for p, c in c_edges:
+                base_disp = displacements_mic(
+                    (raw_row[c] - raw_row[p])[None, :], cell, pbc
+                )[0]
+                d_ref = float(ref_dmat[p, c])
+                cands_d = base_disp[None, :] + intra_shifts
+                lens = np.linalg.norm(cands_d, axis=1)
+                order_d = np.argsort(np.abs(lens - d_ref))
+                keep_d = [
+                    cands_d[int(ii)]
+                    for ii in order_d[:3]
+                    if abs(float(lens[int(ii)]) - d_ref) <= edge_tol + 0.2
+                ]
+                if not keep_d:
+                    keep_d = [cands_d[int(order_d[0])]]
+                step_shifts.append(keep_d)
+            total_c = 1
+            for s_lst in step_shifts:
+                total_c *= len(s_lst)
+            if total_c <= 64:
+                for combo in itertools.product(*step_shifts):
+                    trial = out.copy()
+                    trial[comp[0]] = raw_row[comp[0]]
+                    for (p, c), dv in zip(c_edges, combo, strict=True):
+                        trial[c] = trial[p] + dv
+                    sub_t = trial[c_nodes]
+                    d_t = np.linalg.norm(
+                        sub_t[:, None, :] - sub_t[None, :, :], axis=-1
+                    )
+                    d_r = ref_dmat[np.ix_(c_nodes, c_nodes)]
+                    err_sum = float(np.sum((d_t - d_r) ** 2))
+                    if err_sum < best_comp_err:
+                        best_comp_err = err_sum
+                        best_comp_pos = sub_t.copy()
+                if best_comp_pos is not None:
+                    out[c_nodes] = best_comp_pos
+
+    # 2. Align disconnected components relative to component 0.
+    if len(components) == 1:
+        valid, rmsd = itlee_check_rows(
+            ref_positions,
+            out[None, :, :],
+            tolerance,
+            allow_reflection=allow_reflection,
+        )
+        return bool(valid[0]), float(rmsd[0])
+
+    c0 = components[0]
+    cent0_cur = out[c0].mean(axis=0)
+    cent0_ref = ref_positions[c0].mean(axis=0)
+    # Determine lattice shift range to reach reference inter-component dist.
+    p_vecs = cell[periodic_axes] if periodic_axes else np.empty((0, 3))
+    min_axis = (
+        float(np.min(np.linalg.norm(p_vecs, axis=1)))
+        if len(p_vecs)
+        else float("inf")
+    )
+    comp_shift_cands: list[list[np.ndarray]] = []
+    for comp in components[1:]:
+        cent_m_cur = out[comp].mean(axis=0)
+        cent_m_ref = ref_positions[comp].mean(axis=0)
+        d_ref_m = float(np.linalg.norm(cent_m_ref - cent0_ref))
+        # Base MIC displacement brings cent_m close to cent0_cur.
+        mic_d = displacements_mic((cent_m_cur - cent0_cur)[None, :], cell, pbc)[
+            0
+        ]
+        base_shift = (cent0_cur + mic_d) - cent_m_cur
+        max_n = (
+            max(1, int(np.ceil((d_ref_m + edge_tol) / max(min_axis, 1e-6))) + 1)
+            if np.isfinite(min_axis)
+            else 0
+        )
+        max_n = min(max_n, 3)
+        ranges_m = [
+            range(-max_n, max_n + 1) if bool(pbc[a]) else (0,) for a in range(3)
+        ]
+        lat_vecs = (
+            np.asarray(list(itertools.product(*ranges_m)), dtype=float) @ cell
+        )
+        trial_cents = (cent0_cur + mic_d)[None, :] + lat_vecs
+        dists_m = np.linalg.norm(trial_cents - cent0_cur, axis=1)
+        order_m = np.argsort(np.abs(dists_m - d_ref_m))
+        cands_m = [
+            base_shift + lat_vecs[int(ii)]
+            for ii in order_m[:6]
+            if abs(float(dists_m[int(ii)]) - d_ref_m) <= edge_tol + 0.5
+        ]
+        if not cands_m:
+            cands_m = [base_shift + lat_vecs[int(order_m[0])]]
+        comp_shift_cands.append(cands_m)
+
+    best_rmsd = float("inf")
+    best_valid = False
+    # Cap total combinations for safety.
+    combos = list(itertools.islice(itertools.product(*comp_shift_cands), 64))
+    trials = np.empty((len(combos), k, 3), dtype=float)
+    for t_idx, combo in enumerate(combos):
+        trials[t_idx] = out
+        for comp, sh in zip(components[1:], combo, strict=True):
+            trials[t_idx, comp] += sh
+    valid_arr, rmsd_arr = itlee_check_rows(
+        ref_positions, trials, tolerance, allow_reflection=allow_reflection
+    )
+    if np.any(valid_arr):
+        ok_rmsds = np.where(valid_arr, rmsd_arr, np.inf)
+        best_i = int(np.argmin(ok_rmsds))
+        best_valid = True
+        best_rmsd = float(rmsd_arr[best_i])
+    else:
+        best_i = int(np.argmin(rmsd_arr))
+        best_rmsd = float(rmsd_arr[best_i])
+    return best_valid, best_rmsd
+
+
 def _filter_matches_by_itlee(
     pattern: "SysGraph",
     target: "SysGraph",
@@ -78,8 +331,14 @@ def _filter_matches_by_itlee(
     tolerance: float,
     *,
     allow_reflection: bool,
+    keep_all: bool = False,
 ) -> list[tuple[np.ndarray, float]]:
-    """Keep graph embeddings whose geometry passes the ITLEE criterion."""
+    """Keep graph embeddings whose geometry passes the ITLEE criterion.
+
+    When ``keep_all=True`` (used for ``verify_exact=False`` with
+    ``return_metrics=True``), computes RMSD metrics for every row without
+    filtering out rows above ``tolerance``.
+    """
     if not hasattr(pattern, "positions") or not hasattr(target, "positions"):
         raise TypeError(
             "tolerance requires SysGraph-like objects with positions."
@@ -90,12 +349,38 @@ def _filter_matches_by_itlee(
         return []
     rows = rows.reshape(-1, n_pattern)
     tree = _bond_tree(pattern)
-    ref_positions = _unwrapped_positions(
-        pattern, np.arange(n_pattern)[None], tree
-    )[0]
+    forest_edges, components = _bond_forest(pattern)
+    ref_positions = (
+        _unwrapped_positions(pattern, np.arange(n_pattern)[None], tree)[0]
+        if pattern.is_periodic
+        else np.asarray(pattern.positions, dtype=float)
+    )
     pat_nums = pattern.numbers[None]
-    # Process large match tables in bounded chunks to avoid allocating one
-    # giant (N_match, k, 3) float64 tensor during periodic unwrapping & SVD.
+    pattern_adj: list[list[int]] = [[] for _ in range(n_pattern)]
+    if pattern.pair is not None and len(pattern.pair):
+        for u, v in pattern.P.tolist():
+            pattern_adj[int(u)].append(int(v))
+            pattern_adj[int(v)].append(int(u))
+
+    target_is_per = bool(target.is_periodic)
+    target_cell = (
+        np.asarray(target.ase_cell.array, dtype=float)
+        if target_is_per
+        else np.zeros((3, 3), dtype=float)
+    )
+    target_pbc = (
+        np.asarray(target.ase_pbc, dtype=bool).reshape(3)
+        if target_is_per
+        else np.zeros(3, dtype=bool)
+    )
+    raw_pos_all = np.asarray(target.positions, dtype=float)
+    # Check whether small-cell boundary flips or disconnected components could
+    # cause naive BFS find_mic to miss a valid periodic embedding.
+    need_boundary_rescue = target_is_per and (
+        len(components) > 1
+        or _may_have_half_cell_tie(ref_positions, target_cell, target_pbc)
+    )
+
     results: list[tuple[np.ndarray, float]] = []
     n_rows = len(rows)
     for s in range(0, n_rows, _ITLEE_MATCH_CHUNK):
@@ -113,10 +398,60 @@ def _filter_matches_by_itlee(
             tolerance,
             allow_reflection=allow_reflection,
         )
-        keep = np.flatnonzero(valid)
-        for idx in keep.tolist():
-            results.append((blk[idx].copy(), float(rmsd[idx])))
+        if need_boundary_rescue:
+            failed = np.flatnonzero(~valid)
+            for idx in failed.tolist():
+                v_ok, r_val = _unwrap_row_boundary_aware(
+                    raw_pos_all[blk[idx]],
+                    ref_positions,
+                    pattern_adj,
+                    forest_edges,
+                    components,
+                    target_cell,
+                    target_pbc,
+                    tolerance,
+                    allow_reflection,
+                )
+                if v_ok:
+                    valid[idx] = True
+                    rmsd[idx] = r_val
+                elif keep_all and r_val < rmsd[idx]:
+                    rmsd[idx] = r_val
+        if keep_all:
+            for idx in range(len(blk)):
+                results.append((blk[idx].copy(), float(rmsd[idx])))
+        else:
+            keep = np.flatnonzero(valid)
+            for idx in keep.tolist():
+                results.append((blk[idx].copy(), float(rmsd[idx])))
     return results
+
+
+def _may_have_half_cell_tie(
+    ref_positions: np.ndarray,
+    cell: np.ndarray,
+    pbc: np.ndarray,
+) -> bool:
+    """Return True if any periodic cell height is close to 2 * pattern span."""
+    if len(ref_positions) < 2 or not bool(np.any(pbc)):
+        return False
+    from graphatoms.geometry._neighbors_builtin import _orthogonal_periodic_cell
+
+    try:
+        ortho = _orthogonal_periodic_cell(cell, pbc)
+        inv_o = np.linalg.inv(ortho)
+    except (ValueError, np.linalg.LinAlgError):
+        return True
+    heights = 1.0 / np.linalg.norm(inv_o[:, pbc], axis=0)
+    min_h = float(np.min(heights))
+    span = float(
+        np.max(
+            np.linalg.norm(
+                ref_positions[:, None, :] - ref_positions[None, :, :], axis=-1
+            )
+        )
+    )
+    return min_h <= 2.3 * span + 0.5
 
 
 def _bond_tree(pattern: BondGraph) -> list[tuple[int, int]]:
@@ -307,8 +642,8 @@ def match_itlee(
         )
     else:
         tol = float(tolerance)
-        if tol < 0:
-            raise ValueError("tolerance must be non-negative.")
+        if not np.isfinite(tol) or tol < 0:
+            raise ValueError("tolerance must be finite and non-negative.")
         if tol == 0:
             warnings.warn(
                 "use_itlee=True with tolerance=0 skips ITLEE geometric "
@@ -318,11 +653,15 @@ def match_itlee(
                 stacklevel=2,
             )
         else:
-            delta = (
-                tol
-                if other_tolerance is None
-                else min(tol, float(other_tolerance))
-            )
+            if other_tolerance is not None:
+                otol = float(other_tolerance)
+                if not np.isfinite(otol) or otol <= 0:
+                    raise ValueError(
+                        "other_tolerance must be finite and positive."
+                    )
+                delta = min(tol, otol)
+            else:
+                delta = tol
             if delta <= 0:
                 raise ValueError("tolerance must be positive.")
 
@@ -335,13 +674,15 @@ def match_itlee(
         out = search(only_number_color)
         if len(out) == 0:
             return None
-        if only_count:
-            # Count on the (n_match, n_pattern) layout; the target layout
-            # stores pattern indices, which `matchmode2nmatch` cannot count.
-            return count_match_sites(np.asarray(out, dtype=int))
         rows = np.asarray(out, dtype=int).reshape(-1, n_pattern)
         if unique_sites:
             rows = deduplicate_match_sites(rows)
+        if return_metrics:
+            return [(row.copy(), float("nan")) for row in rows]
+        if only_count:
+            # Count on the (n_match, n_pattern) layout; the target layout
+            # stores pattern indices, which `matchmode2nmatch` cannot count.
+            return count_match_sites(rows)
         return _build_match_result(
             rows,
             n_target,
@@ -359,13 +700,25 @@ def match_itlee(
         out = search(number_only)
         if len(out) == 0:
             continue
-        if (not is_exact) or verify_exact or return_metrics:
+        if (not is_exact) or verify_exact:
             metrics = _filter_matches_by_itlee(
                 pattern,
                 pattern4match,
                 out,
                 delta,
                 allow_reflection=allow_reflection,
+                keep_all=False,
+            )
+        elif return_metrics:
+            # Pure output-format flag: report RMSD without filtering out
+            # exact-CN matches when verify_exact=False.
+            metrics = _filter_matches_by_itlee(
+                pattern,
+                pattern4match,
+                out,
+                delta,
+                allow_reflection=allow_reflection,
+                keep_all=True,
             )
         else:
             metrics = [

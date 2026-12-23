@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from dataclasses import dataclass
+import itertools
 from typing import TYPE_CHECKING, Literal
 import warnings
 
@@ -101,6 +102,66 @@ def _rotation_aligning(src: np.ndarray, dst: np.ndarray) -> np.ndarray:
     return np.eye(3, dtype=float) + k + (k @ k) * ((1.0 - c) / (s * s))
 
 
+def _compact_unwrap_core(
+    core_pos: np.ndarray,
+    cell: np.ndarray,
+    pbc: np.ndarray,
+) -> np.ndarray:
+    """Unwrap site-core atoms into the most compact periodic image cluster.
+
+    Independent per-atom ``displacements_mic`` relative to ``core[0]`` flips
+    across the Wigner-Seitz boundary (fractional ``+-0.5``) on small 2x2
+    slabs under 1e-6 A perturbations. Searching near-tied periodic images
+    around ``core[0]`` and picking the minimum-diameter configuration keeps
+    ``center`` and ``core_radius`` smooth and physically exact.
+    """
+    from graphatoms.geometry.neighbors import MICKDTree, displacements_mic
+
+    ref = core_pos[0]
+    m = len(core_pos)
+    naive = ref + displacements_mic(core_pos - ref, cell, pbc)
+    if m <= 2 or m > 8:
+        return naive
+    # Gather near-tied periodic images for each atom k >= 1 relative to ref.
+    d_naive = np.linalg.norm(naive[1:] - ref, axis=1)
+    search_cut = float(np.max(d_naive)) + 0.35
+    tree = MICKDTree(core_pos[1:], cell=cell, pbc=pbc, cutoff=search_cut)
+    _, tgt, dists, disp = tree.query_all_images(
+        ref.reshape(1, 3), cutoff=search_cut
+    )
+    cand_lists: list[list[np.ndarray]] = []
+    for k in range(m - 1):
+        mask = tgt == k
+        if not np.any(mask):
+            cand_lists.append([naive[k + 1]])
+            continue
+        dk = dists[mask]
+        d_min = float(np.min(dk))
+        near = mask & (dists <= d_min + 0.25)
+        imgs = [ref + dv for dv in disp[near]]
+        # Cap per-atom candidates to keep Cartesian product tiny.
+        if len(imgs) > 4:
+            order = np.argsort(dists[near])[:4]
+            imgs = [imgs[int(i)] for i in order]
+        cand_lists.append(imgs)
+    if all(len(c) == 1 for c in cand_lists):
+        return np.vstack(
+            [ref.reshape(1, 3), *[c[0].reshape(1, 3) for c in cand_lists]]
+        )
+
+    best_pts = naive
+    best_score = (float("inf"), float("inf"))
+    for combo in itertools.product(*cand_lists):
+        pts = np.vstack([ref.reshape(1, 3), *[p.reshape(1, 3) for p in combo]])
+        diff = pts[:, None, :] - pts[None, :, :]
+        d2 = np.einsum("ijk,ijk->ij", diff, diff)
+        score = (float(np.max(d2)), float(np.sum(d2)))
+        if score < best_score:
+            best_score = score
+            best_pts = pts
+    return best_pts
+
+
 def compute_site_frame(
     sys: SysGraph,
     core_indices: Sequence[int] | np.ndarray,
@@ -142,17 +203,13 @@ def compute_site_frame(
         else np.zeros(3, dtype=bool)
     )
 
-    # MIC-unwrap core atoms around core[0] using exact Minkowski-reduced MIC.
-    from graphatoms.geometry.neighbors import (
-        MICKDTree,
-        SpatialNeighborIndex,
-        displacements_mic,
-    )
+    # MIC-unwrap core atoms into the most compact periodic image cluster so
+    # 2x2 slabs at fractional +-0.5 never flip across the Wigner-Seitz face.
+    from graphatoms.geometry.neighbors import MICKDTree, SpatialNeighborIndex
 
     core_pos = positions[core].copy()
     if len(core) > 1 and is_per:
-        ref = core_pos[0]
-        core_pos = ref + displacements_mic(core_pos - ref, cell, pbc)
+        core_pos = _compact_unwrap_core(core_pos, cell, pbc)
 
     center = core_pos.mean(axis=0)
     core_radius = (
@@ -320,15 +377,12 @@ def generate_adsorption_poses(
 
     core_r_mean = float(np.mean(COV_R[sys.numbers[core]]))
     g_nums = np.asarray(gas.numbers, dtype=np.int64)
-    g_pos = np.asarray(gas.positions, dtype=float)
+    g_pos = np.asarray(gas._unwrapped_positions, dtype=float)
     g_com = g_pos.mean(axis=0)
-    e1, _, e3, s_vals = _gas_molecular_axes(g_pos)
-    is_linear = n_gas >= 2 and s_vals[1] <= 1e-3 * max(float(s_vals[0]), 1.0)
-    is_planar = (
-        n_gas >= 3
-        and not is_linear
-        and s_vals[2] <= 0.05 * max(float(s_vals[0]), 1.0)
-    )
+    e1, _, e3, _ = _gas_molecular_axes(g_pos)
+    is_linear = gas.geometry_type == "linear"
+    max_oop = float(np.max(np.abs((g_pos - g_com) @ e3))) if n_gas >= 3 else 0.0
+    is_planar = n_gas >= 3 and not is_linear and max_oop <= 0.10
 
     anchors = gas.get_anchor_candidates(mode=anchor_mode)
     az_steps = max(1, int(n_azimuth))
@@ -352,7 +406,10 @@ def generate_adsorption_poses(
                 rot0 = _rotation_aligning(e3, frame.normal)
                 base = local @ rot0.T
             else:
-                base = local.copy()
+                # Align smallest-spread principal axis e3 with site normal so
+                # orientation is independent of input lab-frame rotation.
+                rot0 = _rotation_aligning(e3, frame.normal)
+                base = local @ rot0.T
             angles = [0.0] if n_gas == 1 else az_angles.tolist()
             for theta in angles:
                 rz = Rot.from_rotvec(theta * frame.normal).as_matrix()
@@ -376,34 +433,57 @@ def generate_adsorption_poses(
                 outward = e3 if (is_linear or is_planar) else e1
             rot0 = _rotation_aligning(outward, frame.normal)
             base = local @ rot0.T
-            # Linear end-on is rotationally invariant around normal; others
-            # sweep azimuths.
-            angles = [0.0] if is_linear else az_angles.tolist()
+            # Skip azimuth sweep only when a linear molecule is actually
+            # upright (molecular axis parallel to site normal); center-anchored
+            # linear species such as CO2-C lie flat and need azimuthal scans.
+            axis_aligned = (
+                is_linear and abs(float(np.dot(rot0 @ e1, frame.normal))) > 0.99
+            )
+            angles = [0.0] if axis_aligned else az_angles.tolist()
             for theta in angles:
                 rz = Rot.from_rotvec(theta * frame.normal).as_matrix()
                 pose = base @ rz.T + (frame.center + h * frame.normal)
                 candidates.append(pose)
         else:
-            # Bidentate / multi-anchor placement: align anchor axis with
-            # tangent1 and rest-of-molecule outward vector with site normal.
-            a0, a1 = anc[0], anc[1]
-            mid = 0.5 * (g_pos[a0] + g_pos[a1])
+            # Bidentate / multidentate placement using all anchor atoms:
+            # center on anchor centroid and align the anchor plane normal with
+            # the surface normal (so len(anc) >= 3 anchors lie coplanar).
+            anc_idx = list(anc)
+            anc_pos = g_pos[anc_idx]
+            mid = anc_pos.mean(axis=0)
             local = g_pos - mid
-            bond_vec = g_pos[a1] - g_pos[a0]
-            if float(np.linalg.norm(bond_vec)) < 1e-6:
-                continue
-            # Build orthonormal molecular frame: x = bond_vec, z = outward.
-            mx = bond_vec / np.linalg.norm(bond_vec)
-            out_raw = local.mean(axis=0)
-            out_proj = out_raw - float(np.dot(out_raw, mx)) * mx
-            if float(np.linalg.norm(out_proj)) < 1e-6:
-                out_proj = e3 - float(np.dot(e3, mx)) * mx
-            if float(np.linalg.norm(out_proj)) < 1e-6:
-                out_proj, _ = _orthonormal_tangents(mx)
-            mz = out_proj / np.linalg.norm(out_proj)
+            if len(anc_idx) == 2:
+                bond_vec = anc_pos[1] - anc_pos[0]
+                if float(np.linalg.norm(bond_vec)) < 1e-6:
+                    continue
+                mx = bond_vec / np.linalg.norm(bond_vec)
+                out_raw = local.mean(axis=0)
+                out_proj = out_raw - float(np.dot(out_raw, mx)) * mx
+                if float(np.linalg.norm(out_proj)) < 1e-6:
+                    out_proj = e3 - float(np.dot(e3, mx)) * mx
+                if float(np.linalg.norm(out_proj)) < 1e-6:
+                    out_proj, _ = _orthonormal_tangents(mx)
+                mz = out_proj / np.linalg.norm(out_proj)
+            else:
+                anc_centered = anc_pos - mid
+                _, _, vt_anc = np.linalg.svd(anc_centered, full_matrices=True)
+                mz = vt_anc[2]
+                out_vec = local.mean(axis=0)
+                if float(np.dot(out_vec, mz)) < -1e-6 or (
+                    abs(float(np.dot(out_vec, mz))) <= 1e-6
+                    and float(np.dot(e3, mz)) < 0.0
+                ):
+                    mz = -mz
+                mx_raw = (
+                    anc_centered[0] - float(np.dot(anc_centered[0], mz)) * mz
+                )
+                if float(np.linalg.norm(mx_raw)) < 1e-6:
+                    mx, _ = _orthonormal_tangents(mz)
+                else:
+                    mx = mx_raw / np.linalg.norm(mx_raw)
             my = np.cross(mz, mx)
             m_basis = np.column_stack([mx, my, mz])
-            r_ads = 0.5 * float(COV_R[g_nums[a0]] + COV_R[g_nums[a1]])
+            r_ads = float(np.mean(COV_R[g_nums[anc_idx]]))
             h = _safe_height(r_ads)
             for theta in az_angles.tolist():
                 rz = Rot.from_rotvec(theta * frame.normal).as_matrix()
@@ -414,16 +494,68 @@ def generate_adsorption_poses(
                 pose = local @ rot_mat.T + (frame.center + h * frame.normal)
                 candidates.append(pose)
 
-    # Filter steric clashes and deduplicate nearly identical poses.
+    # Filter substrate clashes, periodic self-image clashes, and symmetric
+    # duplicate poses.
+    is_per = bool(sys.is_periodic)
+    cell_arr = sys.ase_cell.array if is_per else np.zeros((3, 3), dtype=float)
+    pbc_arr = (
+        np.asarray(sys.ase_pbc, dtype=bool).reshape(3)
+        if is_per
+        else np.zeros(3, dtype=bool)
+    )
+    g_rad = COV_R[g_nums]
+    max_self_cut = 2.0 * float(np.max(g_rad)) * float(clash_scale)
+
+    def _has_periodic_self_clash(pose: np.ndarray) -> bool:
+        if not is_per or max_self_cut <= 0.0:
+            return False
+        from graphatoms.geometry.neighbors import MICKDTree
+
+        ptree = MICKDTree(pose, cell=cell_arr, pbc=pbc_arr, cutoff=max_self_cut)
+        si, sj, sd, sdisp = ptree.query_all_images(pose, cutoff=max_self_cut)
+        if si.size == 0:
+            return False
+        # Exclude zero-shift intramolecular pairs (disp == pose[j] - pose[i]).
+        direct = pose[sj] - pose[si]
+        is_image = np.linalg.norm(sdisp - direct, axis=1) > 1e-4
+        if not np.any(is_image):
+            return False
+        thresh = (g_rad[si[is_image]] + g_rad[sj[is_image]]) * float(
+            clash_scale
+        )
+        return bool(np.any(sd[is_image] < thresh))
+
+    # Symmetry-aware pose key: sort coordinates within each element species.
+    elem_groups = [
+        np.flatnonzero(g_nums == z) for z in np.unique(g_nums).tolist()
+    ]
+
+    def _pose_canonical(pose: np.ndarray) -> np.ndarray:
+        parts = []
+        for idx_g in elem_groups:
+            pts = pose[idx_g]
+            if len(pts) > 1:
+                order = np.lexsort((pts[:, 2], pts[:, 1], pts[:, 0]))
+                pts = pts[order]
+            parts.append(pts)
+        return np.vstack(parts)
+
     valid: list[np.ndarray] = []
+    valid_canon: list[np.ndarray] = []
     for pose in candidates:
         if spatial_index.has_steric_clash(
             pose, g_nums, scale=float(clash_scale)
         ):
             continue
-        if any(float(np.max(np.abs(pose - prev))) < 1e-3 for prev in valid):
+        if _has_periodic_self_clash(pose):
+            continue
+        canon = _pose_canonical(pose)
+        if any(
+            float(np.max(np.abs(canon - prev))) < 1e-3 for prev in valid_canon
+        ):
             continue
         valid.append(pose)
+        valid_canon.append(canon)
 
     if not valid:
         return np.empty((0, n_gas, 3), dtype=float)

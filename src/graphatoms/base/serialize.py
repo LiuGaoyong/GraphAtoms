@@ -1,5 +1,4 @@
 # ruff: noqa: E501
-import json
 from collections.abc import Mapping, Sequence
 from typing import Any, ClassVar, Self
 
@@ -9,6 +8,63 @@ import pydantic
 from graphatoms.utils import bytestool as bytesutils
 
 __all__ = ["PydanticConvertFactoryMixin", "PydanticIoFactoryMixin"]
+
+
+def _convert_ndarrays_to_lists(obj: Any) -> Any:
+    """Recursively convert any nested ``np.ndarray`` instances to lists."""
+    if isinstance(obj, np.ndarray):
+        return obj.tolist()
+    if isinstance(obj, dict):
+        return {k: _convert_ndarrays_to_lists(v) for k, v in obj.items()}
+    if isinstance(obj, list):
+        return [_convert_ndarrays_to_lists(v) for v in obj]
+    if isinstance(obj, tuple):
+        return [_convert_ndarrays_to_lists(v) for v in obj]
+    return obj
+
+
+def _to_pyarrow_value(
+    obj: Any, *, field_name: str | None, stringify_list_fields: frozenset[str]
+) -> Any:
+    """Recursively convert Python values for PyArrow while preserving NaN/Inf."""
+    from graphatoms.base.arrays import __convert2str
+
+    if obj is None or isinstance(obj, bool | int | float | str | bytes):
+        return obj
+    if isinstance(obj, np.generic):
+        return obj.item()
+    if isinstance(obj, np.ndarray):
+        return __convert2str(obj)
+    if isinstance(obj, pydantic.BaseModel):
+        return {
+            k: _to_pyarrow_value(
+                v,
+                field_name=k,
+                stringify_list_fields=stringify_list_fields,
+            )
+            for k, v in obj.model_dump(mode="python").items()
+        }
+    if isinstance(obj, dict):
+        return {
+            k: _to_pyarrow_value(
+                v,
+                field_name=None,
+                stringify_list_fields=stringify_list_fields,
+            )
+            for k, v in obj.items()
+        }
+    if isinstance(obj, list | tuple):
+        if field_name is not None and field_name in stringify_list_fields:
+            return str(list(obj))
+        return [
+            _to_pyarrow_value(
+                v,
+                field_name=None,
+                stringify_list_fields=stringify_list_fields,
+            )
+            for v in obj
+        ]
+    return obj
 
 
 class PydanticConvertFactoryMixin(pydantic.BaseModel):
@@ -50,35 +106,22 @@ class PydanticConvertFactoryMixin(pydantic.BaseModel):
                     v1 = getattr(self, k, None)
                     if type(v0) is not type(v1) and isinstance(v1, np.ndarray):
                         result[k] = v1
-                    if np.isscalar(v1):
-                        pass
-                    elif isinstance(v1, list | tuple) and len(v1) > 0:
-                        elem = np.asarray(list(v1)).ravel()
-                        if elem.size and not isinstance(elem[0], np.str_):
-                            raise TypeError("Only list[str] is supported.")
             if numpy_convert_to_list:
-                for k, v in result.items():
-                    if isinstance(v, np.ndarray):
-                        result[k] = v.tolist()
+                result = _convert_ndarrays_to_lists(result)
         else:
-            jsonstr: str = self.to_str(**kwargs)
-            result = json.loads(jsonstr)
-            if not isinstance(result, dict):
+            raw = self.model_dump(**kwargs)
+            if not isinstance(raw, dict):
                 raise TypeError("Only dict is supported.")
-            for k, v in result.items():
-                if v is None or isinstance(v, str | float | int | bool):
-                    pass
-                elif isinstance(v, list | tuple):
-                    if k in self._PYARROW_STRINGIFY_LIST_FIELDS:
-                        result[k] = str(v)
-                    else:
-                        raise TypeError(
-                            f"Unsupported list field {k!r} for pyarrow_compatible=True."
-                        )
-                else:
-                    raise ValueError(
-                        f"Unsupported type `{type(v)}` for field {k!r}."
-                    )
+            result = {}
+            for k, v in raw.items():
+                attr = getattr(self, k, v)
+                if isinstance(attr, np.ndarray):
+                    v = attr
+                result[k] = _to_pyarrow_value(
+                    v,
+                    field_name=k,
+                    stringify_list_fields=self._PYARROW_STRINGIFY_LIST_FIELDS,
+                )
 
         return result
 
@@ -193,12 +236,8 @@ class PydanticConvertFactoryMixin(pydantic.BaseModel):
             raise TypeError(f"Expected str, got {type(data).__name__}.")
         if not kw:
             return cls.model_validate_json(data)
-        parsed = json.loads(data)
-        if not isinstance(parsed, Mapping):
-            raise TypeError(
-                f"Expected JSON object mapping, got {type(parsed).__name__}."
-            )
-        return cls.from_dict(parsed, **kw)
+        base_obj = cls.model_validate_json(data)
+        return cls.from_dict(base_obj.to_dict(), **kw)
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any], **kw: Any) -> Self:
@@ -377,7 +416,11 @@ class __Npz(PydanticConvertFactoryMixin):
     @pydantic.validate_call
     def read_npz(cls, filename: pydantic.FilePath, **kwargs: Any) -> Self:
         with np.load(filename) as data:
-            return cls.from_dict(dict(data), **kwargs)
+            unpacked = {
+                k: data[k].item() if data[k].ndim == 0 else data[k]
+                for k in data.files
+            }
+            return cls.from_dict(unpacked, **kwargs)
 
 
 class __Pickle(PydanticConvertFactoryMixin):

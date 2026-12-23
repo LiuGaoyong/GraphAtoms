@@ -7,6 +7,7 @@ in Pydantic, pymatgen, RDKit, pandas, PyArrow or networkx.
 
 from __future__ import annotations
 
+import hashlib
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Literal, overload
@@ -30,7 +31,7 @@ from graphatoms.system._local_bonds import (
     _mic_vectors,
     _resolve_adsorbate_mask,
     _strip_to_atoms,
-    _wl_ranks,
+    _wl_hashes_and_ranks,
 )
 from graphatoms.system._substrate_ref import SubstrateReference
 
@@ -310,7 +311,15 @@ def local_adsorption_key(
             numbers[sub_indices], positions[sub_indices]
         )
         cn_sub = ref_obj.cn0[mapped]
-        wl_sub = ref_obj.wl_rank[mapped]
+        if ref_obj.wl_ids is not None:
+            wl_sub = ref_obj.wl_ids[mapped]
+        elif ref_obj.pairs0 is not None:
+            _, _, wl_ids_ref = _wl_hashes_and_ranks(
+                ref_obj.numbers, ref_obj.pairs0
+            )
+            wl_sub = wl_ids_ref[mapped]
+        else:
+            wl_sub = ref_obj.wl_rank[mapped]
     else:
         sub_pairs_local = _bond_pairs_general(
             numbers[sub_indices],
@@ -321,7 +330,9 @@ def local_adsorption_key(
             pair_overrides=pair_overrides,
             return_distances=False,
         )
-        cn_sub, wl_sub = _wl_ranks(numbers[sub_indices], sub_pairs_local)
+        cn_sub, _, wl_sub = _wl_hashes_and_ranks(
+            numbers[sub_indices], sub_pairs_local
+        )
 
     cn_lookup = np.zeros(n, dtype=np.int64)
     wl_lookup = np.zeros(n, dtype=np.int64)
@@ -397,9 +408,18 @@ def local_adsorption_key(
         if loc_pairs.size
         else np.zeros(n, dtype=np.int64)
     )
-    cn_stride, wl_stride, ads_offset, hbond_color = _compute_color_strides(
-        numbers, cn_lookup, wl_lookup, deg_loc
+    cn_stride, _wl_stride, ads_offset, hbond_color = _compute_color_strides(
+        numbers, cn_lookup, np.zeros(1, dtype=np.int64), deg_loc
     )
+    if substrate_color == "wl":
+        # Partition positive int64 color space:
+        #   substrate WL colors : [0, 2^60)
+        #   adsorbate colors    : [2^60, 2^61)
+        #   H-bond virtual node : 2^61 + 1
+        # Substrate colors depend ONLY on (Z, CN, deterministic 3-hop WL hash),
+        # eliminating both far-field rank drift and cross-substrate collisions.
+        ads_offset = 1 << 60
+        hbond_color = (1 << 61) + 1
 
     def _sub_color(atom_idx: int) -> int:
         z = int(numbers[atom_idx])
@@ -407,11 +427,11 @@ def local_adsorption_key(
             return z
         if substrate_color == "cn":
             return cn_stride * int(cn_lookup[atom_idx]) + z
-        return (
-            wl_stride * int(wl_lookup[atom_idx])
-            + cn_stride * int(cn_lookup[atom_idx])
-            + z
-        )
+        payload = f"{z}:{int(cn_lookup[atom_idx])}:{int(wl_lookup[atom_idx])}"
+        digest = hashlib.blake2b(
+            payload.encode("ascii"), digest_size=8, person=b"GA-SubWL"
+        ).digest()
+        return int.from_bytes(digest, "little") & ((1 << 60) - 1)
 
     def _atom_color(atom_idx: int) -> int:
         if ads_mask[atom_idx]:
@@ -724,7 +744,8 @@ def local_adsorption_keys(
 
     Precomputes ``SubstrateReference`` once and reuses its cached ``MICKDTree``
     across all frames when ``workers=1`` (zero process startup overhead).
-    With ``workers != 1``, executes via :mod:`graphatoms._exec` so the clean
+    With ``workers != 1``, executes via :mod:`graphatoms.parallel._exec` so
+    the clean
     substrate reference is broadcast once per worker.
     """
     seq = list(structures)
@@ -769,7 +790,7 @@ def local_adsorption_keys(
             )
             for item, mask in zip(seq, masks, strict=True)
         ]
-    from graphatoms._exec import _run_map
+    from graphatoms.parallel._exec import _run_map
 
     return _run_map(
         _local_key_batch_worker,

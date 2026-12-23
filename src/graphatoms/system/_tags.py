@@ -33,7 +33,7 @@ _DEFAULT_PARSE_BONDS: Mapping[str, Any] = MappingProxyType({"method": "raw"})
 class GasMixin(OurFrozenModel):
     """Marks a gas-phase species through its sticking coefficient."""
 
-    sticking: float | None = Field(default=None, gt=0.0, le=1.0, strict=True)
+    sticking: float | None = Field(default=None, ge=0.0, le=1.0, strict=True)
 
     @property
     def is_gas(self) -> bool:
@@ -74,27 +74,43 @@ class AtomTag(OurFrozenModel):
 
     @cached_property
     def idx_core(self) -> np.ndarray:
-        if self.is_core is None:
-            return np.empty(0, dtype=int)
-        return np.unique(np.where(self.is_core))
+        arr = (
+            np.empty(0, dtype=int)
+            if self.is_core is None
+            else np.unique(np.where(self.is_core))
+        )
+        arr.setflags(write=False)
+        return arr
 
     @cached_property
     def idx_fix(self) -> np.ndarray:
-        if self.is_fix is None:
-            return np.empty(0, dtype=int)
-        return np.unique(np.where(self.is_fix))
+        arr = (
+            np.empty(0, dtype=int)
+            if self.is_fix is None
+            else np.unique(np.where(self.is_fix))
+        )
+        arr.setflags(write=False)
+        return arr
 
     @cached_property
     def idx_outer(self) -> np.ndarray:
-        if self.is_outer is None:
-            return np.empty(0, dtype=int)
-        return np.unique(np.where(self.is_outer))
+        arr = (
+            np.empty(0, dtype=int)
+            if self.is_outer is None
+            else np.unique(np.where(self.is_outer))
+        )
+        arr.setflags(write=False)
+        return arr
 
     @cached_property
     def idx_adsorbate(self) -> np.ndarray:
-        if self.is_adsorbate is None:
-            return np.empty(0, dtype=int)
-        return np.unique(np.where(self.is_adsorbate))
+        arr = (
+            np.empty(0, dtype=int)
+            if self.is_adsorbate is None
+            else np.unique(np.where(self.is_adsorbate))
+        )
+        arr.setflags(write=False)
+        return arr
 
     @override
     def _string(self) -> str:
@@ -213,15 +229,45 @@ def _unwrap_periodic_cluster_positions(obj: SysGraph) -> np.ndarray:
                 core_unwrapped[k] = anchor + delta
         ref_pt = core_unwrapped.mean(axis=0)
         roots = core_idx.tolist() + list(range(n))
-    else:
-        _unwrap_component(0, raw, out, visited, adj, cell, pbc)
-        ref_pt = out[0].copy()
-        roots = list(range(n))
+        for root in roots:
+            if visited[root]:
+                continue
+            members = _unwrap_component(root, raw, out, visited, adj, cell, pbc)
+            centroid = out[members].mean(axis=0)
+            diff, _ = find_mic(
+                centroid - ref_pt,
+                cell,
+                pbc=pbc,  # type: ignore[arg-type]
+            )
+            shift = ref_pt + diff - centroid
+            if np.any(shift != 0.0):
+                out[members] += shift
+        return out
 
-    for root in roots:
+    # Permutation-invariant unwrapping when is_core is None:
+    # unwrap every connected component independently, choose the largest
+    # component (breaking ties by sorted element composition) as anchor, and
+    # wrap remaining components relative to the anchor component's centroid
+    # rather than index 0.
+    comps: list[list[int]] = []
+    for root in range(n):
         if visited[root]:
             continue
-        members = _unwrap_component(root, raw, out, visited, adj, cell, pbc)
+        comps.append(_unwrap_component(root, raw, out, visited, adj, cell, pbc))
+    if len(comps) <= 1:
+        return out
+    nums = np.asarray(obj.numbers, dtype=int)
+    anchor_idx = max(
+        range(len(comps)),
+        key=lambda c_i: (
+            len(comps[c_i]),
+            tuple(sorted(int(nums[a]) for a in comps[c_i])),
+        ),
+    )
+    ref_pt = out[comps[anchor_idx]].mean(axis=0)
+    for c_i, members in enumerate(comps):
+        if c_i == anchor_idx:
+            continue
         centroid = out[members].mean(axis=0)
         diff, _ = find_mic(
             centroid - ref_pt,

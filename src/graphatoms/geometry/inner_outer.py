@@ -60,11 +60,24 @@ def check_atom_is_inner(
 
     geometry = np.asarray(geometry, dtype=float)
     numbers = np.asarray(numbers, dtype=int)
-    nbr = sp.csr_matrix(adjacency_array)
-    if nbr.shape != (1, len(numbers)):
+    n = len(numbers)
+    if index < 0:
+        index += n
+    if index < 0 or index >= n:
+        raise IndexError(
+            f"Atom index {index} out of bounds for system of size {n}."
+        )
+    if n > 0 and (int(numbers.min()) < 0 or int(numbers.max()) >= len(COV_R)):
+        raise ValueError(
+            f"Atomic numbers must lie in [0, {len(COV_R) - 1}], "
+            f"got [{int(numbers.min())}, {int(numbers.max())}]."
+        )
+    nbr = sp.csr_matrix(adjacency_array, copy=True)
+    nbr.eliminate_zeros()
+    if nbr.shape != (1, n):
         raise ValueError(
             "adjacency_array must be one row of the symmetric adjacency "
-            f"matrix with shape (1, {len(numbers)}); got {nbr.shape}."
+            f"matrix with shape (1, {n}); got {nbr.shape}."
         )
     cell_arr = (
         np.zeros((3, 3), dtype=float)
@@ -81,7 +94,7 @@ def check_atom_is_inner(
     if len(idxs_neighbor) == 0:
         return False
 
-    from graphatoms._arrayff import get_arrayff_neighbors
+    from graphatoms.utils._arrayff import get_arrayff_neighbors
 
     r_i = float(COV_R[numbers[index]])
     r_nbrs = np.asarray(COV_R[numbers[idxs_neighbor]], dtype=float)
@@ -104,7 +117,9 @@ def check_atom_is_inner(
             cutoff=cutoff,
             cell=None,
         )
-        disp_ok = np.ones(len(d), dtype=bool)
+        atom_vec = p2[tgt] - geometry[index]
+        hemi_ok = np.einsum("ij,ij->i", atom_vec, unit[src]) >= -1e-12
+        disp_ok = hemi_ok
     else:
         from graphatoms.geometry.neighbors import MICKDTree
 
@@ -116,12 +131,18 @@ def check_atom_is_inner(
                 cutoff=cutoff,
             )
             src, tgt, d, disp = tree.query_all_images(p1, cutoff=cutoff)
-            if self_tgt >= 0 and len(src):
+            if len(src):
                 # Vector from atom `index` to neighbor image is
                 # (p1[src] - geometry[index]) + disp = unit[src] * r_i + disp.
                 atom_vec = unit[src] * r_i + disp
-                atom_dist2 = np.einsum("ij,ij->i", atom_vec, atom_vec)
-                disp_ok = (tgt != self_tgt) | (atom_dist2 > 1e-12)
+                hemi_ok = np.einsum("ij,ij->i", atom_vec, unit[src]) >= -1e-12
+                if self_tgt >= 0:
+                    atom_dist2 = np.einsum("ij,ij->i", atom_vec, atom_vec)
+                    disp_ok = hemi_ok & (
+                        (tgt != self_tgt) | (atom_dist2 > 1e-12)
+                    )
+                else:
+                    disp_ok = hemi_ok
             else:
                 disp_ok = np.ones(len(d), dtype=bool)
         except ValueError:
@@ -140,10 +161,16 @@ def check_atom_is_inner(
             src = i_all[cross]
             tgt = j_all[cross] - n_mesh
             d = d_all[cross]
-            if self_tgt >= 0 and len(src):
+            if len(src):
                 atom_vec = unit[src] * r_i + D_all[cross]
-                atom_dist2 = np.einsum("ij,ij->i", atom_vec, atom_vec)
-                disp_ok = (tgt != self_tgt) | (atom_dist2 > 1e-12)
+                hemi_ok = np.einsum("ij,ij->i", atom_vec, unit[src]) >= -1e-12
+                if self_tgt >= 0:
+                    atom_dist2 = np.einsum("ij,ij->i", atom_vec, atom_vec)
+                    disp_ok = hemi_ok & (
+                        (tgt != self_tgt) | (atom_dist2 > 1e-12)
+                    )
+                else:
+                    disp_ok = hemi_ok
             else:
                 disp_ok = np.ones(len(d), dtype=bool)
 
@@ -185,7 +212,10 @@ def _accumulate_coverage(
         # Occlusion condition: ||v - r_s u||^2 <= (r_s + r_d)^2
         #   <=> v^2 + r_s^2 - 2 r_s (v . u) <= c_pair^2
         #   <=> v . u >= (v^2 + r_s^2 - c_pair^2) / (2 r_s)
-        lo = (v2 + r_s * r_s - c_pair * c_pair) * inv_2rs
+        # Also restrict each neighbor to occlude only the forward hemisphere
+        # (v . u >= 0) so a single large neighbor with d_ij <= r_j (e.g. a
+        # terminal hydride La-H) cannot engulf the entire test sphere of i.
+        lo = np.maximum((v2 + r_s * r_s - c_pair * c_pair) * inv_2rs, 0.0)
         dots = v @ unit_T
         hit = dots >= lo[:, None] - 1e-12
         heads = np.flatnonzero(np.r_[True, s[1:] != s[:-1]])
@@ -359,6 +389,11 @@ def check_atoms_is_inner(
         raise ValueError(
             f"geometry must have shape ({n}, 3); got {geometry.shape}."
         )
+    if n > 0 and (int(numbers.min()) < 0 or int(numbers.max()) >= len(COV_R)):
+        raise ValueError(
+            f"Atomic numbers must lie in [0, {len(COV_R) - 1}], "
+            f"got [{int(numbers.min())}, {int(numbers.max())}]."
+        )
     target_arr: np.ndarray | None = None
     if target_indices is not None:
         target_arr = np.asarray(target_indices, dtype=np.intp).ravel()
@@ -370,13 +405,16 @@ def check_atoms_is_inner(
             )
     if isinstance(adjacency_csr_symmetric, (sp.csr_matrix, sp.csr_array)):
         adj = adjacency_csr_symmetric
-        if not adj.has_canonical_format:
+        has_explicit_zeros = bool(adj.nnz and np.any(adj.data == 0))
+        if not adj.has_canonical_format or has_explicit_zeros:
             adj = adj.copy()
             adj.sum_duplicates()
+            adj.eliminate_zeros()
             adj.sort_indices()
     else:
         adj = sp.csr_matrix(adjacency_csr_symmetric, copy=True)
         adj.sum_duplicates()
+        adj.eliminate_zeros()
         adj.sort_indices()
     if adj.shape != (n, n):
         raise ValueError(
@@ -414,13 +452,30 @@ def check_atoms_is_inner(
         )
 
     if periodic.any():
+        from ase.geometry import minkowski_reduce
+
         from graphatoms.geometry._neighbors_builtin import (
             _orthogonal_periodic_cell,
         )
 
-        full: np.ndarray | None = _orthogonal_periodic_cell(
-            cell_array, periodic
-        )
+        ortho = _orthogonal_periodic_cell(cell_array, periodic)
+        # Minkowski-reduce the periodic sub-lattice so severely skewed cells do
+        # not generate hundreds of thousands of lattice shifts.
+        p_idx = np.flatnonzero(periodic)
+        if len(p_idx) >= 2:
+            reduced = ortho.copy()
+            if len(p_idx) == 3:
+                rcell, _ = minkowski_reduce(ortho)
+                reduced = np.asarray(rcell, dtype=float)
+            else:
+                # Reduce the 2D periodic sub-lattice while keeping the
+                # orthogonal non-periodic unit axis untouched.
+                rcell, _ = minkowski_reduce(ortho, pbc=periodic)  # type: ignore[arg-type]
+                reduced = np.asarray(rcell, dtype=float)
+                reduced = _orthogonal_periodic_cell(reduced, periodic)
+            full: np.ndarray | None = reduced
+        else:
+            full = ortho
         inv_full: np.ndarray | None = np.linalg.inv(full)
     else:
         full = None
@@ -471,7 +526,7 @@ def check_atoms_is_inner(
             )
             result[a0:a1] = block_inner
     else:
-        from graphatoms._exec import _thread_executor
+        from graphatoms.parallel._exec import _thread_executor
 
         n_workers = None if int(workers) <= 0 else int(workers)
         with _thread_executor(nworkers=n_workers, thread_limit=1) as executor:

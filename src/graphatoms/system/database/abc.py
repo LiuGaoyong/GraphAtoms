@@ -1,4 +1,5 @@
 import contextlib
+import threading
 from abc import abstractmethod
 from collections.abc import Iterable, Iterator, Mapping
 from typing import Any, Literal, Self, TypeVar, override
@@ -80,6 +81,7 @@ class DatabaseABC(Mapping[str, Atoms]):
             )
         self.use_positions_uuid = bool(use_positions_uuid)
         self.key_method: Literal["bliss", "bliss_sparse"] = key_method
+        self._op_lock = threading.RLock()
 
     def close(self) -> None:
         """Close any open session handle (no-op for stateless backends)."""
@@ -152,10 +154,11 @@ class DatabaseABC(Mapping[str, Atoms]):
         """
         if not isinstance(key, str) or not key:
             raise ValueError("key must be a non-empty string.")
-        if not overwrite and self._contains(key):
-            return False
-        self._save(key, value)
-        return True
+        with self._op_lock:
+            if not overwrite and self._contains(key):
+                return False
+            self._save(key, value)
+            return True
 
     def put_many(
         self,
@@ -175,17 +178,19 @@ class DatabaseABC(Mapping[str, Atoms]):
         Returns:
             int: Number of records written.
         """
-        to_write: dict[str, SysGraph] = {}
-        for key, value in items:
-            if not isinstance(key, str) or not key:
-                raise ValueError("key must be a non-empty string.")
-            if not overwrite and (key in to_write or self._contains(key)):
-                continue
-            to_write[key] = value
-        if not to_write:
-            return 0
-        self._save_many(list(to_write.items()), workers=workers)
-        return len(to_write)
+        item_list = list(items)
+        with self._op_lock:
+            to_write: dict[str, SysGraph] = {}
+            for key, value in item_list:
+                if not isinstance(key, str) or not key:
+                    raise ValueError("key must be a non-empty string.")
+                if not overwrite and (key in to_write or self._contains(key)):
+                    continue
+                to_write[key] = value
+            if not to_write:
+                return 0
+            self._save_many(list(to_write.items()), workers=workers)
+            return len(to_write)
 
     def get_graph(
         self,
@@ -236,12 +241,13 @@ class DatabaseABC(Mapping[str, Atoms]):
             check_threshold: Per-coordinate tolerance in Angstrom.
         """
         key = self.key_of(value)
-        if self._contains(key):
-            if check_positions:
-                self._check_same(key, value, check_threshold)
-            return False
-        self._save(key, value)
-        return True
+        with self._op_lock:
+            if self._contains(key):
+                if check_positions:
+                    self._check_same(key, value, check_threshold)
+                return False
+            self._save(key, value)
+            return True
 
     def add_many(
         self,
@@ -256,7 +262,7 @@ class DatabaseABC(Mapping[str, Atoms]):
         if workers == 1 or len(vals) <= 1:
             keys = [self.key_of(value) for value in vals]
         else:
-            from graphatoms._exec import (
+            from graphatoms.parallel._exec import (
                 _dispatch_parallel_map as _parallel_map,
             )
 
@@ -286,21 +292,22 @@ class DatabaseABC(Mapping[str, Atoms]):
                     worker_threads=1,
                     mp_context="spawn",
                 )
-        new: dict[str, SysGraph] = {}
-        for key, value in zip(keys, vals, strict=True):
-            if key in new:
-                if check_positions:
-                    vdiff = value.positions - new[key].positions
-                    if not np.all(np.abs(vdiff) < check_threshold):
-                        raise ValueError(
-                            f"Two values share key {key!r} but their "
-                            "positions differ."
-                        )
-            elif self._contains(key):
-                if check_positions:
-                    self._check_same(key, value, check_threshold)
-            else:
-                new[key] = value
-        if new:
-            self._save_many(list(new.items()), workers=workers)
-        return len(new)
+        with self._op_lock:
+            new: dict[str, SysGraph] = {}
+            for key, value in zip(keys, vals, strict=True):
+                if key in new:
+                    if check_positions:
+                        vdiff = value.positions - new[key].positions
+                        if not np.all(np.abs(vdiff) < check_threshold):
+                            raise ValueError(
+                                f"Two values share key {key!r} but their "
+                                "positions differ."
+                            )
+                elif self._contains(key):
+                    if check_positions:
+                        self._check_same(key, value, check_threshold)
+                else:
+                    new[key] = value
+            if new:
+                self._save_many(list(new.items()), workers=workers)
+            return len(new)

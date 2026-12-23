@@ -62,10 +62,11 @@ def test_local_key_import_skips_pydantic_and_heavy_deps() -> None:
 def test_arrayapi_typing_lazy_and_numpy_fast_path() -> None:
     """`graphatoms.arrayapi` must not eagerly load the 10k-line typing stub."""
     code = (
-        "import sys, numpy as np; "
+        "import sys, numpy as np, array_api_compat; "
         "from graphatoms.arrayapi import get_namespace; "
         "assert 'graphatoms.arrayapi.typing' not in sys.modules; "
-        "assert get_namespace(np.zeros(3)) is np; "
+        "assert get_namespace(np.zeros(3)) is array_api_compat.numpy; "
+        "assert get_namespace(np.zeros(3), use_compat=False) is np; "
         "assert 'graphatoms.arrayapi.typing' not in sys.modules"
     )
     proc = subprocess.run(

@@ -258,22 +258,32 @@ class BondGraph(Matter, OurFrozenModel):
     def __COLOR(self) -> np.ndarray:
         z = np.char.mod("%d-", self.numbers)
         cn = np.char.mod("%d-", self.CN)
-        return np.char.add(z, cn)
+        arr = np.char.add(z, cn)
+        arr.setflags(write=False)
+        return arr
 
     @cached_property
     def node_colors(self) -> np.ndarray:
         """Integer vertex colours ``Z * 256 + CN`` used for matching."""
-        return _node_colors(self.numbers, self.CN)
+        arr = _node_colors(self.numbers, self.CN)
+        arr.setflags(write=False)
+        return arr
 
     def get_igcolor(self, return_str: bool = False) -> np.ndarray:
         """Get the igraph color array (string or int)."""
         if return_str:
             return self.__COLOR
-        return self.CN * 200 + self.numbers
+        arr = self.CN * 200 + self.numbers
+        arr.setflags(write=False)
+        return arr
+
+    def _igraph_ref(self) -> IGraph:
+        """Internal read-only reference to the cached igraph instance."""
+        return self.__IGRAPH
 
     def get_igraph(self) -> IGraph:
-        """Return the igraph object with edges only."""
-        return self.__IGRAPH
+        """Return a copy of the igraph object so callers cannot mutate cache."""
+        return self.__IGRAPH.copy()
 
     def bond_difference(
         self, other: BondGraph
@@ -324,7 +334,7 @@ class BondGraph(Matter, OurFrozenModel):
             raise ValueError(
                 "Only non-CN instance of BondGraph can call this method."
             )
-        if not pattern.check_induced_graph():
+        if pattern.coordination is None:
             raise ValueError("Only has-CN instance can be set as pattern.")
         return match(
             pattern=pattern,
@@ -342,17 +352,23 @@ class BondGraph(Matter, OurFrozenModel):
     # Some functions by `scipy.sparse`
     @cached_property
     def CN_MATRIX(self) -> np.ndarray:
-        return np.bincount(self.P.ravel(), minlength=self.natoms).astype(
+        arr = np.bincount(self.P.ravel(), minlength=self.natoms).astype(
             np.int64
         )
+        arr.setflags(write=False)
+        return arr
 
     @cached_property
     def MATRIX(self) -> sp.csr_array:
         order = np.ones(self.nbonds, bool)
-        return sp.csr_array(
+        mat = sp.csr_array(
             (order, (self.source, self.target)),
             shape=(self.natoms, self.natoms),
         )
+        mat.data.setflags(write=False)
+        mat.indices.setflags(write=False)
+        mat.indptr.setflags(write=False)
+        return mat
 
     def check_induced_graph(self) -> bool:
         if self.coordination is None:
@@ -426,11 +442,12 @@ class BondGraph(Matter, OurFrozenModel):
         hop_int = int(hop)
         if hop_int < 0:
             raise ValueError(f"hop must be >= 0, got {hop}.")
-        seeds = (
-            np.asarray([i], dtype=np.intp)
-            if isinstance(i, (int, np.integer))
-            else np.asarray(i, dtype=np.intp).ravel()
-        )
+        if isinstance(i, (bool, np.bool_)):
+            raise TypeError(
+                "Atom index `i` must be an integer, index sequence, or "
+                "boolean mask, not a scalar bool."
+            )
+        seeds = self.get_index(i, self.natoms).astype(np.intp, copy=False)
         if seeds.size == 0:
             return np.empty(0, dtype=np.intp)
         indptr, indices = self._neighbor_csr()
@@ -461,6 +478,8 @@ class BondGraph(Matter, OurFrozenModel):
         order = np.argsort(labels, kind="stable")
         bounds = np.cumsum(np.bincount(labels, minlength=n_comp))[:-1]
         result = np.split(order, bounds)
+        for comp in result:
+            comp.setflags(write=False)
         return sorted(result, reverse=True, key=len)
 
     @cached_property
@@ -508,7 +527,8 @@ class BondGraph(Matter, OurFrozenModel):
                     s1 = ptr_list[local_i + 1] - p0
                     out[i] = _hash_text(
                         colors[i]
-                        + "".join(sorted(colors[j] for j in nbr_list[s0:s1]))
+                        + "\x00"
+                        + "|".join(sorted(colors[j] for j in nbr_list[s0:s1]))
                     )
             return out
         quantized = np.round(

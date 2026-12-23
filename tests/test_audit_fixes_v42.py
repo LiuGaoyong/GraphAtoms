@@ -30,7 +30,7 @@ from graphatoms import (
     local_adsorption_keys,
     rigid_substrate_bliss_key,
 )
-from graphatoms._exec import _run_map
+from graphatoms.parallel._exec import _run_map
 from graphatoms.parallel import parallel_map
 from graphatoms.base import (
     NDArray,

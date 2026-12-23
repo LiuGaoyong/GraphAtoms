@@ -15,7 +15,7 @@ from graphatoms.system._local_bonds import (
     _bond_rule_signature,
     _extract_arrays,
     _mic_vectors,
-    _wl_ranks,
+    _wl_hashes_and_ranks,
 )
 
 if TYPE_CHECKING:
@@ -139,6 +139,7 @@ class SubstrateReference:
     pairs0: np.ndarray | None = None
     dist0: np.ndarray | None = None
     bond_rule_signature: tuple[Any, ...] | None = None
+    wl_ids: np.ndarray | None = None
     _cache: dict[str, Any] = field(
         default_factory=dict, repr=False, compare=False, hash=False
     )
@@ -151,6 +152,7 @@ class SubstrateReference:
             "pbc",
             "cn0",
             "wl_rank",
+            "wl_ids",
             "pairs0",
             "dist0",
         ):
@@ -167,6 +169,7 @@ class SubstrateReference:
             "pbc": self.pbc,
             "cn0": self.cn0,
             "wl_rank": self.wl_rank,
+            "wl_ids": self.wl_ids,
             "pairs0": self.pairs0,
             "dist0": self.dist0,
             "bond_rule_signature": self.bond_rule_signature,
@@ -179,6 +182,8 @@ class SubstrateReference:
             object.__setattr__(self, k, v)
         if "bond_rule_signature" not in state:
             object.__setattr__(self, "bond_rule_signature", None)
+        if "wl_ids" not in state:
+            object.__setattr__(self, "wl_ids", None)
         object.__setattr__(self, "_cache", {})
 
     def matches_bond_rule(
@@ -239,7 +244,9 @@ class SubstrateReference:
             pair_overrides=pair_overrides,
             return_distances=True,
         )
-        cn0, wl_rank = _wl_ranks(numbers, pairs, depth=wl_depth)
+        cn0, wl_rank, wl_ids = _wl_hashes_and_ranks(
+            numbers, pairs, depth=wl_depth
+        )
         sig = _bond_rule_signature(
             parse_bonds=parse_bonds, pair_overrides=pair_overrides
         )
@@ -250,6 +257,7 @@ class SubstrateReference:
             pbc=pbc.copy(),
             cn0=cn0,
             wl_rank=wl_rank,
+            wl_ids=wl_ids,
             pairs0=pairs,
             dist0=dists,
             bond_rule_signature=sig,
@@ -271,18 +279,21 @@ class SubstrateReference:
         if self.cell is None or not bool(np.any(self.pbc)):
             res = (None, None, True, None, 0.0, 0.0)
         else:
-            from graphatoms.geometry.neighbors import (
-                complete_cell,
-                lattice_shifts,
+            from graphatoms.geometry._neighbors_builtin import (
+                _orthogonal_periodic_cell,
             )
+            from graphatoms.geometry.neighbors import lattice_shifts
 
             try:
-                full = complete_cell(self.cell, self.pbc)
+                full = _orthogonal_periodic_cell(self.cell, self.pbc)
                 inv_full = np.linalg.inv(full)
                 p_axes = full[self.pbc]
                 gram = p_axes @ p_axes.T
                 off_diag = gram - np.diag(np.diag(gram))
                 is_ortho = bool(np.all(np.abs(off_diag) < 1e-9))
+                if is_ortho and not bool(np.all(self.pbc)):
+                    np_axes = full[~self.pbc]
+                    is_ortho = bool(np.all(np.abs(p_axes @ np_axes.T) < 1e-9))
                 recip_norms = np.linalg.norm(inv_full[:, self.pbc], axis=0)
                 half_h_min = float(0.5 / np.max(recip_norms)) - 1e-7
                 if is_ortho:
@@ -321,6 +332,43 @@ class SubstrateReference:
         self._cache["tree"] = tree
         return tree
 
+    def _get_identity_safe_tol(self) -> float:
+        """Return max displacement safe against same-element atom swaps."""
+        cached = self._cache.get("id_safe_tol")
+        if cached is not None:
+            return float(cached)
+        d_min = float("inf")
+        if (
+            self.pairs0 is not None
+            and self.dist0 is not None
+            and self.pairs0.size
+        ):
+            same_el = (
+                self.numbers[self.pairs0[:, 0]]
+                == self.numbers[self.pairs0[:, 1]]
+            )
+            if np.any(same_el):
+                d_min = float(np.min(self.dist0[same_el]))
+        if not np.isfinite(d_min) and len(self.numbers) >= 2:
+            from graphatoms.geometry.neighbors import mic_self_pairs_within
+
+            periodic = self.cell is not None and bool(np.any(self.pbc))
+            i, j, d = mic_self_pairs_within(
+                self.positions,
+                cell=self.cell if periodic else None,
+                pbc=self.pbc if periodic else False,
+                cutoff=4.5,
+            )
+            if i.size:
+                same_el = (i != j) & (self.numbers[i] == self.numbers[j])
+                if np.any(same_el):
+                    d_min = float(np.min(d[same_el]))
+        # A displacement strictly below 0.4 * d_min_same cannot swap two
+        # adjacent same-element atoms (which moves both by d_min_same).
+        safe_tol = min(1.8, 0.4 * d_min) if np.isfinite(d_min) else 1.8
+        self._cache["id_safe_tol"] = safe_tol
+        return safe_tol
+
     def _map_indices_with_disp(
         self,
         numbers: np.ndarray,
@@ -346,11 +394,12 @@ class SubstrateReference:
                 "Substrate composition does not match SubstrateReference."
             )
 
+        safe_tol = self._get_identity_safe_tol()
         if same_order:
             diff = pos - self.positions
             # Fast L_inf check avoids find_mic for rigid/relaxed frames.
             max_abs = float(np.max(np.abs(diff)))
-            if max_abs < 0.35:
+            if max_abs < min(0.35, safe_tol / sqrt(3.0)):
                 max_d = float(
                     np.sqrt(np.max(np.einsum("ij,ij->i", diff, diff)))
                 )
@@ -374,7 +423,7 @@ class SubstrateReference:
             else:
                 diag0 = np.linalg.norm(diff, axis=1)
             max_d0 = float(np.max(diag0))
-            if max_d0 < 1.8:
+            if max_d0 < safe_tol:
                 return np.arange(n_sub, dtype=np.int64), max_d0, True
 
             # Fast path 2: same atom ordering shifted by a global translation.
@@ -399,7 +448,7 @@ class SubstrateReference:
             else:
                 diag1 = np.linalg.norm(diff1, axis=1)
             max_d1 = float(np.max(diag1))
-            if max_d1 < 1.8:
+            if max_d1 < safe_tol:
                 return np.arange(n_sub, dtype=np.int64), float("inf"), False
 
         # Fallback: arbitrary numbering, rotations (non-periodic), or shifts.
@@ -413,19 +462,45 @@ class SubstrateReference:
             if exact_map is not None:
                 return exact_map, float("inf"), False
         else:
-            aligned = pos.copy()
+            # Operate in the orthogonalized lattice fractional frame so
+            # rotated cells (e.g. vacuum along Cartesian x or y) align
+            # non-periodic and periodic components along true lattice axes.
+            full, inv_full, _, _, _, _ = self._get_cell_info()
             non_pbc = ~self.pbc
-            if np.any(non_pbc):
-                aligned[:, non_pbc] += self.positions[:, non_pbc].mean(
-                    axis=0
-                ) - aligned[:, non_pbc].mean(axis=0)
-            z_axis = int(np.flatnonzero(non_pbc)[0]) if np.any(non_pbc) else 2
-            anchor = int(np.argmax(aligned[:, z_axis]))
-            z_anc = aligned[anchor, z_axis]
+            if full is not None and inv_full is not None:
+                f_cur = pos @ inv_full
+                f_ref = self.positions @ inv_full
+                if np.any(non_pbc):
+                    f_cur[:, non_pbc] += f_ref[:, non_pbc].mean(axis=0) - f_cur[
+                        :, non_pbc
+                    ].mean(axis=0)
+                aligned = f_cur @ full
+                np_idx = (
+                    int(np.flatnonzero(non_pbc)[0]) if np.any(non_pbc) else 2
+                )
+                proj_cur = f_cur[:, np_idx] * float(
+                    np.linalg.norm(full[np_idx])
+                )
+                proj_ref = f_ref[:, np_idx] * float(
+                    np.linalg.norm(full[np_idx])
+                )
+            else:
+                aligned = pos.copy()
+                if np.any(non_pbc):
+                    aligned[:, non_pbc] += self.positions[:, non_pbc].mean(
+                        axis=0
+                    ) - aligned[:, non_pbc].mean(axis=0)
+                z_axis = (
+                    int(np.flatnonzero(non_pbc)[0]) if np.any(non_pbc) else 2
+                )
+                proj_cur = aligned[:, z_axis]
+                proj_ref = self.positions[:, z_axis]
+            anchor = int(np.argmax(proj_cur))
+            z_anc = float(proj_cur[anchor])
             cand_ref = np.flatnonzero(
                 (self.numbers == nums[anchor])
                 & (
-                    np.abs(self.positions[:, z_axis] - z_anc) < 1.5
+                    np.abs(proj_ref - z_anc) < 1.5
                     if np.any(non_pbc)
                     else np.ones(n_sub, dtype=bool)
                 )
@@ -436,7 +511,12 @@ class SubstrateReference:
                 for r_idx in cand_ref:
                     trial_shift = self.positions[r_idx] - aligned[anchor]
                     if np.any(non_pbc):
-                        trial_shift = np.where(self.pbc, trial_shift, 0.0)
+                        if full is not None and inv_full is not None:
+                            f_sh = trial_shift @ inv_full
+                            f_sh = np.where(self.pbc, f_sh, 0.0)
+                            trial_shift = f_sh @ full
+                        else:
+                            trial_shift = np.where(self.pbc, trial_shift, 0.0)
                     _, d_trial = get_distances(
                         aligned + trial_shift,
                         self.positions,

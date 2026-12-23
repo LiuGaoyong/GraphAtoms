@@ -146,7 +146,7 @@ def _get_list_type(
                 f"Multi-type Union inside list is not supported: {sub_type}"
             )
         sub_type = non_none[0]
-    return pa.list_(_get_pyarrow_type(sub_type, metadata, settings))
+    return pa.list_(_get_pyarrow_type(sub_type, [], settings))
 
 
 def _get_annotated_type(
@@ -158,7 +158,10 @@ def _get_annotated_type(
     metadatas = [
         item.metadata if hasattr(item, "metadata") else [item] for item in args
     ]
-    flat_meta = [item for sublist in metadatas for item in sublist]
+    flat_meta = [
+        *metadata,
+        *[item for sublist in metadatas for item in sublist],
+    ]
     schema_override = _resolve_serialization_json_schema(flat_meta, settings)
     if schema_override is not None:
         return schema_override
@@ -177,9 +180,10 @@ def _get_dict_type(
             f"Dict type must be parameterized: {field_type}"
         )
     key_type, value_type = args
+    val_unwrapped, val_meta, _ = _unwrap_optional_field(value_type, [])
     return pa.map_(
-        _get_pyarrow_type(key_type, metadata, settings),
-        _get_pyarrow_type(value_type, metadata, settings),
+        _get_pyarrow_type(key_type, [], settings),
+        _get_pyarrow_type(val_unwrapped, val_meta, settings),
     )
 
 
@@ -235,7 +239,7 @@ def _resolve_serialization_json_schema(
     for metadata_item in metadata:
         if (
             isinstance(metadata_item, WithJsonSchema)
-            and metadata_item.mode == "serialization"
+            and metadata_item.mode in ("serialization", None)
             and metadata_item.json_schema is not None
         ):
             fdtp = metadata_item.json_schema.get("type", None)
@@ -307,7 +311,7 @@ def _unwrap_optional_field(
         field_type = non_none[0]
         if get_origin(field_type) is Annotated:
             f = FieldInfo.from_annotation(field_type)
-            field_type, metadata = f.annotation, list(f.metadata)
+            field_type, metadata = f.annotation, [*metadata, *list(f.metadata)]
     return field_type, list(metadata), nullable
 
 

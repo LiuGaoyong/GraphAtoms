@@ -24,24 +24,32 @@ __all__ = [
 ]
 
 
-def _handle_with_bond_order(value: float | int) -> int:
+def _handle_with_bond_order(
+    value: float | int, *, allow_zero: bool = True
+) -> int:
     val = float(value)
     if not np.isfinite(val):
         raise ValueError(f"Invalid bond order {value} for bond.")
     rounded = round(val)
-    if abs(val - rounded) < 1e-3 and rounded in (0, 1, 2, 3, 4):
+    valid = (0, 1, 2, 3, 4) if allow_zero else (1, 2, 3, 4)
+    if abs(val - rounded) < 1e-3 and rounded in valid:
         return int(rounded)
     if abs(val - 1.5) < 1e-3:  # aromatic
         return 4
     raise ValueError(f"Invalid bond order {value} for bond.")
 
 
-def _parse_bond_orders(order: np.ndarray | list[float]) -> np.ndarray:
+def _parse_bond_orders(
+    order: np.ndarray | list[float], *, allow_zero: bool = True
+) -> np.ndarray:
     arr = np.asarray(order, dtype=float).ravel()
     if arr.size == 0:
         return np.empty(0, dtype=int)
     return np.fromiter(
-        (_handle_with_bond_order(v) for v in arr.tolist()),
+        (
+            _handle_with_bond_order(v, allow_zero=allow_zero)
+            for v in arr.tolist()
+        ),
         dtype=int,
         count=arr.size,
     )
@@ -81,7 +89,7 @@ def get_sdf_str(
         # MDL V3000 requires valid bond type codes (1=single, not 0).
         order_arr = np.ones_like(source, dtype=int)
     else:
-        order_arr = _parse_bond_orders(order)
+        order_arr = _parse_bond_orders(order, allow_zero=False)
         if order_arr.shape[0] != source.shape[0]:
             raise ValueError("order must have the same length as source.")
     if n_atoms == 0 or source.shape[0] == 0:
@@ -181,6 +189,39 @@ def get_xyz_str(
 #############################################################################
 
 
+_ORGANIC_SUBSET = frozenset({5, 6, 7, 8, 9, 15, 16, 17, 35, 53})
+
+
+def _mark_explicit_valences(rdmol: RDMol) -> RDMol:
+    """Prevent RDKit from adding phantom implicit hydrogens to radicals/metals.
+
+    When bond orders cannot be inferred (open-shell radicals such as OH, CH3,
+    NO, HCO or metal complexes such as Pt-CO), every input atom already has
+    its exact explicit hydrogen set. Setting ``NoImplicit`` and recording
+    unsatisfied organic-subset valence as radical electrons ensures
+    ``MolToSmiles`` emits bracketed atoms (e.g. ``[OH]``, ``[CH3]``,
+    ``[N][O]``, ``[O][C][Pt]``) that round-trip with identical stoichiometry.
+    """
+    pt = Chem.GetPeriodicTable()
+    for atom in rdmol.GetAtoms():
+        atom.SetNoImplicit(True)
+    rdmol.UpdatePropertyCache(strict=False)
+    val_type = getattr(Chem, "ValenceType", None)
+    for atom in rdmol.GetAtoms():
+        z = int(atom.GetAtomicNum())
+        if z in _ORGANIC_SUBSET:
+            def_val = int(pt.GetDefaultValence(z))
+            exp_val = (
+                int(atom.GetValence(val_type.EXPLICIT))
+                if val_type is not None
+                else int(atom.GetExplicitValence())
+            )
+            if exp_val < def_val:
+                atom.SetNumRadicalElectrons(def_val - exp_val)
+    rdmol.UpdatePropertyCache(strict=False)
+    return rdmol
+
+
 def _get_rdmol_without_bonds(
     numbers: np.ndarray,
     geometry: np.ndarray,
@@ -199,7 +240,10 @@ def _get_rdmol_without_bonds(
         )
     rwmol = Chem.RWMol()
     for z in nums.tolist():
-        rwmol.AddAtom(Chem.Atom(int(z)))
+        atom = Chem.Atom(int(z))
+        if not infer_order:
+            atom.SetNoImplicit(True)
+        rwmol.AddAtom(atom)
     conf = Chem.Conformer(n)
     for idx, (x, y, z_coord) in enumerate(geom.tolist()):
         conf.SetAtomPosition(idx, (x, y, z_coord))
@@ -247,6 +291,8 @@ def _get_rdmol_with_bonds(
     rwmol = Chem.RWMol()
     for z in numbers.tolist():
         atom = Chem.Atom(int(z))
+        if not infer_order:
+            atom.SetNoImplicit(True)
         rwmol.AddAtom(atom)
     if geometry is None:
         geom = np.zeros((len(numbers), 3), dtype=float)
@@ -377,6 +423,7 @@ def get_smiles(
     charge: int = 0,
 ) -> str:
     """Convert SMILES string from the given data."""
+    fallback_explicit = False
     if (source is not None) and (target is not None):
         if order is None:
             try:
@@ -391,7 +438,8 @@ def get_smiles(
             except ValueError:
                 # Open-shell radicals (NO, OH, CH3) and transition metals
                 # (Pd2, Pt) lack closed-shell RDKit valences; fall back to
-                # single-bond connectivity instead of failing.
+                # single-bond connectivity with explicit valence/radical
+                # preservation so RDKit never invents implicit hydrogens.
                 src_arr = np.asarray(source, dtype=int).reshape(-1)
                 rdmol = _get_rdmol_with_bonds(
                     numbers=numbers,
@@ -401,6 +449,7 @@ def get_smiles(
                     order=np.ones(len(src_arr), dtype=int),
                     infer_order=False,
                 )
+                fallback_explicit = True
         else:
             rdmol = _get_rdmol_with_bonds(
                 numbers=numbers,
@@ -430,7 +479,12 @@ def get_smiles(
                 infer_order=False,
                 charge=charge,
             )
+            fallback_explicit = True
 
+    if fallback_explicit:
+        _mark_explicit_valences(rdmol)
+        collapsed = Chem.RemoveHs(rdmol, sanitize=False)
+        return str(Chem.MolToSmiles(collapsed, canonical=bool(canonical)))  # type: ignore
     return rdmol2smiles(rdmol=rdmol, canonical=canonical)
 
 
@@ -452,7 +506,10 @@ def rdmol2ase(rdmol: RDMol, conformer_id: int = -1) -> Atoms:
 
 
 def _get_adjacency(rdmol: RDMol) -> sp.coo_array:
-    m = Chem.GetAdjacencyMatrix(rdmol, useBO=True)  # type: ignore
+    has_unspecified = any(
+        b.GetBondType() == Chem.BondType.UNSPECIFIED for b in rdmol.GetBonds()
+    )
+    m = Chem.GetAdjacencyMatrix(rdmol, useBO=not has_unspecified)  # type: ignore
     return sp.coo_array(m)  # type: ignore
 
 

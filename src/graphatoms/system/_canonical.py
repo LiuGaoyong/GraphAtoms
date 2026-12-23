@@ -86,6 +86,20 @@ def _hash_canonical_form(edges: np.ndarray, n: int, colors: np.ndarray) -> str:
     return h.hexdigest()
 
 
+def _dense_bliss_colors(colors: np.ndarray) -> list[int]:
+    """Compress arbitrary int64 colors to dense 0..K-1 int32 ranks for BLISS.
+
+    igraph's C-level BLISS wrapper requires signed 32-bit vertex colors;
+    compressing to contiguous ranks prevents int32 overflow (e.g. for large
+    ``distance_digits`` or hash-derived colors) while preserving exact colour
+    partition equivalence.
+    """
+    if colors.size == 0:
+        return []
+    _, inv = np.unique(colors, return_inverse=True)
+    return inv.astype(int).tolist()
+
+
 def canonical_key(
     g: IGraph,
     colors: list[int] | np.ndarray,
@@ -93,8 +107,11 @@ def canonical_key(
     edges: np.ndarray | None = None,
 ) -> str:
     """BLISS canonical key of a vertex-coloured graph."""
-    color_arr = np.asarray(colors)
-    perm = np.asarray(g.canonical_permutation(color=color_arr), dtype=np.int64)
+    color_arr = np.asarray(colors, dtype=np.int64)
+    perm = np.asarray(
+        g.canonical_permutation(color=_dense_bliss_colors(color_arr)),
+        dtype=np.int64,
+    )
     n = g.vcount()
     if edges is None:
         raw_edges = np.asarray(g.get_edgelist(), dtype=np.int64).reshape(-1, 2)
@@ -116,8 +133,11 @@ def canonical_key_sparse(
     edges: np.ndarray | None = None,
 ) -> str:
     """O(E log E) BLISS canonical key hashed from the sorted canonical edges."""
-    color_arr = np.asarray(colors)
-    perm = np.asarray(g.canonical_permutation(color=color_arr), dtype=np.int64)
+    color_arr = np.asarray(colors, dtype=np.int64)
+    perm = np.asarray(
+        g.canonical_permutation(color=_dense_bliss_colors(color_arr)),
+        dtype=np.int64,
+    )
     n = g.vcount()
     if edges is None:
         raw_edges = np.asarray(g.get_edgelist(), dtype=np.int64).reshape(-1, 2)
@@ -288,10 +308,10 @@ def wl_hashes_from_arrays(
     if depth <= 0:
         return labels
     if edges.size == 0:
-        # Match BondGraph._weisfeiler_lehman_labels exact iteration count even
-        # when the graph has zero edges.
+        # Match BondGraph._weisfeiler_lehman_labels exact iteration count and
+        # delimiter format even when the graph has zero edges.
         for _ in range(depth):
-            labels = [_hash_text(s) for s in labels]
+            labels = [_hash_text(s + "\x00") for s in labels]
         return labels
 
     adj: list[list[int]] = [[] for _ in range(n)]
@@ -302,7 +322,9 @@ def wl_hashes_from_arrays(
 
     for _ in range(depth):
         labels = [
-            _hash_text(labels[u] + "".join(sorted(labels[v] for v in adj[u])))
+            _hash_text(
+                labels[u] + "\x00" + "|".join(sorted(labels[v] for v in adj[u]))
+            )
             for u in range(n)
         ]
     return labels
@@ -338,6 +360,11 @@ def distance_signature_from_arrays(
     quantized = np.round(
         np.asarray(distance, dtype=np.float64).ravel(), distance_digits
     )
+    if len(quantized) != len(edges):
+        raise ValueError(
+            f"distance length ({len(quantized)}) does not match pair "
+            f"({len(edges)})."
+        )
     # Canonicalize -0.0 -> +0.0 so signed zero never splits identical keys.
     quantized = np.where(quantized == 0.0, 0.0, quantized)
     uniq_cols = sorted(set(colour_list))
@@ -364,15 +391,17 @@ def distance_signature_from_arrays(
         )
         ri = rank[i]
         rj = rank[j]
-        lo_r = np.minimum(ri, rj).astype(np.int64)
-        hi_r = np.maximum(ri, rj).astype(np.int64)
-        q_int = np.rint(quantized * scale).astype(np.int64)
-        bkey = (lo_r << 48) | (hi_r << 32) | q_int
+        # Use unsigned uint64 bit-packing so lo_r in [32768, 65535] never sets
+        # the sign bit and triggers arithmetic sign-extension on right shift.
+        lo_r = np.minimum(ri, rj).astype(np.uint64)
+        hi_r = np.maximum(ri, rj).astype(np.uint64)
+        q_int = np.rint(quantized * scale).astype(np.uint64)
+        bkey = (lo_r << np.uint64(48)) | (hi_r << np.uint64(32)) | q_int
         uniq_bkeys = np.unique(bkey)
         fmt = f"{{}}~{{}}:{{:08.{distance_digits}f}}"
-        u_lo = (uniq_bkeys >> 48).tolist()
-        u_hi = ((uniq_bkeys >> 32) & 0xFFFF).tolist()
-        u_q = (uniq_bkeys & 0xFFFFFFFF).tolist()
+        u_lo = (uniq_bkeys >> np.uint64(48)).tolist()
+        u_hi = ((uniq_bkeys >> np.uint64(32)) & np.uint64(0xFFFF)).tolist()
+        u_q = (uniq_bkeys & np.uint64(0xFFFFFFFF)).tolist()
         inv_scale = 1.0 / scale
         uniq_texts = [
             fmt.format(uniq_cols[a], uniq_cols[b], q * inv_scale)

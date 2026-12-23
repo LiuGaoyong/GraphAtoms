@@ -11,7 +11,7 @@ import numpy as np
 import pytest
 from ase.build import fcc111, molecule
 
-from graphatoms._arrayff import (
+from graphatoms.utils._arrayff import (
     ENV_VAR,
     _reset_arrayff_cache,
     active_neighbors_backend,

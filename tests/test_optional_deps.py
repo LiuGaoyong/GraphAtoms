@@ -7,7 +7,7 @@ import pytest
 from ase.build import molecule
 from omegaconf import OmegaConf
 
-from graphatoms._arrayff import _reset_arrayff_cache
+from graphatoms.utils._arrayff import _reset_arrayff_cache
 from graphatoms.parallel import parallel_map
 from graphatoms.system import SysGraph
 from graphatoms.system.database import get_db
@@ -26,7 +26,7 @@ def test_package_imports_and_runs_without_optional_deps() -> None:
         "from ase.build import fcc111\n"
         "import graphatoms\n"
         "from graphatoms import Cluster, System, local_adsorption_keys\n"
-        "from graphatoms._arrayff import (\n"
+        "from graphatoms.utils._arrayff import (\n"
         "    active_neighbors_backend, active_parallel_backend\n"
         ")\n"
         "from graphatoms.geometry import (\n"

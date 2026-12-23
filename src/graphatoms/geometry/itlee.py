@@ -200,10 +200,10 @@ def delta_from_energy_error(lambda_max: float, energy_error: float) -> float:
     Returns:
         The corresponding tolerance in Angstrom.
     """
-    if lambda_max <= 0:
-        raise ValueError("lambda_max must be positive.")
-    if energy_error < 0:
-        raise ValueError("energy_error must be non-negative.")
+    if not np.isfinite(lambda_max) or lambda_max <= 0:
+        raise ValueError("lambda_max must be finite and positive.")
+    if not np.isfinite(energy_error) or energy_error < 0:
+        raise ValueError("energy_error must be finite and non-negative.")
     return sqrt(2.0 * float(energy_error) / float(lambda_max))
 
 
@@ -615,9 +615,15 @@ class ITLEEReference:
         positions: ArrayLike,
         colors: ArrayLike | None = None,
     ) -> None:
-        self.positions = _as_positions(positions, "ref_positions")
+        pos_copy = np.array(
+            _as_positions(positions, "ref_positions"), dtype=float, copy=True
+        )
+        pos_copy.setflags(write=False)
+        self.positions = pos_copy
         self.n = len(self.positions)
-        self.colors = _as_colors(colors, self.n, "ref_colors")
+        col_copy = np.array(_as_colors(colors, self.n, "ref_colors"), copy=True)
+        col_copy.setflags(write=False)
+        self.colors = col_copy
         self._pdist = _condensed_dist(self.positions)
         self._d_cache: np.ndarray | None = None
         self.fingerprint = _fingerprint_from_condensed(
@@ -900,7 +906,7 @@ def itlee_check_rows(
             (st, min(st + rmin_chunk, m)) for st in range(0, m, rmin_chunk)
         ]
         if workers != 1 and len(rmin_ranges) > 1:
-            from graphatoms._exec import _thread_executor
+            from graphatoms.parallel._exec import _thread_executor
 
             n_workers = None if int(workers) <= 0 else int(workers)
             with _thread_executor(
@@ -933,7 +939,7 @@ def itlee_check_rows(
     if len(ranges) == 1:
         return _itlee_rows_batch(ref_c, cur, delta, allow_reflection)
     if workers != 1:
-        from graphatoms._exec import _thread_executor
+        from graphatoms.parallel._exec import _thread_executor
 
         n_workers = None if int(workers) <= 0 else int(workers)
         with _thread_executor(nworkers=n_workers, thread_limit=1) as executor:

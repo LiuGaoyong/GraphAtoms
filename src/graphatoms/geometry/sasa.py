@@ -237,16 +237,57 @@ def local_sasa(
             local_pos.append(p)
             local_radii.append(float(all_radii[orig_atom]))
 
-    nums_arr = np.asarray(local_nums, dtype=int)
-    pos_arr = np.asarray(local_pos, dtype=float).reshape(-1, 3)
+    # Deduplicate coincident spheres across all atoms (not only duplicate
+    # images of the same index) because FreeSASA returns NaN when two distinct
+    # atoms occupy identical coordinates.
+    dedup_nums: list[int] = []
+    dedup_pos: list[np.ndarray] = []
+    dedup_radii: list[float] = []
+    focus_to_dedup: list[int] = []
+    coinc_tol_sq = 1e-10
+    for k in range(len(local_pos)):
+        p = local_pos[k]
+        rad_k = local_radii[k]
+        matched = -1
+        for m_idx, q in enumerate(dedup_pos):
+            diff = p - q
+            if float(np.dot(diff, diff)) < coinc_tol_sq:
+                matched = m_idx
+                break
+        if matched >= 0:
+            if rad_k > dedup_radii[matched]:
+                dedup_radii[matched] = rad_k
+            if k < len(focus):
+                focus_to_dedup.append(matched)
+        else:
+            new_idx = len(dedup_pos)
+            dedup_nums.append(local_nums[k])
+            dedup_pos.append(p)
+            dedup_radii.append(rad_k)
+            if k < len(focus):
+                focus_to_dedup.append(new_idx)
+
+    nums_arr = np.asarray(dedup_nums, dtype=int)
+    pos_arr = np.asarray(dedup_pos, dtype=float).reshape(-1, 3)
     rdmol = rdutils._get_rdmol_without_bonds(nums_arr, pos_arr)
     sasa_all = rdutils.get_atomic_sasa(
         rdmol,
         probe_radius=float(probe_radius),
-        radii=local_radii,
+        radii=dedup_radii,
         copy=False,
     )
-    sasa_unique = np.asarray(sasa_all[: len(focus)], dtype=float)
+    # Coincident focus atoms share the same geometric sphere; attribute zero
+    # extra area if strictly inside a larger coincident sphere, otherwise
+    # report the deduplicated finite sphere SASA.
+    sasa_unique = np.asarray(
+        [
+            sasa_all[focus_to_dedup[k]]
+            if local_radii[k] >= dedup_radii[focus_to_dedup[k]] - 1e-12
+            else 0.0
+            for k in range(len(focus))
+        ],
+        dtype=float,
+    )
     return sasa_unique[inv_focus]
 
 
@@ -320,7 +361,10 @@ def adsorption_contact_area(
             raise IndexError(
                 f"adsorbate_indices out of bounds for product of size {n_p}."
             )
-        ads_idx = np.unique(ads_raw)
+        if np.unique(ads_raw).size != ads_raw.size:
+            raise ValueError("adsorbate_indices must not contain duplicates.")
+        # Preserve caller order so radii[ads_idx] stays aligned 1-to-1 with gas.
+        ads_idx = ads_raw
         if ads_idx.size != n_g:
             raise ValueError(
                 f"adsorbate_indices has {ads_idx.size} atoms, expected {n_g}."
@@ -334,7 +378,9 @@ def adsorption_contact_area(
                 f"match len(reactant) ({n_r})."
             )
 
+    nums_r, pos_r, cell_r, pbc_r = _extract_sasa_arrays(reactant)
     nums_p, pos_p, cell_p, pbc_p = _extract_sasa_arrays(product)
+    nums_g, pos_g, cell_g, pbc_g = _extract_sasa_arrays(gas)
     periodic_p = pbc_p & np.any(cell_p != 0.0, axis=1)
     is_per = bool(np.any(periodic_p))
 
@@ -349,9 +395,28 @@ def adsorption_contact_area(
             raise ValueError(
                 f"radii has length {len(prod_radii)}, expected {n_p}."
             )
-        r_radii = prod_radii[sub_in_prod]
         p_radii = prod_radii
         g_radii = prod_radii[ads_idx]
+        r_radii = prod_radii[sub_in_prod]
+
+    # Map product substrate atoms to reactant substrate atoms when reordered.
+    sub_nums_p = nums_p[sub_in_prod]
+    sub_pos_p = pos_p[sub_in_prod]
+    r_to_p_aligned = np.array_equal(nums_r, sub_nums_p)
+    sub_perm_r: np.ndarray | None = None
+    if not r_to_p_aligned:
+        if not np.array_equal(np.sort(nums_r), np.sort(sub_nums_p)):
+            raise ValueError(
+                "Reactant and product substrate compositions do not match."
+            )
+        from graphatoms.system._substrate_ref import SubstrateReference
+
+        ref = SubstrateReference.from_substrate(reactant)
+        sub_perm_r = ref.map_indices(sub_nums_p, sub_pos_p)
+        if r_radii is not None:
+            r_radii_mapped = np.empty_like(r_radii)
+            r_radii_mapped[sub_perm_r] = r_radii
+            r_radii = r_radii_mapped
 
     min_cut = _min_occlusion_cutoff(
         prod_radii[ads_idx], prod_radii, float(probe_radius)
@@ -360,9 +425,9 @@ def adsorption_contact_area(
         min_cut if shell_cutoff is None else max(float(shell_cutoff), min_cut)
     )
 
-    # Any substrate atom farther than `eff_cutoff` from all adsorbate atoms
-    # cannot be occluded by the adsorbate and has identical SASA in R and P.
-    sub_pos_p = pos_p[sub_in_prod]
+    # Identify substrate atoms within eff_cutoff of the adsorbate, PLUS any
+    # substrate atoms whose coordinates relaxed noticeably between R and P
+    # (and their eff_cutoff neighbors) so far-field cancellation stays exact.
     if len(sub_in_prod) > 256:
         cand_sub = aabb_mic_candidates(
             sub_pos_p, pos_p[ads_idx], cell_p, periodic_p, eff_cutoff
@@ -374,7 +439,7 @@ def adsorption_contact_area(
             pbc=periodic_p if is_per else False,
             cutoff=eff_cutoff,
         )
-        site_r_idx = np.unique(cand_sub[j_loc])
+        active_sub_local = np.unique(cand_sub[j_loc])
     else:
         _, j_sub, _ = mic_pairs_within(
             pos_p[ads_idx],
@@ -383,8 +448,45 @@ def adsorption_contact_area(
             pbc=periodic_p if is_per else False,
             cutoff=eff_cutoff,
         )
-        site_r_idx = np.unique(j_sub)
-    site_p_idx = sub_in_prod[site_r_idx]
+        active_sub_local = np.unique(j_sub)
+
+    if n_r > 0:
+        from graphatoms.geometry.neighbors import displacements_mic
+
+        r_matched_pos = pos_r[sub_perm_r] if sub_perm_r is not None else pos_r
+        if is_per:
+            d_rel = displacements_mic(
+                sub_pos_p - r_matched_pos, cell_p, periodic_p
+            )
+        else:
+            d_rel = sub_pos_p - r_matched_pos
+        moved = np.flatnonzero(np.linalg.norm(d_rel, axis=1) > 1e-3)
+        if moved.size:
+            _, j_mov_p, _ = mic_pairs_within(
+                sub_pos_p[moved],
+                sub_pos_p,
+                cell=cell_p if is_per else None,
+                pbc=periodic_p if is_per else False,
+                cutoff=eff_cutoff,
+            )
+            periodic_r = pbc_r & np.any(cell_r != 0.0, axis=1)
+            _, j_mov_r, _ = mic_pairs_within(
+                r_matched_pos[moved],
+                r_matched_pos,
+                cell=cell_r if np.any(periodic_r) else None,
+                pbc=periodic_r if np.any(periodic_r) else False,
+                cutoff=eff_cutoff,
+            )
+            active_sub_local = np.unique(
+                np.concatenate([active_sub_local, moved, j_mov_p, j_mov_r])
+            )
+
+    site_p_idx = sub_in_prod[active_sub_local]
+    site_r_idx = (
+        sub_perm_r[active_sub_local]
+        if sub_perm_r is not None
+        else active_sub_local
+    )
 
     sasa_r = (
         float(
@@ -409,9 +511,23 @@ def adsorption_contact_area(
             radii=p_radii,
         ).sum()
     )
+    # Always evaluate isolated gas SASA without periodic self-image occlusion
+    # (unwrapping first if the gas carries a periodic box).
+    periodic_g = pbc_g & np.any(cell_g != 0.0, axis=1)
+    if np.any(periodic_g):
+        from ase import Atoms as AseAtoms
+
+        iso_pos_g = _unwrap_focus_positions(
+            pos_g, np.arange(n_g, dtype=np.intp), cell_g, periodic_g
+        )
+        iso_gas: SysGraph | Atoms = AseAtoms(
+            numbers=nums_g, positions=iso_pos_g, pbc=False
+        )
+    else:
+        iso_gas = gas
     sasa_g = float(
         local_sasa(
-            gas,
+            iso_gas,
             np.arange(n_g, dtype=np.intp),
             probe_radius=probe_radius,
             shell_cutoff=eff_cutoff,

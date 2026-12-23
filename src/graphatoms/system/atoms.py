@@ -62,10 +62,14 @@ class Box(OurFrozenModel):
 
     @cached_property
     def ase_pbc(self) -> np.ndarray:
-        """Per-axis periodic flags as a (3,) bool array, for ``ase.Atoms``."""
-        if self.pbc is None:
-            return np.zeros(3, dtype=bool)
-        return np.asarray(self.pbc, dtype=bool)
+        """Per-axis periodic flags as a read-only (3,) bool array."""
+        arr = (
+            np.zeros(3, dtype=bool)
+            if self.pbc is None
+            else np.array(self.pbc, dtype=bool, copy=True)
+        )
+        arr.setflags(write=False)
+        return arr
 
     @cached_property
     def cellpar(self) -> tuple[float, float, float, float, float, float]:
@@ -97,7 +101,9 @@ class Box(OurFrozenModel):
 
     @cached_property
     def ase_cell(self) -> Cell:
-        return Cell.new(self.cell)
+        c = Cell.new(self.cell)
+        c.array.setflags(write=False)
+        return c
 
     @cached_property
     def pmg_lattice(self) -> "Lattice":
@@ -169,7 +175,9 @@ class Energetics(OurFrozenModel):
     @cached_property
     def FQ(self) -> NDArray:
         if self.frequencies is None:
-            return np.full(self.natoms * 3, np.nan)
+            arr = np.full(self.natoms * 3, np.nan)
+            arr.setflags(write=False)
+            return arr
         return self.frequencies
 
     @validate_call
@@ -182,25 +190,38 @@ class Energetics(OurFrozenModel):
         """Whether the system is a converged local minimum.
 
         Criteria:
-            a) ``energy`` is not ``None``.
+            a) ``energy`` is finite (not ``None`` or ``NaN``).
             b) For ``natoms == 1``: ``fmax`` is either ``None`` or
                ``<= fmax`` (a single isolated atom has no internal vibrations).
             c) For ``natoms > 1``: ``fmax`` is not ``None`` and ``<= fmax``,
-               and (unless ``only_force=True``) ``frequencies`` is non-empty
-               with ``min(frequencies) > -fqmin``.
+               and (unless ``only_force=True``) ``frequencies`` is non-empty,
+               finite, with ``min(frequencies) > -fqmin``.
         """
-        if self.natoms == 0 or self.energy is None:
+        if (
+            self.natoms == 0
+            or self.energy is None
+            or not np.isfinite(self.energy)
+        ):
             return False
         if self.natoms == 1:
-            return self.fmax is None or self.fmax <= abs(float(fmax))
-        if self.fmax is None or self.fmax > abs(float(fmax)):
+            return self.fmax is None or (
+                np.isfinite(self.fmax) and self.fmax <= abs(float(fmax))
+            )
+        if (
+            self.fmax is None
+            or not np.isfinite(self.fmax)
+            or self.fmax > abs(float(fmax))
+        ):
             return False
         if only_force:
             return True
         if self.frequencies is None or self.frequencies.size == 0:
             return False
+        freqs_arr = np.asarray(self.frequencies, dtype=float).ravel()
+        if not bool(np.all(np.isfinite(freqs_arr))):
+            return False
         min_abs_freq = abs(float(fqmin))
-        min_freq = float(np.min(self.frequencies))
+        min_freq = float(np.min(freqs_arr))
         return min_freq > 0 or abs(min_freq) < min_abs_freq
 
     @validate_call
@@ -212,18 +233,18 @@ class Energetics(OurFrozenModel):
         """Whether the system is a first-order transition state (saddle point).
 
         Criteria:
-            a) ``natoms > 1`` and ``energy`` is not ``None``.
-            b) ``fmax`` is not ``None`` and ``<= fmax``.
-            c) ``frequencies`` is non-empty and has **exactly one** imaginary
-               mode strictly below ``-fqmin`` (all remaining modes are
-               ``> -fqmin``, tolerating zero trans/rot modes or tiny numerical
-               Hessian noise).
+            a) ``natoms > 1`` and ``energy`` is finite.
+            b) ``fmax`` is finite and ``<= fmax``.
+            c) ``frequencies`` is non-empty, finite, and has **exactly one**
+               imaginary mode strictly below ``-fqmin``.
         """
         if self.natoms is not None and self.natoms <= 1:
             return False
         if (
             self.energy is None
+            or not np.isfinite(self.energy)
             or self.fmax is None
+            or not np.isfinite(self.fmax)
             or self.fmax > abs(float(fmax))
             or self.frequencies is None
         ):
@@ -232,10 +253,11 @@ class Energetics(OurFrozenModel):
 
     @staticmethod
     def _check_freqs(freqs: NDArray, fqmin: PositiveFloat = 20.0) -> bool:
-        """True if exactly one mode is imaginary strictly below ``-fqmin``."""
-        ordered = np.sort(np.asarray(freqs, dtype=float).ravel())
-        if ordered.size == 0:
+        """True if all freqs are finite and exactly one is < ``-fqmin``."""
+        arr = np.asarray(freqs, dtype=float).ravel()
+        if arr.size == 0 or not bool(np.all(np.isfinite(arr))):
             return False
+        ordered = np.sort(arr)
         thresh = -abs(float(fqmin))
         if ordered[0] >= thresh:
             return False  # no clearly imaginary mode
@@ -500,7 +522,18 @@ class Structure(Matter, Box, Energetics):
             if "energy" not in given and "energy" in result:
                 dct["energy"] = result["energy"]
             if "fmax" not in given and "forces" in result:
-                fnorm = np.linalg.norm(result["forces"], axis=1)
+                forces = np.array(result["forces"], dtype=float, copy=True)
+                if forces.ndim == 2 and len(forces) == len(atoms):
+                    from ase.constraints import FixAtoms
+
+                    for constraint in atoms.constraints:
+                        if isinstance(constraint, FixAtoms):
+                            idx_fix = np.asarray(
+                                constraint.index, dtype=np.intp
+                            ).ravel()
+                            if idx_fix.size:
+                                forces[idx_fix] = 0.0
+                fnorm = np.linalg.norm(forces, axis=1)
                 dct["fmax"] = float(np.max(fnorm)) if fnorm.size else 0.0
         return dct
 

@@ -30,7 +30,7 @@
 
 1. **默认安全可组合（`workers=1`）**：所有单对象算子默认 `workers=1`，确保嵌套在外层 `joblib`、`ray`、`dask-mpi` 或 `mpi` 分布式作业中时绝不发生线程/进程超配风暴。
 2. **本地独立自包含，安装 `arrayff>=0.4.0` 自动解锁分布式**：
-   - **内置本地引擎（`_parallel_builtin.py`，零 `arrayff` 依赖）**：支持 `"serial"`、`"thread"`、`"multiprocessing"`（`"process"` / `"mp"`，`spawn` + BLAS 线程限流 + 每工作进程单次 `shared_state`/`state_factory` 广播）与 `"joblib"`。
+   - **内置本地引擎（`parallel/_builtin.py`，零 `arrayff` 依赖）**：支持 `"serial"`、`"thread"`、`"multiprocessing"`（`"process"` / `"mp"`，`spawn` + BLAS 线程限流 + 每工作进程单次 `shared_state`/`state_factory` 广播）与 `"joblib"`。
    - **优先委托 `arrayff.parallel`**：只要环境已安装 `arrayff>=0.4.0` 且未设置 `GRAPHATOMS_USE_ARRAYFF=0`，全仓并发入口（`check_atoms_is_inner`、`itlee_check_rows`、`Cluster.batch_from_select`、`DatabaseABC.add_many`、`DirDB` 与 `graphatoms.parallel.*`）自动路由至 `arrayff.parallel`，同步解锁 `"ray"`、`"dask"`、`"dask-mpi"` 与 `"mpi"` 多节点后端。
 
 ### 不同算子的后端选型建议

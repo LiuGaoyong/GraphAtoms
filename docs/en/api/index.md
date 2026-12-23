@@ -19,7 +19,7 @@ four reference sections:
   sampling.
 - **[Databases & Parallel (`database` / `parallel`)](database-and-parallel.md)**
   — `get_db`, `DatabaseABC`, `DictDB`, `DirDB`, `AseH5DB`, `AseSqliteDB`,
-  `migrate_keys`, `graphatoms.parallel` batch helpers, and `graphatoms._arrayff`
+  `migrate_keys`, `graphatoms.parallel` batch helpers, and `graphatoms.utils._arrayff`
   optional-backend inspection utilities.
 - **[Base Models & Utilities (`base` / `arrayapi` / `utils`)](base-and-utils.md)**
   — `OurBaseModel`, `OurFrozenModel`, `NDArray`, `PydanticConvertFactoryMixin`,

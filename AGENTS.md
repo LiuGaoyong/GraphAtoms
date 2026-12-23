@@ -50,9 +50,10 @@ src/graphatoms/      # the package (the only thing shipped in the wheel)
   arrayapi/          # array-API namespace helpers; typing.py is vendored
   base/              # pydantic/numpydantic base models and serialization
   geometry/          # bond list, inner/outer detection, MIC, rotation, ITLEE
+  parallel/          # parallel_map, batch facades, Layer-0 _exec & _builtin
   system/            # Structure, BondGraph, SysGraph, System, Cluster, Gas
     database/        # memory, folder, HDF5 and SQLite storage backends
-  utils/             # bytes/hash helpers, Hydra parser, RDKit utils, subgraph
+  utils/             # _arrayff probe, bytes/hash, Hydra parser, RDKit, subgraph
 tests/               # pytest suite; test data lives in tests/data/
 benchmarks/          # performance benchmarks and comparison scripts
 ```

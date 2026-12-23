@@ -57,13 +57,36 @@ def hydra_parse(
             "pip install graphatoms[hydra]"
         ) from err
     syscfg = OmegaConf.to_container(cfg, resolve=True)
-    if isinstance(syscfg, Mapping) and isinstance(syscfg.get("_target_"), str):
-        target_obj = _locate(syscfg["_target_"])
-        if isinstance(target_obj, type) and not issubclass(target_obj, cls):
-            raise TypeError(
-                f"Refusing to instantiate {target_obj.__name__}: "
-                f"expected a subclass of {cls.__name__}."
-            )
+
+    def _validate_targets(node: Any, *, expected_cls: type | None) -> None:
+        if isinstance(node, Mapping):
+            if "_target_" in node:
+                raw_target = node["_target_"]
+                if not isinstance(raw_target, str):
+                    raise TypeError(
+                        f"Invalid _target_ value {raw_target!r}; expected str."
+                    )
+                target_obj = _locate(raw_target)
+                if not isinstance(target_obj, type):
+                    raise TypeError(
+                        f"Refusing to instantiate non-class target "
+                        f"{raw_target!r}."
+                    )
+                if expected_cls is not None and not issubclass(
+                    target_obj, expected_cls
+                ):
+                    raise TypeError(
+                        f"Refusing to instantiate {target_obj.__name__}: "
+                        f"expected a subclass of {expected_cls.__name__}."
+                    )
+            for key, val in node.items():
+                if key != "_target_":
+                    _validate_targets(val, expected_cls=None)
+        elif isinstance(node, list | tuple):
+            for item in node:
+                _validate_targets(item, expected_cls=None)
+
+    _validate_targets(syscfg, expected_cls=cls)
     with _WARNINGS_LOCK, warnings.catch_warnings():
         warnings.filterwarnings("ignore", category=FutureWarning)
         datamodule = instantiate(syscfg, **kw)

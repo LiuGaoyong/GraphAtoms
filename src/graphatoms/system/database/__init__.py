@@ -59,6 +59,7 @@ def get_db(
     *,
     shard_depth: int = 1,
     key_method: Literal["bliss", "bliss_sparse"] = "bliss",
+    read_only: bool = False,
 ) -> DatabaseABC:
     """Open (or create) a database.
 
@@ -76,6 +77,8 @@ def get_db(
             backends (``0``, ``1`` default, or ``2``).
         key_method: Canonical key method (``"bliss"`` default or
             ``"bliss_sparse"``).
+        read_only: If ``True`` (supported for ``sqlite`` and ``hdf5``), open
+            an existing database strictly read-only without modifying it.
 
     Raises:
         ValueError: For an unknown ``format`` or a missing ``path``.
@@ -106,6 +109,7 @@ def get_db(
             append=append,
             use_positions_uuid=use_positions_uuid,
             key_method=key_method,
+            read_only=read_only,
         )
     if fmt in ("hdf5", "h5"):
         from .hdf5 import AseH5DB

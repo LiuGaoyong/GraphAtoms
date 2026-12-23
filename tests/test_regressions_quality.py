@@ -44,13 +44,17 @@ class _MockModel(OurBaseModel):
 
 
 def test_model_eq_numeric_tolerance_and_arrays() -> None:
-    assert _MockModel(val=1.0) == _MockModel(val=1.0 + 1e-12)
-    assert _MockModel(val=1.0) != _MockModel(val=1.0 + 1e-8)
+    # v4.2: __eq__ is exact (preserving a == b => hash(a) == hash(b)),
+    # while is_close() provides symmetric approximate equality.
+    assert _MockModel(val=1.0) != _MockModel(val=1.0 + 1e-12)
+    assert _MockModel(val=1.0).is_close(_MockModel(val=1.0 + 1e-12))
+    assert not _MockModel(val=1.0).is_close(_MockModel(val=1.0 + 1e-3))
     assert _MockModel(val=True) != _MockModel(val=1)
     assert _MockModel(val=float("nan")) != _MockModel(val=float("nan"))
     arr = np.array([1.0, 2.0])
-    assert _MockModel(val=arr) == _MockModel(val=arr + 1e-12)
-    assert _MockModel(val=arr) != _MockModel(val=arr + 1e-3)
+    assert _MockModel(val=arr) == _MockModel(val=arr.copy())
+    assert _MockModel(val=arr).is_close(_MockModel(val=arr + 1e-12))
+    assert not _MockModel(val=arr).is_close(_MockModel(val=arr + 1e-3))
     names = np.array(["a", "b"])
     assert _MockModel(val=names) == _MockModel(val=names.copy())
     assert _MockModel(val=names) != _MockModel(val=np.array(["a", "c"]))
@@ -58,8 +62,7 @@ def test_model_eq_numeric_tolerance_and_arrays() -> None:
 
 def test_model_to_dict_empty_and_non_string_list() -> None:
     assert _MockModel(val=[]).to_dict()["val"] == []
-    with pytest.raises(TypeError, match=r"list\[str\]"):
-        _MockModel(val=[1, 2]).to_dict()
+    assert _MockModel(val=[1, 2]).to_dict()["val"] == [1, 2]
 
 
 def test_read_npz_closes_file_handle(tmp_path, monkeypatch) -> None:

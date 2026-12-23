@@ -165,7 +165,7 @@ def _validate_match_args(
                 "The target must be a full system (its bonds must match "
                 "its stored coordination)."
             )
-        if not pattern.check_induced_graph():
+        if pattern.coordination is None:
             raise ValueError(
                 "The pattern must be a cut-out with stored coordination "
                 "(e.g. from Cluster.select)."
@@ -189,7 +189,7 @@ def _validate_match_args(
             raise ValueError(
                 "Only non-CN instance of BondGraph can call this method."
             )
-        if not pattern.check_induced_graph():
+        if pattern.coordination is None:
             raise ValueError("Only has-CN instance can be set as pattern.")
 
 
@@ -280,6 +280,17 @@ def _dispatch_get_match_mode(
         idxs = np.asarray(subset_idxs, dtype=row_dtype)
         if use_itlee:
             sub_colors = target.node_colors[idxs]
+            # When must_intersect + unique_sites are combined with a positive
+            # tolerance, keep RMSD metrics through filtering so site
+            # deduplication still selects the lowest-RMSD mapping per site.
+            need_rmsd_dedup = (
+                must_mask is not None
+                and unique_sites
+                and not return_metrics
+                and not only_count
+                and tolerance is not None
+                and float(tolerance) > 0
+            )
             res = match_itlee(
                 pattern=pattern,
                 pattern4match=target_sub,
@@ -292,7 +303,7 @@ def _dispatch_get_match_mode(
                 verify_exact=verify_exact,
                 relax_coordination=relax_coordination,
                 allow_reflection=allow_reflection,
-                return_metrics=return_metrics,
+                return_metrics=return_metrics or need_rmsd_dedup,
                 max_branches=max_branches,
                 backend=backend,
                 induced=induced,
@@ -301,7 +312,7 @@ def _dispatch_get_match_mode(
             )
             if res is None or isinstance(res, int):
                 return res
-            if return_metrics:
+            if return_metrics or need_rmsd_dedup:
                 assert isinstance(res, list)  # noqa: S101
                 mapped_metrics = [
                     (idxs[np.asarray(mapping, dtype=int)], rmsd)
@@ -317,7 +328,19 @@ def _dispatch_get_match_mode(
                         return None
                     if unique_sites:
                         mapped_metrics = _dedup_metric_sites(mapped_metrics)
-                return mapped_metrics
+                if return_metrics:
+                    return mapped_metrics
+                rows_dedup = np.asarray(
+                    [m for m, _ in mapped_metrics], dtype=int
+                ).reshape(-1, pattern.natoms)
+                return _format_match_result(
+                    rows_dedup,
+                    natoms=target.natoms,
+                    n_pattern=pattern.natoms,
+                    only_count=only_count,
+                    unique_sites=False,
+                    return_match_target=return_match_target,
+                )
             rows_global = idxs[np.asarray(res, dtype=int)]
             if must_mask is not None:
                 rows_global = rows_global[
@@ -384,6 +407,14 @@ def _dispatch_get_match_mode(
             return_metrics=return_metrics,
             return_match_target=return_match_target,
         )
+        need_rmsd_dedup_full = (
+            must_mask is not None
+            and unique_sites
+            and not return_metrics
+            and not only_count
+            and tolerance is not None
+            and float(tolerance) > 0
+        )
         res_full = match_itlee(
             pattern=pattern,
             pattern4match=target,
@@ -398,7 +429,7 @@ def _dispatch_get_match_mode(
             verify_exact=verify_exact,
             relax_coordination=relax_coordination,
             allow_reflection=allow_reflection,
-            return_metrics=return_metrics,
+            return_metrics=return_metrics or need_rmsd_dedup_full,
             max_branches=max_branches,
             backend=backend,
             induced=induced,
@@ -406,7 +437,7 @@ def _dispatch_get_match_mode(
         )
         if must_mask is None or res_full is None or isinstance(res_full, int):
             return res_full
-        if return_metrics:
+        if return_metrics or need_rmsd_dedup_full:
             assert isinstance(res_full, list)  # noqa: S101
             filtered = [
                 (m, r)
@@ -417,7 +448,19 @@ def _dispatch_get_match_mode(
                 return None
             if unique_sites:
                 filtered = _dedup_metric_sites(filtered)
-            return filtered
+            if return_metrics:
+                return filtered
+            rows_dedup_full = np.asarray(
+                [m for m, _ in filtered], dtype=int
+            ).reshape(-1, pattern.natoms)
+            return _format_match_result(
+                rows_dedup_full,
+                natoms=target.natoms,
+                n_pattern=pattern.natoms,
+                only_count=only_count,
+                unique_sites=False,
+                return_match_target=return_match_target,
+            )
         rows_f = np.asarray(res_full)
         rows_f = rows_f[np.any(must_mask[rows_f], axis=1)]
         return _format_match_result(

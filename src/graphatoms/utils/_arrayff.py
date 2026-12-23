@@ -38,7 +38,9 @@ _REQUIRED_PARALLEL: tuple[str, ...] = (
 
 _UNSET = object()
 _NEIGHBORS_MOD: ModuleType | object | None = _UNSET
+_NEIGHBORS_ERR: BaseException | None = None
 _PARALLEL_MOD: ModuleType | object | None = _UNSET
+_PARALLEL_ERR: BaseException | None = None
 
 __all__ = [
     "ENV_VAR",
@@ -82,24 +84,37 @@ def get_arrayff_neighbors() -> ModuleType | None:
     automatically resolve to ``None`` so ``graphatoms`` falls back cleanly
     to its built-in MIC implementation.
     """
-    global _NEIGHBORS_MOD
+    global _NEIGHBORS_MOD, _NEIGHBORS_ERR
     mode = _mode()
     if mode == "builtin":
         return None
-    if _NEIGHBORS_MOD is _UNSET:
+    cached = _NEIGHBORS_MOD
+    err: BaseException | None = None
+    if cached is _UNSET:
         with _PROBE_LOCK:
-            if _NEIGHBORS_MOD is _UNSET:
+            cached = _NEIGHBORS_MOD
+            if cached is _UNSET:
                 try:
                     mod = importlib.import_module("arrayff.neighbors")
                     if all(hasattr(mod, name) for name in _REQUIRED_NEIGHBORS):
                         _NEIGHBORS_MOD = mod
+                        _NEIGHBORS_ERR = None
                     else:
                         _NEIGHBORS_MOD = None
-                except ImportError:
+                        _NEIGHBORS_ERR = None
+                except ImportError as exc:
                     _NEIGHBORS_MOD = None
-    if _NEIGHBORS_MOD is None and mode == "require":
+                    _NEIGHBORS_ERR = exc
+                cached = _NEIGHBORS_MOD
+            err = _NEIGHBORS_ERR
+    elif cached is None and mode == "require":
+        with _PROBE_LOCK:
+            err = _NEIGHBORS_ERR
+    if cached is None and mode == "require":
+        if err is not None:
+            raise ImportError(_require_message("neighbors")) from err
         raise ImportError(_require_message("neighbors"))
-    return _NEIGHBORS_MOD  # type: ignore[return-value]
+    return cached  # type: ignore[return-value]
 
 
 def get_arrayff_parallel() -> ModuleType | None:
@@ -109,13 +124,16 @@ def get_arrayff_parallel() -> ModuleType | None:
     enabled via :data:`ENV_VAR`. Uses ``__all__`` inspection so probing does
     not eagerly load unused optional backends inside ``arrayff.parallel``.
     """
-    global _PARALLEL_MOD
+    global _PARALLEL_MOD, _PARALLEL_ERR
     mode = _mode()
     if mode == "builtin":
         return None
-    if _PARALLEL_MOD is _UNSET:
+    cached = _PARALLEL_MOD
+    err: BaseException | None = None
+    if cached is _UNSET:
         with _PROBE_LOCK:
-            if _PARALLEL_MOD is _UNSET:
+            cached = _PARALLEL_MOD
+            if cached is _UNSET:
                 try:
                     mod = importlib.import_module("arrayff.parallel")
                     exported = set(getattr(mod, "__all__", ()))
@@ -124,13 +142,23 @@ def get_arrayff_parallel() -> ModuleType | None:
                         for name in _REQUIRED_PARALLEL
                     ):
                         _PARALLEL_MOD = mod
+                        _PARALLEL_ERR = None
                     else:
                         _PARALLEL_MOD = None
-                except ImportError:
+                        _PARALLEL_ERR = None
+                except ImportError as exc:
                     _PARALLEL_MOD = None
-    if _PARALLEL_MOD is None and mode == "require":
+                    _PARALLEL_ERR = exc
+                cached = _PARALLEL_MOD
+            err = _PARALLEL_ERR
+    elif cached is None and mode == "require":
+        with _PROBE_LOCK:
+            err = _PARALLEL_ERR
+    if cached is None and mode == "require":
+        if err is not None:
+            raise ImportError(_require_message("parallel")) from err
         raise ImportError(_require_message("parallel"))
-    return _PARALLEL_MOD  # type: ignore[return-value]
+    return cached  # type: ignore[return-value]
 
 
 def has_arrayff_neighbors() -> bool:
@@ -155,10 +183,12 @@ def active_parallel_backend() -> Literal["arrayff", "builtin"]:
 
 def _reset_arrayff_cache() -> None:
     """Clear cached backend probes and lazy neighbor re-exports (for tests)."""
-    global _NEIGHBORS_MOD, _PARALLEL_MOD
+    global _NEIGHBORS_MOD, _NEIGHBORS_ERR, _PARALLEL_MOD, _PARALLEL_ERR
     with _PROBE_LOCK:
         _NEIGHBORS_MOD = _UNSET
+        _NEIGHBORS_ERR = None
         _PARALLEL_MOD = _UNSET
+        _PARALLEL_ERR = None
     nbr_mod = sys.modules.get("graphatoms.geometry.neighbors")
     if nbr_mod is not None:
         clear_fn = getattr(nbr_mod, "_clear_delegated_cache", None)

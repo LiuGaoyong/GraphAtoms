@@ -70,7 +70,7 @@ export GRAPHATOMS_USE_ARRAYFF=require
 ```
 
 ```python
-from graphatoms._arrayff import (
+from graphatoms.utils._arrayff import (
     active_neighbors_backend,
     active_parallel_backend,
 )

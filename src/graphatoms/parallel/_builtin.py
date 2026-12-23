@@ -1,9 +1,9 @@
 """Built-in local parallel execution layer (zero ``arrayff`` dependency).
 
-Provides thread, spawn-multiprocessing, and joblib execution with BLAS thread
-pinning and once-per-worker ``shared_state`` / ``state_factory`` broadcasting.
-Used automatically when optional ``arrayff>=0.4.0`` is not installed or
-disabled via ``GRAPHATOMS_USE_ARRAYFF=0``.
+Provides thread, spawn-multiprocessing, and joblib execution with thread-safe
+BLAS thread pinning and once-per-worker ``shared_state`` / ``state_factory``
+broadcasting. Used automatically when optional ``arrayff>=0.4.0`` is not
+installed or disabled via ``GRAPHATOMS_USE_ARRAYFF=0``.
 """
 
 from __future__ import annotations
@@ -14,7 +14,7 @@ import os
 import threading
 import uuid
 from collections import OrderedDict
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Iterator
 from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
 from typing import Any, cast
 
@@ -58,11 +58,23 @@ _JOBLIB_STATE_CACHE: OrderedDict[str, Any] = OrderedDict()
 _JOBLIB_PINNED_THREADS: int | None = None
 _JOBLIB_CACHE_LIMIT = 8
 
+# Thread-safe reference-counted BLAS threadpool controller.
+_BLAS_REF_LOCK = threading.Lock()
+_BLAS_ACTIVE_LIMITS: list[int] = []
+_BLAS_BASELINE_CM: Any = None
+_BLAS_CURRENT_LIMIT: int | None = None
+
 
 def _clear_forked_caches() -> None:
-    global _JOBLIB_PINNED_THREADS
+    global _JOBLIB_LOCK, _JOBLIB_PINNED_THREADS
+    global _BLAS_REF_LOCK, _BLAS_BASELINE_CM, _BLAS_CURRENT_LIMIT
+    _JOBLIB_LOCK = threading.Lock()
     _JOBLIB_STATE_CACHE.clear()
     _JOBLIB_PINNED_THREADS = None
+    _BLAS_REF_LOCK = threading.Lock()
+    _BLAS_ACTIVE_LIMITS.clear()
+    _BLAS_BASELINE_CM = None
+    _BLAS_CURRENT_LIMIT = None
 
 
 if hasattr(os, "register_at_fork"):
@@ -106,27 +118,84 @@ def _detect_available_cpus() -> int:
     return max(1, os.cpu_count() or 1)
 
 
+def _validate_workers(workers: int | None) -> int | None:
+    """Validate ``workers``: ``None``, ``-1``, ``0``, or positive ``int``."""
+    if workers is None:
+        return None
+    if isinstance(workers, bool) or not isinstance(workers, int):
+        raise TypeError(
+            f"workers must be an int or None, got {type(workers).__name__} "
+            f"({workers!r})."
+        )
+    if workers < -1:
+        raise ValueError(f"workers must be >= -1 or None, got {workers!r}.")
+    return workers
+
+
+def _validate_chunksize(chunksize: int | None) -> int | None:
+    """Validate ``chunksize``: ``None`` or positive ``int``."""
+    if chunksize is None:
+        return None
+    if isinstance(chunksize, bool) or not isinstance(chunksize, int):
+        raise TypeError(
+            f"chunksize must be a positive int or None, got "
+            f"{type(chunksize).__name__} ({chunksize!r})."
+        )
+    if chunksize <= 0:
+        raise ValueError(f"chunksize must be >= 1, got {chunksize!r}.")
+    return chunksize
+
+
 def _resolve_nworkers(workers: int | None, n_items: int | None = None) -> int:
-    n = (
-        _detect_available_cpus()
-        if workers is None or int(workers) <= 0
-        else int(workers)
-    )
+    w = _validate_workers(workers)
+    n = _detect_available_cpus() if w is None or w <= 0 else w
     if n_items is not None:
         return max(1, min(n, max(1, n_items)))
     return max(1, n)
 
 
-def _thread_limit_context(
-    thread_limit: int | None,
-) -> contextlib.AbstractContextManager[Any]:
+@contextlib.contextmanager
+def _scoped_blas_limit(thread_limit: int | None) -> Iterator[None]:
+    """Thread-safe ref-counted BLAS thread limit without env mutation."""
+    global _BLAS_BASELINE_CM, _BLAS_CURRENT_LIMIT
     if thread_limit is None:
-        return contextlib.nullcontext()
+        yield
+        return
     try:
         from threadpoolctl import threadpool_limits  # type: ignore[import-not-found]
     except ImportError:
-        return contextlib.nullcontext()
-    return threadpool_limits(limits=int(thread_limit))
+        yield
+        return
+
+    lim = max(1, int(thread_limit))
+    with _BLAS_REF_LOCK:
+        _BLAS_ACTIVE_LIMITS.append(lim)
+        target = min(_BLAS_ACTIVE_LIMITS)
+        if _BLAS_BASELINE_CM is None:
+            cm = threadpool_limits(limits=target)
+            cm.__enter__()
+            _BLAS_BASELINE_CM = cm
+            _BLAS_CURRENT_LIMIT = target
+        elif target != _BLAS_CURRENT_LIMIT:
+            threadpool_limits(limits=target)
+            _BLAS_CURRENT_LIMIT = target
+    try:
+        yield
+    finally:
+        with _BLAS_REF_LOCK:
+            with contextlib.suppress(ValueError):
+                _BLAS_ACTIVE_LIMITS.remove(lim)
+            if not _BLAS_ACTIVE_LIMITS:
+                cm_exit = _BLAS_BASELINE_CM
+                _BLAS_BASELINE_CM = None
+                _BLAS_CURRENT_LIMIT = None
+                if cm_exit is not None:
+                    cm_exit.__exit__(None, None, None)
+            else:
+                new_target = min(_BLAS_ACTIVE_LIMITS)
+                if new_target != _BLAS_CURRENT_LIMIT:
+                    threadpool_limits(limits=new_target)
+                    _BLAS_CURRENT_LIMIT = new_target
 
 
 def _pin_worker_blas_threads(worker_threads: int | None) -> None:
@@ -157,7 +226,7 @@ class BuiltInThreadExecutor:
         self._pool: ThreadPoolExecutor | None = None
 
     def __enter__(self) -> BuiltInThreadExecutor:
-        cm = _thread_limit_context(self._thread_limit)
+        cm = _scoped_blas_limit(self._thread_limit)
         cm.__enter__()
         try:
             self._pool = ThreadPoolExecutor(max_workers=self._nworkers)
@@ -174,7 +243,7 @@ class BuiltInThreadExecutor:
         chunksize: int | None = None,
     ) -> list[R]:
         """Apply ``fn`` across ``items`` using the active thread pool."""
-        del chunksize  # Unused by ThreadPoolExecutor.map
+        _validate_chunksize(chunksize)
         if self._pool is None:
             raise RuntimeError(
                 "BuiltInThreadExecutor must be entered as a context manager."
@@ -228,32 +297,43 @@ def _run_joblib_chunk(
     worker_threads: int | None,
 ) -> list[Any]:
     global _JOBLIB_PINNED_THREADS
-    with _JOBLIB_LOCK:
-        if (
-            worker_threads is not None
-            and worker_threads != _JOBLIB_PINNED_THREADS
-        ):
-            _pin_worker_blas_threads(worker_threads)
-            _JOBLIB_PINNED_THREADS = worker_threads
-    if not has_state:
-        return [fn(item) for item in chunk]
-    if token is None:
-        raise RuntimeError("Internal error: missing joblib state token.")
-    with _JOBLIB_LOCK:
-        if token not in _JOBLIB_STATE_CACHE:
-            state = (
-                state_factory(shared_state)
-                if state_factory is not None
-                else shared_state
-            )
-            _JOBLIB_STATE_CACHE[token] = state
-            _JOBLIB_STATE_CACHE.move_to_end(token)
-            while len(_JOBLIB_STATE_CACHE) > _JOBLIB_CACHE_LIMIT:
-                _JOBLIB_STATE_CACHE.popitem(last=False)
-        else:
-            _JOBLIB_STATE_CACHE.move_to_end(token)
-            state = _JOBLIB_STATE_CACHE[token]
-    return [fn(item, state) for item in chunk]
+    is_worker_proc = multiprocessing.current_process().name != "MainProcess"
+    if is_worker_proc:
+        with _JOBLIB_LOCK:
+            if (
+                worker_threads is not None
+                and worker_threads != _JOBLIB_PINNED_THREADS
+            ):
+                _pin_worker_blas_threads(worker_threads)
+                _JOBLIB_PINNED_THREADS = worker_threads
+        blas_cm: contextlib.AbstractContextManager[Any] = (
+            contextlib.nullcontext()
+        )
+    else:
+        # Running inside the main process (e.g. joblib threading backend):
+        # never mutate os.environ; use a scoped, ref-counted BLAS limit.
+        blas_cm = _scoped_blas_limit(worker_threads)
+
+    with blas_cm:
+        if not has_state:
+            return [fn(item) for item in chunk]
+        if token is None:
+            raise RuntimeError("Internal error: missing joblib state token.")
+        with _JOBLIB_LOCK:
+            if token not in _JOBLIB_STATE_CACHE:
+                state = (
+                    state_factory(shared_state)
+                    if state_factory is not None
+                    else shared_state
+                )
+                _JOBLIB_STATE_CACHE[token] = state
+                _JOBLIB_STATE_CACHE.move_to_end(token)
+                while len(_JOBLIB_STATE_CACHE) > _JOBLIB_CACHE_LIMIT:
+                    _JOBLIB_STATE_CACHE.popitem(last=False)
+            else:
+                _JOBLIB_STATE_CACHE.move_to_end(token)
+                state = _JOBLIB_STATE_CACHE[token]
+        return [fn(item, state) for item in chunk]
 
 
 def builtin_parallel_map[T, R](
@@ -287,6 +367,8 @@ def builtin_parallel_map[T, R](
             f"Unknown backend {backend!r}; expected one of "
             f"{ALL_KNOWN_BACKENDS}."
         )
+    _validate_workers(workers)
+    valid_chunk = _validate_chunksize(chunksize)
 
     seq = list(items)
     if not seq:
@@ -309,7 +391,7 @@ def builtin_parallel_map[T, R](
             with BuiltInThreadExecutor(
                 nworkers=n_workers, thread_limit=worker_threads
             ) as executor:
-                return executor.map(fn, seq)
+                return executor.map(fn, seq, chunksize=valid_chunk)
         state = (
             state_factory(shared_state)
             if state_factory is not None
@@ -318,12 +400,14 @@ def builtin_parallel_map[T, R](
         with BuiltInThreadExecutor(
             nworkers=n_workers, thread_limit=worker_threads
         ) as executor:
-            return executor.map(lambda item: fn(item, state), seq)
+            return executor.map(
+                lambda item: fn(item, state), seq, chunksize=valid_chunk
+            )
 
     chunk = (
         max(1, min(64, len(seq) // (n_workers * 4)))
-        if chunksize is None
-        else max(1, int(chunksize))
+        if valid_chunk is None
+        else valid_chunk
     )
 
     if resolved == "multiprocessing":

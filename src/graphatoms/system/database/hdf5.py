@@ -2,6 +2,7 @@
 
 import contextlib
 import threading
+import uuid
 from collections.abc import Iterable, Iterator, Mapping
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, TypeVar, override
@@ -32,10 +33,16 @@ def _h5py():
 
 
 def _validate_h5_key(key: str) -> None:
-    if not isinstance(key, str) or not key or "/" in key or "\x00" in key:
+    if (
+        not isinstance(key, str)
+        or not key
+        or key in (".", "..")
+        or "/" in key
+        or "\x00" in key
+    ):
         raise ValueError(
             f"Invalid HDF5 record key {key!r}: must be a non-empty string "
-            "without '/' or NUL characters."
+            "other than '.'/'..' without '/' or NUL characters."
         )
 
 
@@ -78,9 +85,7 @@ class AseH5DB(DatabaseABC):
                 pass
         self.__path = path
         self.__lock = threading.RLock()
-        self.__session_file: Any = None
-        self.__session_mode: str | None = None
-        self.__session_depth = 0
+        self.__local = threading.local()
         with self.__open("r") as f:
             self.__keys: set[str] = {str(k) for k in f.keys()}  # noqa: SIM118
 
@@ -90,55 +95,64 @@ class AseH5DB(DatabaseABC):
 
     @override
     def close(self) -> None:
-        """Close any active persistent session handle."""
+        """Close any active persistent session handle for this thread."""
         with self.__lock:
-            if self.__session_file is not None:
-                if self.__session_mode == "a":
+            fh = getattr(self.__local, "session_file", None)
+            mode = getattr(self.__local, "session_mode", None)
+            if fh is not None:
+                if mode == "a":
                     with contextlib.suppress(Exception):
-                        self.__session_file.flush()
-                self.__session_file.close()
-                self.__session_file = None
-                self.__session_mode = None
-                self.__session_depth = 0
+                        fh.flush()
+                fh.close()
+                self.__local.session_file = None
+                self.__local.session_mode = None
+                self.__local.session_depth = 0
 
     @contextlib.contextmanager
     def session(self, mode: Literal["r", "a"] = "r") -> Iterator["AseH5DB"]:
-        """Keep the HDF5 file open across multiple operations."""
+        """Keep the HDF5 file open across multiple operations (per-thread)."""
         if mode not in ("r", "a"):
             raise ValueError(f"mode must be 'r' or 'a', got {mode!r}.")
-        with self.__lock:
-            if self.__session_depth == 0:
-                self.__session_file = self.__open(mode)
-                self.__session_mode = mode
-            elif mode == "a" and self.__session_mode == "r":
-                raise ValueError(
-                    "Cannot open a write session inside a read-only session."
-                )
-            self.__session_depth += 1
+        depth = int(getattr(self.__local, "session_depth", 0))
+        cur_mode = getattr(self.__local, "session_mode", None)
+        if depth == 0:
+            with self.__lock:
+                self.__local.session_file = self.__open(mode)
+                self.__local.session_mode = mode
+        elif mode == "a" and cur_mode == "r":
+            raise ValueError(
+                "Cannot open a write session inside a read-only session."
+            )
+        self.__local.session_depth = depth + 1
         try:
             yield self
         finally:
-            with self.__lock:
-                self.__session_depth = max(0, self.__session_depth - 1)
-                if (
-                    self.__session_depth == 0
-                    and self.__session_file is not None
-                ):
-                    if self.__session_mode == "a":
-                        self.__session_file.flush()
-                    self.__session_file.close()
-                    self.__session_file = None
-                    self.__session_mode = None
+            new_depth = max(
+                0, int(getattr(self.__local, "session_depth", 1)) - 1
+            )
+            self.__local.session_depth = new_depth
+            if new_depth == 0:
+                with self.__lock:
+                    fh = getattr(self.__local, "session_file", None)
+                    m_prev = getattr(self.__local, "session_mode", None)
+                    if fh is not None:
+                        if m_prev == "a":
+                            fh.flush()
+                        fh.close()
+                        self.__local.session_file = None
+                        self.__local.session_mode = None
 
     @contextlib.contextmanager
     def _file_handle(self, mode: Literal["r", "a"]) -> Iterator[Any]:
-        if self.__session_file is not None:
-            if mode == "a" and self.__session_mode == "r":
+        fh = getattr(self.__local, "session_file", None)
+        cur_mode = getattr(self.__local, "session_mode", None)
+        if fh is not None:
+            if mode == "a" and cur_mode == "r":
                 raise ValueError(
                     "Cannot write inside a read-only session; use "
                     "session(mode='a')."
                 )
-            yield self.__session_file
+            yield fh
             return
         with self.__open(mode) as f:
             yield f
@@ -173,7 +187,15 @@ class AseH5DB(DatabaseABC):
     @override
     def _contains(self, key: str) -> bool:
         with self.__lock:
-            return key in self.__keys
+            if key in self.__keys:
+                return True
+            if key in (".", "..") or "/" in key or "\x00" in key or not key:
+                return False
+            with self._file_handle("r") as f:
+                if key in f:
+                    self.__keys.add(key)
+                    return True
+            return False
 
     @override
     def __iter__(self) -> Iterator[str]:
@@ -189,7 +211,7 @@ class AseH5DB(DatabaseABC):
         cls: type[T_Graph] = SysGraph,  # type: ignore[assignment]
     ) -> T_Graph:
         with self.__lock:
-            if key not in self.__keys:
+            if not self._contains(key):
                 raise KeyError(key)
             with self._file_handle("r") as f:
                 if key not in f:
@@ -210,15 +232,16 @@ class AseH5DB(DatabaseABC):
         with self.__lock, self._file_handle("r") as f:
             out: dict[str, T_Graph] = {}
             for key in key_list:
-                if key not in self.__keys or key not in f:
+                if key not in f:
                     raise KeyError(key)
+                self.__keys.add(key)
                 out[key] = self.__read_group_graph(f[key], cls)
             return out
 
     @override
     def __getitem__(self, key: str) -> Atoms:
         with self.__lock:
-            if key not in self.__keys:
+            if not self._contains(key):
                 raise KeyError(key)
             with self._file_handle("r") as f:
                 if key not in f:
@@ -258,19 +281,28 @@ class AseH5DB(DatabaseABC):
     ) -> None:
         for key, _ in items:
             _validate_h5_key(key)
+        # Stage every record in temporary groups first so a failure on item i
+        # never destroys an existing record or leaves partial writes committed.
         with self.__lock, self._file_handle("a") as f:
-            for key, value in items:
-                payload = value.to_dict()
-                if key in f:
-                    del f[key]
-                    self.__keys.discard(key)
-                group = f.create_group(key)
-                try:
+            staged: list[tuple[str, str]] = []
+            try:
+                for key, value in items:
+                    payload = value.to_dict()
+                    tmp_name = f"__ga_tmp_{uuid.uuid4().hex}"
+                    group = f.create_group(tmp_name)
+                    staged.append((key, tmp_name))
                     for k, v in payload.items():
                         group.create_dataset(k, data=v)
-                except BaseException:
+            except BaseException:
+                for _, tmp_name in staged:
                     with contextlib.suppress(Exception):
-                        del f[key]
-                    raise
+                        if tmp_name in f:
+                            del f[tmp_name]
+                raise
+            # All payloads are written cleanly; swap staged groups into place.
+            for key, tmp_name in staged:
+                if key in f:
+                    del f[key]
+                f.move(tmp_name, key)
                 self.__keys.add(key)
             f.flush()

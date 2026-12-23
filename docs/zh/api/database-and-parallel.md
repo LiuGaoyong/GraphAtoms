@@ -52,7 +52,7 @@
 
 ## 可选 `ArrayFF` 后端状态探测
 
-::: graphatoms._arrayff
+::: graphatoms.utils._arrayff
     options:
       members:
         - ENV_VAR

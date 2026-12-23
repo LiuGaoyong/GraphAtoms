@@ -38,7 +38,7 @@ with TemporaryDirectory() as tmp:
 from ase.build import add_adsorbate, fcc111, molecule
 
 from graphatoms import SubstrateReference, local_adsorption_keys
-from graphatoms._arrayff import (
+from graphatoms.utils._arrayff import (
     active_neighbors_backend,
     active_parallel_backend,
 )

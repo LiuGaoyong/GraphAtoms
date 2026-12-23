@@ -43,7 +43,8 @@ class DictDB(DatabaseABC):
 
     @override
     def __iter__(self) -> Iterator[str]:
-        return iter(self.__data.keys())
+        with self._op_lock:
+            return iter(sorted(self.__data.keys()))
 
     @override
     def __getitem__(self, key: str) -> Atoms:
@@ -57,8 +58,8 @@ class DictDB(DatabaseABC):
         cls: type[T_Graph] = SysGraph,  # type: ignore[assignment]
     ) -> T_Graph:
         obj = self.__data[key]
-        if isinstance(obj, cls):
-            return obj
+        if type(obj) is cls:
+            return obj  # type: ignore[return-value]
         return cls.from_dict(obj.to_dict(), parse_bonds=None)
 
     @override

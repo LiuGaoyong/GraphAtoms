@@ -17,6 +17,7 @@ pymatgen); ``indices`` lists the surface atoms that form each site.
 
 import contextlib
 import importlib.util
+import itertools
 import threading
 import warnings
 from collections.abc import Iterator, Sequence
@@ -24,7 +25,6 @@ from typing import Literal
 
 import numpy as np
 from ase import Atoms
-from ase.geometry import get_distances
 
 from graphatoms.geometry.compare import _HasAse, as_atoms
 
@@ -105,61 +105,158 @@ def find_sites_pymatgen(
     if not atoms.pbc[:2].all():
         raise ValueError("pymatgen site finding needs a slab periodic in a, b.")
     orig_pbc = np.asarray(atoms.pbc, dtype=bool).copy()
-    if atoms.cell.rank < 3:
+    cell_arr = np.asarray(atoms.cell.array, dtype=float)
+    periodic = orig_pbc & cell_arr.any(axis=1)
+    shift = np.zeros(3, dtype=float)
+    work = atoms.copy()
+    if not bool(periodic.all()):
         from graphatoms.geometry._neighbors_builtin import (
-            _orthogonal_periodic_cell,
+            _ensure_orthogonal_pbc_cell,
         )
 
-        cell_arr = np.asarray(atoms.cell.array, dtype=float)
-        periodic = orig_pbc & cell_arr.any(axis=1)
-        ortho = _orthogonal_periodic_cell(cell_arr, periodic)
-        pos = np.asarray(atoms.positions, dtype=float)
-        for axis in range(3):
-            if not periodic[axis]:
-                unit = ortho[axis] / max(
-                    float(np.linalg.norm(ortho[axis])), 1e-12
-                )
-                proj = pos @ unit if len(pos) else np.zeros(1)
-                span = float(proj.max() - proj.min()) if len(pos) else 0.0
-                ortho[axis] = unit * max(span + 20.0, 20.0)
-        atoms.set_cell(ortho, scale_atoms=False)
-    atoms.pbc = True
+        ortho, shift = _ensure_orthogonal_pbc_cell(
+            cell_arr,
+            periodic,
+            work.positions,
+            min_vacuum=20.0,
+            shift_to_box=True,
+        )
+        if np.any(shift != 0.0):
+            work.positions = np.asarray(work.positions, dtype=float) + shift
+        work.set_cell(ortho, scale_atoms=False)
+    work.pbc = True
     finder = AdsorbateSiteFinder(
-        AseAtomsAdaptor.get_structure(atoms)  # type: ignore
+        AseAtomsAdaptor.get_structure(work)  # type: ignore
+    )
+    req_positions = list(positions)
+    explicit_kinds = [k for k in req_positions if k != "all"]
+    has_all = "all" in req_positions
+    query_positions = (
+        ["ontop", "bridge", "hollow"]
+        if (has_all and not explicit_kinds)
+        else explicit_kinds
     )
     found = finder.find_adsorption_sites(
         distance=distance,
         symm_reduce=symm_reduce,
         near_reduce=near_reduce,
-        positions=list(positions),
+        positions=query_positions,
         no_obtuse_hollow=no_obtuse_hollow,
     )
     props = finder.slab.site_properties["surface_properties"]
     surface = np.flatnonzero(np.asarray(props) == "surface")
     normal = np.asarray(finder.mvec, dtype=float)
     raw_sites: list[tuple[str, np.ndarray, int | None]] = []
-    for kind in positions:
+    for kind in query_positions:
         k = _PMG_SIZE.get(kind)
         for pos in found.get(kind, []):
             raw_sites.append((kind, np.asarray(pos, dtype=float), k))
 
     indices_list: list[np.ndarray] = [np.empty(0, dtype=int) for _ in raw_sites]
-    if len(surface):
-        need = [
-            (idx, k) for idx, (_, _, k) in enumerate(raw_sites) if k is not None
+    if len(surface) and raw_sites:
+        from graphatoms.geometry.neighbors import MICKDTree
+
+        surf_pos = np.asarray(work.positions[surface], dtype=float)
+        # Choose a search cutoff large enough to capture periodic images even
+        # for 1x1 unit cells.
+        a_norm = float(np.linalg.norm(work.cell.array[0]))
+        b_norm = float(np.linalg.norm(work.cell.array[1]))
+        search_cut = max(6.0, 1.5 * max(a_norm, b_norm))
+        tree = MICKDTree(
+            surf_pos,
+            cell=work.cell.array,
+            pbc=periodic,
+            cutoff=search_cut,
+        )
+        feet = np.asarray(
+            [pos - distance * normal for _, pos, _ in raw_sites], dtype=float
+        )
+        src, tgt, dist, disp = tree.query_all_images(feet, cutoff=search_cut)
+        per_site: list[list[tuple[float, int, np.ndarray]]] = [
+            [] for _ in raw_sites
         ]
-        if need:
-            feet = np.asarray(
-                [raw_sites[idx][1] - distance * normal for idx, _ in need]
-            )
-            _, d = get_distances(
-                feet, atoms.positions[surface], atoms.cell, orig_pbc
-            )
-            for (idx, k), row in zip(need, d, strict=True):
-                indices_list[idx] = surface[np.argsort(row, kind="stable")[:k]]
+        for s_i, t_i, d_val, dv in zip(
+            src.tolist(), tgt.tolist(), dist.tolist(), disp, strict=True
+        ):
+            per_site[s_i].append((d_val, int(surface[t_i]), feet[s_i] + dv))
+        for idx, (_, _, k) in enumerate(raw_sites):
+            if k is None:
+                continue
+            cands = per_site[idx]
+            if not cands:
+                continue
+            cands.sort(key=lambda item: (item[0], item[1]))
+            foot = feet[idx]
+            if k == 1:
+                indices_list[idx] = np.asarray([cands[0][1]], dtype=int)
+                continue
+            top_cands = cands[: min(len(cands), 10)]
+            if k == 2:
+                # Detect 4-fold hollow sites on square facets (reported as
+                # diagonal "bridge" by pymatgen) where 4 corner atoms are
+                # equidistant from the foot and centered at the foot.
+                d0 = top_cands[0][0]
+                equi = [c for c in top_cands if c[0] <= d0 + 0.05]
+                if len(equi) == 4:
+                    mean4 = np.mean([c[2] for c in equi], axis=0)
+                    if float(np.linalg.norm(mean4 - foot)) < 0.05:
+                        indices_list[idx] = np.asarray(
+                            [c[1] for c in equi], dtype=int
+                        )
+                        continue
+                best_key: tuple[float, float] = (float("inf"), float("inf"))
+                best_pair: tuple[int, int] | None = None
+                for p, q in itertools.combinations(range(len(top_cands)), 2):
+                    if (
+                        float(np.linalg.norm(top_cands[p][2] - top_cands[q][2]))
+                        < 1e-4
+                    ):
+                        continue
+                    mid = 0.5 * (top_cands[p][2] + top_cands[q][2])
+                    err = float(np.linalg.norm(mid - foot))
+                    # Break exact midpoint ties (e.g. next-nearest opposite
+                    # pair on hexagonal (111)) by preferring the closest pair.
+                    score = (
+                        0.0 if err < 1e-3 else round(err, 3),
+                        top_cands[p][0] + top_cands[q][0],
+                    )
+                    if err < 0.15 and score < best_key:
+                        best_key = score
+                        best_pair = (top_cands[p][1], top_cands[q][1])
+                if best_pair is not None:
+                    indices_list[idx] = np.asarray(best_pair, dtype=int)
+                else:
+                    indices_list[idx] = np.asarray(
+                        [c[1] for c in top_cands[:k]], dtype=int
+                    )
+            elif k == 3:
+                best_key3: tuple[float, float] = (float("inf"), float("inf"))
+                best_tri: tuple[int, int, int] | None = None
+                for p, q, r in itertools.combinations(range(len(top_cands)), 3):
+                    cent = (
+                        top_cands[p][2] + top_cands[q][2] + top_cands[r][2]
+                    ) / 3.0
+                    err = float(np.linalg.norm(cent - foot))
+                    score3 = (
+                        0.0 if err < 1e-3 else round(err, 3),
+                        top_cands[p][0] + top_cands[q][0] + top_cands[r][0],
+                    )
+                    if err < 0.15 and score3 < best_key3:
+                        best_key3 = score3
+                        best_tri = (
+                            top_cands[p][1],
+                            top_cands[q][1],
+                            top_cands[r][1],
+                        )
+                if best_tri is not None:
+                    indices_list[idx] = np.asarray(best_tri, dtype=int)
+                else:
+                    indices_list[idx] = np.asarray(
+                        [c[1] for c in top_cands[:k]], dtype=int
+                    )
     sites: list[AdsorptionSite] = []
     for (kind, pos, _), indices in zip(raw_sites, indices_list, strict=True):
-        sites.append(AdsorptionSite(kind, pos, indices, normal))
+        sites.append(AdsorptionSite(kind, pos - shift, indices, normal))
     return sites
 
 

@@ -291,10 +291,8 @@ def _update_local_geometry[SysT: "SysGraph"](
         dct["is_outer"] = new_outer
 
     if obj.coordination is not None:
-        if obj.is_fix is None or obj.nfix == 0:
-            raise ValueError(
-                "The number of fixed atoms is 0. Please provide `is_fix`."
-            )
+        if obj.is_fix is None:
+            raise ValueError("Please provide `is_fix` when updating a Cluster.")
         new_cn = _safe_uint8_cn(merged_pair, n)
         dct["coordination"] = np.where(
             obj.is_fix, obj.coordination, new_cn
@@ -499,9 +497,9 @@ def _update_adsorption[SysT: "SysGraph"](
                 new_outer[io_targets] = ~inner_targets
             dct_fast["is_outer"] = new_outer
         if obj.coordination is not None:
-            if obj.is_fix is None or obj.nfix == 0:
+            if obj.is_fix is None:
                 raise ValueError(
-                    "The number of fixed atoms is 0. Please provide `is_fix`."
+                    "Please provide `is_fix` when updating a Cluster."
                 )
             new_cn = _safe_uint8_cn(merged_pair, n_new)
             old_cn_ext = np.concatenate(
@@ -512,16 +510,24 @@ def _update_adsorption[SysT: "SysGraph"](
             ).astype(np.uint8)
         if obj.sticking is not None:
             dct_fast["sticking"] = obj.sticking
-        dct_fast.update(obj._extra_subclass_fields(deep=deep))
+        extra_fast = obj._extra_subclass_fields(deep=deep)
+        # Composition changed: drop stale species-specific overrides.
+        extra_fast.pop("symmetry_number", None)
+        extra_fast.pop("spin", None)
+        dct_fast.update(extra_fast)
         return type(obj)._build_validated(dct_fast)
 
-    # Full fallback path (local_update=False or non-raw parse_bonds)
+    # Full fallback path (local_update=False or non-raw / None parse_bonds)
     dct: dict[str, Any] = {
         "numbers": new_nums,
         "positions": new_pos,
         "cell": obj.cell,
         "pbc": obj.pbc,
     }
+    if parse_bonds is None and obj.pair is not None:
+        dct["pair"] = np.array(obj.pair, copy=deep)
+        if obj.distance is not None:
+            dct["distance"] = np.array(obj.distance, copy=deep)
     if obj.coordination is not None:
         cn = np.zeros(n_gas, dtype=int)
         dct["coordination"] = np.append(obj.coordination, cn)
@@ -539,7 +545,13 @@ def _update_adsorption[SysT: "SysGraph"](
         dct["is_fix"] = np.append(obj.is_fix, np.zeros(n_gas, dtype=bool))
     if obj.sticking is not None:
         dct["sticking"] = obj.sticking
-    dct.update(obj._extra_subclass_fields(deep=deep))
+    extra_fb = obj._extra_subclass_fields(deep=deep)
+    extra_fb.pop("symmetry_number", None)
+    extra_fb.pop("spin", None)
+    dct.update(extra_fb)
+
+    if parse_bonds is None:
+        return type(obj).from_dict(dct, parse_bonds=None)
 
     built = type(obj).from_dict(dct, parse_bonds=None)
     if obj.distance is not None:
@@ -583,6 +595,7 @@ def _remove_atoms[SysT: "SysGraph"](
     new_pair: np.ndarray | None = None
     new_dist: np.ndarray | None = None
     touched_new: np.ndarray = np.empty(0, dtype=np.intp)
+    broken_counts = np.zeros(n_new, dtype=np.int64)
     if obj.pair is not None and obj.P.size:
         pair = obj.P
         u_new = old_to_new[pair[:, 0]]
@@ -590,9 +603,13 @@ def _remove_atoms[SysT: "SysGraph"](
         keep_e = (u_new >= 0) & (v_new >= 0)
         broken = (u_new >= 0) ^ (v_new >= 0)
         if np.any(broken):
-            touched_new = np.unique(
-                np.where(u_new[broken] >= 0, u_new[broken], v_new[broken])
+            surv_endpoints = np.where(
+                u_new[broken] >= 0, u_new[broken], v_new[broken]
             ).astype(np.intp)
+            broken_counts = np.bincount(surv_endpoints, minlength=n_new).astype(
+                np.int64
+            )
+            touched_new = np.unique(surv_endpoints)
         if np.any(keep_e):
             new_pair = np.column_stack([u_new[keep_e], v_new[keep_e]]).astype(
                 np.int32
@@ -632,7 +649,10 @@ def _remove_atoms[SysT: "SysGraph"](
                     if deep and isinstance(val, np.ndarray)
                     else val
                 )
-    dct.update(obj._extra_subclass_fields(deep=deep))
+    extra_rem = obj._extra_subclass_fields(deep=deep)
+    extra_rem.pop("symmetry_number", None)
+    extra_rem.pop("spin", None)
+    dct.update(extra_rem)
 
     # Enforce AtomTag invariants before fast model_construct.
     is_fix_new = dct.get("is_fix")
@@ -686,17 +706,11 @@ def _remove_atoms[SysT: "SysGraph"](
                 dct["is_outer"] = np.ones(n_new, dtype=bool)
 
     if obj.coordination is not None:
-        cn_arr = np.array(
-            np.asarray(obj.coordination, dtype=np.uint8)[keep_idx],
-            copy=True,
-        )
-        if touched_new.size and new_pair is not None:
-            new_deg = _safe_uint8_cn(new_pair, n_new)
-            if is_fix_new is not None:
-                upd_mask = ~is_fix_new[touched_new]
-                cn_arr[touched_new[upd_mask]] = new_deg[touched_new[upd_mask]]
-            else:
-                cn_arr[touched_new] = new_deg[touched_new]
+        # Decrement stored coordination by exact number of broken bonds per
+        # surviving atom so both unfixed boundary atoms (which carry external
+        # parent-system CN) and fixed atoms stay physically consistent.
+        old_cn = np.asarray(obj.coordination, dtype=np.int64)[keep_idx]
+        cn_arr = np.maximum(0, old_cn - broken_counts).astype(np.uint8)
         dct["coordination"] = cn_arr
 
     return type(obj)._build_validated(dct)
@@ -845,10 +859,10 @@ def _update_geometry[SysT: "SysGraph"](
         dct["distance"] = new_base.get_bond_distance_from_positions()
     if new_base.pair is not None:
         dct["pair"] = new_base.pair
+    if obj.is_outer is not None and parse_bonds is not None:
+        dct["is_outer"] = _compute_full_is_outer(new_base)
     if obj.coordination is not None:
-        if obj.is_fix is None or obj.nfix == 0:
-            raise ValueError(
-                "The number of fixed atoms is 0. Please provide `is_fix`."
-            )
+        if obj.is_fix is None:
+            raise ValueError("Please provide `is_fix` when updating a Cluster.")
         dct["coordination"] = np.where(obj.is_fix, obj.CN, new_base.CN)
     return type(obj).from_dict(dct)

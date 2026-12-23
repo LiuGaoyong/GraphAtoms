@@ -11,7 +11,7 @@ from ase.build import bulk, fcc111
 from ase.cell import Cell
 from scipy import sparse as sp
 
-from graphatoms._arrayff import (
+from graphatoms.utils._arrayff import (
     ENV_VAR,
     _reset_arrayff_cache,
     active_neighbors_backend,

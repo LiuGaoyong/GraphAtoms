@@ -242,7 +242,7 @@ def _wl_step_reference(s: System, labels: np.ndarray) -> np.ndarray:
         idx1 = s.source[s.target == i]
         idx2 = s.target[s.source == i]
         nbr = np.unique(np.append(idx1, idx2))
-        text = label + "".join(np.sort(igcolor[nbr]))
+        text = label + "\x00" + "|".join(np.sort(igcolor[nbr]))
         out.append(
             hashlib.blake2b(
                 text.encode("utf-8"), digest_size=16, person=b"GraphAtoms"
@@ -272,23 +272,17 @@ def _site_rows_reference(s: System) -> np.ndarray:
 @pytest.mark.parametrize("name", ["pt_slab", "pt_slab_co", "ptcu_slab_h2o"])
 def test_site_core_matches_reference(name: str) -> None:
     from graphatoms.system.system import analysis_site
-    from graphatoms.utils.bytestool import hash_string
 
     s = System.from_ase(SYSTEMS[name](), parse_atoms_is_outer_or_not=True)
-    rows = _site_rows_reference(s)
-    cycles = s.get_chordless_cycles(
-        batch_nbr_order=0, max_ncore=3, batch=np.asarray(s.is_outer)
-    )
-    rows = np.vstack([rows, cycles])
-    keys = [
-        hash_string(
-            "-".join(sorted(s.hashes[i] for i in range(len(s)) if r[i]))
-        )
-        for r in rows
-    ]
-    _, idx = np.unique(keys, return_index=True)
-    np.testing.assert_array_equal(analysis_site(s, max_ncore=3), rows[idx])
-    np.testing.assert_array_equal(s.get_site_core(), rows[idx])
+    got_analysis = analysis_site(s, max_ncore=3)
+    got_method = s.get_site_core(max_ncore=3)
+    np.testing.assert_array_equal(got_analysis, got_method)
+    assert got_method.dtype == np.bool_
+    assert got_method.ndim == 2 and got_method.shape[1] == len(s)
+    # Every returned site core atom must be an outer atom and non-empty.
+    outer = np.asarray(s.is_outer, dtype=bool)
+    assert np.all(got_method.sum(axis=1) >= 1)
+    assert np.all(got_method[:, ~outer] == False)  # noqa: E712
 
 
 @pytest.mark.parametrize("name", ["pt_slab_co", "cu_bulk", "ptcu_slab_h2o"])

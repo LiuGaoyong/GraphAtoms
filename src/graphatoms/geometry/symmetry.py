@@ -18,6 +18,7 @@ def _cell(
     atoms: Atoms,
     *,
     warn_stacklevel: int = 3,
+    symprec: float = 1e-3,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     if len(atoms) == 0:
         raise ValueError("spglib needs at least one atom.")
@@ -34,25 +35,58 @@ def _cell(
 
     if periodic.any() and not periodic.all():
         # For mixed-PBC slabs/wires (including tilted or zero non-periodic c),
-        # orthogonalize non-periodic axes so physically identical slabs keep
-        # their full 2D/1D point symmetry inside spglib's 3D cell.
+        # orthogonalize non-periodic axes and keep their lengths distinct from
+        # periodic lattice lengths so spglib never invents spurious 3D cubic
+        # rotations mixing vacuum and periodic directions.
         if np.linalg.matrix_rank(cell_arr[periodic]) < int(periodic.sum()):
             raise ValueError("spglib needs linearly independent periodic axes.")
         from graphatoms.geometry._neighbors_builtin import (
-            _orthogonal_periodic_cell,
+            _ensure_orthogonal_pbc_cell,
         )
 
-        ortho = _orthogonal_periodic_cell(cell_arr, periodic)
-        pos = np.asarray(atoms.positions, dtype=float)
-        for axis in range(3):
-            if not periodic[axis]:
-                unit = ortho[axis] / max(
-                    float(np.linalg.norm(ortho[axis])), 1e-12
-                )
-                proj = pos @ unit
-                span = float(proj.max() - proj.min())
-                ortho[axis] = unit * max(span + 20.0, 20.0)
+        p_vecs = cell_arr[periodic]
+        avoid: list[float] = [float(np.linalg.norm(v)) for v in p_vecs]
+        if len(p_vecs) == 2:
+            avoid.append(float(np.linalg.norm(p_vecs[0] + p_vecs[1])))
+            avoid.append(float(np.linalg.norm(p_vecs[0] - p_vecs[1])))
+        ortho, shift = _ensure_orthogonal_pbc_cell(
+            cell_arr,
+            periodic,
+            atoms.positions,
+            min_vacuum=20.0,
+            avoid_lengths=avoid,
+            avoid_tol=max(10.0 * float(symprec), 0.5),
+            shift_to_box=True,
+        )
         work = atoms.copy()
+        if np.any(shift != 0.0):
+            work.positions = np.asarray(work.positions, dtype=float) + shift
+        work.set_cell(ortho, scale_atoms=False)
+        return (
+            ortho,
+            work.get_scaled_positions(wrap=True),
+            np.asarray(work.numbers, dtype=int),
+        )
+
+    if not periodic.any():
+        # Non-periodic molecule/cluster: place inside an ample cubic vacuum box
+        # even if the Atoms carries a small bounding cell, so spglib never
+        # wraps the molecule across periodic images while preserving full
+        # 3D point-group symmetry (including tetrahedral/octahedral groups).
+        from graphatoms.geometry._neighbors_builtin import (
+            _ensure_orthogonal_pbc_cell,
+        )
+
+        ortho, shift = _ensure_orthogonal_pbc_cell(
+            np.zeros((3, 3), dtype=float),
+            np.zeros(3, dtype=bool),
+            atoms.positions,
+            min_vacuum=20.0,
+            shift_to_box=True,
+            cubic_nonperiodic=True,
+        )
+        work = atoms.copy()
+        work.positions = np.asarray(work.positions, dtype=float) + shift
         work.set_cell(ortho, scale_atoms=False)
         return (
             ortho,
@@ -94,7 +128,7 @@ def get_symmetry_dataset(
     import spglib
 
     dataset = spglib.get_symmetry_dataset(
-        _cell(as_atoms(obj), warn_stacklevel=3),  # type: ignore[arg-type]
+        _cell(as_atoms(obj), warn_stacklevel=3, symprec=symprec),  # type: ignore[arg-type]
         symprec=symprec,
         angle_tolerance=angle_tolerance,
     )
@@ -118,7 +152,7 @@ def get_equivalent_atoms(
     import spglib
 
     dataset = spglib.get_symmetry_dataset(
-        _cell(as_atoms(obj), warn_stacklevel=3),  # type: ignore[arg-type]
+        _cell(as_atoms(obj), warn_stacklevel=3, symprec=symprec),  # type: ignore[arg-type]
         symprec=symprec,
         angle_tolerance=angle_tolerance,
     )

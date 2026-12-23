@@ -319,13 +319,15 @@ clusters = Cluster.batch_from_select(
 ```
 
 `graphatoms` ships a zero-external-dependency built-in local parallel layer
-(`serial`, `thread`, `multiprocessing`, `joblib`) with BLAS thread pinning and
-once-per-worker `shared_state` / `state_factory` broadcasting.  When optional
-`arrayff>=0.4.0` (`pip install "graphatoms[arrayff]"`) is installed, all
-internal parallelism (`check_atoms_is_inner`, `itlee_check_rows`,
-`Cluster.batch_from_select`, `DatabaseABC.add_many`, `DirDB`, and
-`graphatoms.parallel.*`) automatically prefers `arrayff.parallel`, unlocking
-distributed `ray`, `dask`, `dask-mpi`, and `mpi` backends as well.  Set
+(`serial`, `thread`, `multiprocessing`, `joblib`) with thread-safe BLAS
+thread pinning and once-per-worker `shared_state` / `state_factory`
+broadcasting.  When optional `arrayff>=0.4.0`
+(`pip install "graphatoms[arrayff]"`) is installed, all internal parallelism
+(`check_atoms_is_inner`, `itlee_check_rows`, `Cluster.batch_from_select`,
+`DatabaseABC.add_many`, `DirDB`, and `graphatoms.parallel.*`) automatically
+prefers `arrayff.parallel`, unlocking distributed `ray`, `dask`, `dask-mpi`,
+and `mpi` backends as well (`match_many` and `match_targets` accept
+`exec_backend=...` independently of the subgraph-isomorphism `backend`).  Set
 `GRAPHATOMS_USE_ARRAYFF=0` to force the built-in implementations even when
 `arrayff` is installed.  Single-object APIs always default to `workers=1` so
 `graphatoms` composes cleanly inside outer `joblib`, `ray`, `dask-mpi`, or
@@ -388,14 +390,12 @@ from **564.6 MB -> 20.4 MB** (`27.7x`), `__IGRAPH` peak drops from
 
 ```
 src/graphatoms/
-├── _arrayff.py        # optional arrayff>=0.4.0 capability probe & routing
-├── _exec.py           # Layer-0 parallel execution primitives (no cycles)
-├── _parallel_builtin.py # built-in local serial/thread/mp/joblib executor
 ├── arrayapi/          # array-API namespace resolution and typing
 ├── base/              # Pydantic/numpydantic base models, serialization,
-│                      # PyArrow schemas
+│                      # PyArrow schemas (exact == and symmetric is_close)
 ├── geometry/          # bond_list, inner_outer, neighbors (MIC KD-tree),
 │                      # mic, rotation, sample, sasa, itlee, sites, symmetry
+├── parallel/          # parallel_map, batch facades, Layer-0 _exec, _builtin
 ├── system/            # core classes (strict acyclic internal split)
 │   ├── atoms.py       # Box, Energetics, Matter, Structure
 │   ├── bonds.py       # BondGraph (+ _canonical, _cycles, _match_utils)
@@ -406,8 +406,8 @@ src/graphatoms/
 │   ├── cluster.py     # Cluster: movable/fixed regions around a site
 │   ├── gas.py         # Gas: ideal-gas thermochemistry
 │   └── database/      # lazy exports: memory, folder, HDF5, SQLite, migrate
-├── parallel.py        # parallel_map and batch parallel facades
-└── utils/             # bytestool, parser (Hydra), rdutils, subgraph
+└── utils/             # _arrayff probe, bytestool, parser (Hydra), rdutils,
+                       # subgraph
 tests/                 # pytest suite (test data in tests/data/)
 benchmarks/            # performance benchmarks
 ```

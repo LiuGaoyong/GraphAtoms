@@ -153,10 +153,16 @@ def _mic_vectors(
     v0 = frac @ full
     d0 = np.linalg.norm(v0, axis=1)
     if is_ortho is None:
+        # Both periodic-periodic and periodic-nonperiodic pairs must be
+        # orthogonal; otherwise non-periodic displacements leak into periodic
+        # fractional coordinates and naive rounding returns wrong images.
         p_axes = full[periodic]
-        gram = p_axes @ p_axes.T
-        off_diag = gram - np.diag(np.diag(gram))
-        is_ortho = bool(np.all(np.abs(off_diag) < 1e-9))
+        gram_pp = p_axes @ p_axes.T
+        off_pp = gram_pp - np.diag(np.diag(gram_pp))
+        is_ortho = bool(np.all(np.abs(off_pp) < 1e-9))
+        if is_ortho and not bool(np.all(periodic)):
+            np_axes = full[~periodic]
+            is_ortho = bool(np.all(np.abs(p_axes @ np_axes.T) < 1e-9))
     if is_ortho:
         return v0, d0
     max_d = float(np.max(d0))
@@ -324,7 +330,7 @@ def _bond_pairs_general(
     lo = np.minimum(mat.row, mat.col)
     hi = np.maximum(mat.row, mat.col)
     keep = lo != hi
-    if n > 1 and bool(np.any(pbc)) and np.any(mat.row == mat.col):
+    if n >= 1 and bool(np.any(pbc)) and np.any(mat.row == mat.col):
         raise RuntimeError("The `pair` should not contain self-loop bonds.")
     if not np.any(keep):
         empty = np.empty((0, 2), dtype=np.int32)
@@ -343,16 +349,21 @@ def _bond_pairs_general(
     return pairs, dists
 
 
-def _wl_ranks(
+def _wl_hashes_and_ranks(
     numbers: np.ndarray,
     pairs: np.ndarray,
     depth: int = 3,
-) -> tuple[np.ndarray, np.ndarray]:
-    """Compute coordination numbers and 1-based WL class ranks."""
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Compute coordination numbers, 1-based WL ranks, and stable 56-bit WL IDs.
+
+    The stable 56-bit WL ID is derived directly from each atom's deterministic
+    3-hop WL hash, independent of other atoms in the substrate—eliminating both
+    far-field rank drift and cross-substrate rank collisions.
+    """
     n = len(numbers)
     if n == 0:
         empty = np.empty(0, dtype=np.int64)
-        return empty, empty
+        return empty, empty, empty
     cn = (
         np.bincount(pairs.ravel(), minlength=n).astype(np.int64)
         if pairs.size
@@ -361,6 +372,19 @@ def _wl_ranks(
     hashes = wl_hashes_from_arrays(numbers, pairs, hash_depth=depth)
     uniq = {h: idx + 1 for idx, h in enumerate(sorted(set(hashes)))}
     ranks = np.fromiter((uniq[h] for h in hashes), dtype=np.int64, count=n)
+    wl_ids = np.fromiter(
+        (int(h[:14], 16) for h in hashes), dtype=np.int64, count=n
+    )
+    return cn, ranks, wl_ids
+
+
+def _wl_ranks(
+    numbers: np.ndarray,
+    pairs: np.ndarray,
+    depth: int = 3,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Compute coordination numbers and 1-based WL class ranks."""
+    cn, ranks, _ = _wl_hashes_and_ranks(numbers, pairs, depth=depth)
     return cn, ranks
 
 
@@ -590,10 +614,12 @@ def _fast_ads_and_cross_bonds(
             ref_obj._get_cell_info()
         )
     elif periodic:
-        from graphatoms.geometry.neighbors import complete_cell
+        from graphatoms.geometry._neighbors_builtin import (
+            _orthogonal_periodic_cell,
+        )
 
         try:
-            full_cell = complete_cell(cell, pbc)
+            full_cell = _orthogonal_periodic_cell(cell, pbc)
             inv_full = np.linalg.inv(full_cell)
         except (ValueError, np.linalg.LinAlgError):
             full_cell, inv_full = None, None

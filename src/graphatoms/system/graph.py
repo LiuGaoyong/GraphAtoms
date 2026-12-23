@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 from collections.abc import Mapping, Sequence
 from functools import cached_property
 from typing import (
@@ -126,7 +125,17 @@ class SysGraph(BondGraph, Structure, AtomTag, GasMixin):
     @override
     @classmethod
     def from_str(cls, data: str, **kw: Any) -> Self:
-        return cls.from_dict(json.loads(data), **kw)
+        if not isinstance(data, str):
+            raise TypeError(f"Expected str, got {type(data).__name__}.")
+        if not kw:
+            return cls.model_validate_json(data)
+        base_obj = cls.model_validate_json(data)
+        dct = base_obj.to_dict()
+        if kw.get("parse_bonds") is not None and "pair" not in kw:
+            dct.pop("pair", None)
+            dct.pop("distance", None)
+            dct.pop("order", None)
+        return cls.from_dict(dct, **kw)
 
     @override
     def _string(self) -> str:
@@ -317,9 +326,13 @@ class SysGraph(BondGraph, Structure, AtomTag, GasMixin):
     @cached_property
     def _itlee_positions(self) -> np.ndarray:
         """Positions used by ITLEE (MIC-unwrapped for periodic clusters)."""
-        if self.is_periodic:
-            return _unwrap_periodic_cluster_positions(self)
-        return np.asarray(self.positions)
+        arr = (
+            np.array(_unwrap_periodic_cluster_positions(self), copy=True)
+            if self.is_periodic
+            else np.array(self.positions, copy=True)
+        )
+        arr.setflags(write=False)
+        return arr
 
     @cached_property
     def _itlee_reference(self) -> ITLEEReference:
@@ -489,17 +502,20 @@ class SysGraph(BondGraph, Structure, AtomTag, GasMixin):
             source=source,
             target=target,
         )
-        fragments = Chem.GetMolFrags(rdmol, asMols=True)  # type: ignore
-        largest_frag = max(
-            fragments,
-            default=rdmol,
-            key=lambda m: m.GetNumAtoms(),
-        )
-        largest_frag.UpdatePropertyCache(strict=False)
-        rank = list(Chem.CanonicalRankAtoms(largest_frag, breakTies=True))
-        new_order = sorted(range(len(rank)), key=rank.__getitem__)
-        largest_frag = Chem.RenumberAtoms(largest_frag, new_order)
-        return Chem.MolToSmarts(largest_frag)  # type: ignore
+        fragments = Chem.GetMolFrags(rdmol, asMols=True, sanitizeFrags=False)  # type: ignore
+
+        def _canon_frag_smarts(frag: rdutils.RDMol) -> str:
+            frag.UpdatePropertyCache(strict=False)
+            rank = list(Chem.CanonicalRankAtoms(frag, breakTies=True))
+            new_order = sorted(range(len(rank)), key=rank.__getitem__)
+            renum = Chem.RenumberAtoms(frag, new_order)
+            return str(Chem.MolToSmarts(renum))  # type: ignore
+
+        if not fragments:
+            return _canon_frag_smarts(rdmol)
+        max_atoms = max(m.GetNumAtoms() for m in fragments)
+        tied = [m for m in fragments if m.GetNumAtoms() == max_atoms]
+        return min(_canon_frag_smarts(m) for m in tied)
 
     def get_neighbor_csr(self) -> tuple[np.ndarray, np.ndarray]:
         """Return the read-only ``int32`` symmetric CSR adjacency."""

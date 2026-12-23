@@ -43,7 +43,7 @@ Every backend enforces identical keying (`"<formula>-<BLISS key>"`, or
    to `workers=1` so calling `graphatoms` inside an outer `joblib`, `ray`,
    `dask-mpi`, or `mpi` workflow never triggers nested oversubscription.
 2. **Standalone locally, distributed with optional `arrayff>=0.4.0`**:
-   - **Built-in local layer** (`_parallel_builtin.py`, zero `arrayff`
+   - **Built-in local layer** (`parallel/_builtin.py`, zero `arrayff`
      dependency): supports `"serial"`, `"thread"`, `"multiprocessing"`
      (`"process"` / `"mp"`, using `spawn` + BLAS thread pinning +
      once-per-worker `shared_state`/`state_factory` broadcasting), and
