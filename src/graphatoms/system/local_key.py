@@ -20,12 +20,6 @@ from graphatoms.geometry.bond_list import (
     _normalize_pair_overrides,
     bond_list,
 )
-from graphatoms.geometry.neighbors import (
-    MICKDTree,
-    complete_cell,
-    lattice_shifts,
-    mic_pairs_within,
-)
 from graphatoms.system._canonical import (
     _hash_text,
     _iter_edges,
@@ -38,6 +32,7 @@ from graphatoms.system._canonical import (
 if TYPE_CHECKING:
     from ase import Atoms
 
+    from graphatoms.geometry.neighbors import MICKDTree
     from graphatoms.system.graph import SysGraph
 
 __all__ = [
@@ -291,6 +286,8 @@ def _mic_vectors(
     if not np.any(periodic):
         return v, np.linalg.norm(v, axis=1)
     if full is None or inv_full is None:
+        from graphatoms.geometry.neighbors import complete_cell
+
         try:
             f_cell = complete_cell(cell, periodic)
             inv_f = np.linalg.inv(f_cell)
@@ -319,6 +316,8 @@ def _mic_vectors(
     if shift_vecs is not None and max_d <= shift_reach:
         s_vecs = shift_vecs
     else:
+        from graphatoms.geometry.neighbors import lattice_shifts
+
         shifts = lattice_shifts(f_cell, periodic, max_d + 1e-6)
         s_vecs = shifts[np.any(shifts != 0.0, axis=1)] @ f_cell
     if len(s_vecs) == 0:
@@ -527,6 +526,11 @@ class SubstrateReference:
         if self.cell is None or not bool(np.any(self.pbc)):
             res = (None, None, True, None, 0.0, 0.0)
         else:
+            from graphatoms.geometry.neighbors import (
+                complete_cell,
+                lattice_shifts,
+            )
+
             try:
                 full = complete_cell(self.cell, self.pbc)
                 inv_full = np.linalg.inv(full)
@@ -560,6 +564,8 @@ class SubstrateReference:
         tree: MICKDTree | None = self._cache.get("tree")
         if tree is not None and tree.cutoff >= min_cutoff:
             return tree
+        from graphatoms.geometry.neighbors import MICKDTree
+
         build_cut = max(float(min_cutoff), 5.0)
         tree = MICKDTree(
             self.positions,
@@ -810,6 +816,8 @@ def _fast_ads_and_cross_bonds(
             ref_obj._get_cell_info()
         )
     elif periodic:
+        from graphatoms.geometry.neighbors import complete_cell
+
         try:
             full_cell = complete_cell(cell, pbc)
             inv_full = np.linalg.inv(full_cell)
@@ -937,6 +945,8 @@ def _fast_ads_and_cross_bonds(
         else:
             d_cross = d_tree
     else:
+        from graphatoms.geometry.neighbors import mic_pairs_within
+
         ia, js, d_cross = mic_pairs_within(
             ads_pos,
             sub_pos,
@@ -1313,6 +1323,10 @@ def local_adsorption_key(
                         j_acc = flat_idx % na
                         d_hb = d_flat[flat_idx]
                     else:
+                        from graphatoms.geometry.neighbors import (
+                            mic_pairs_within,
+                        )
+
                         i_h, j_acc, d_hb = mic_pairs_within(
                             positions[h_list],
                             positions[acc_indices],
@@ -1426,7 +1440,7 @@ def local_adsorption_keys(
     method: Literal["bliss", "nauty", "wl"] = "bliss",
     return_details: Literal[False] = False,
     workers: int = 1,
-    backend: Literal["auto", "thread", "process"] = "auto",
+    backend: str = "auto",
 ) -> list[str]: ...
 
 
@@ -1449,7 +1463,7 @@ def local_adsorption_keys(
     method: Literal["bliss", "nauty", "wl"] = "bliss",
     return_details: Literal[True],
     workers: int = 1,
-    backend: Literal["auto", "thread", "process"] = "auto",
+    backend: str = "auto",
 ) -> list[LocalAdsorptionMotif]: ...
 
 
@@ -1471,7 +1485,7 @@ def local_adsorption_keys(
     method: Literal["bliss", "nauty", "wl"] = "bliss",
     return_details: bool = False,
     workers: int = 1,
-    backend: Literal["auto", "thread", "process"] = "auto",
+    backend: str = "auto",
 ) -> list[str] | list[LocalAdsorptionMotif]:
     """Compute local adsorption keys (or motifs) for many structures.
 

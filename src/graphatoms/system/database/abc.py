@@ -228,10 +228,12 @@ class DatabaseABC(Mapping[str, Atoms]):
         if workers == 1 or len(vals) <= 1:
             keys = [self.key_of(value) for value in vals]
         else:
-            from graphatoms.parallel import parallel_map
+            from graphatoms.parallel import (
+                _dispatch_parallel_map as _parallel_map,
+            )
 
             if not self.use_positions_uuid:
-                keys = parallel_map(
+                keys = _parallel_map(
                     _key_for_topology,
                     [
                         (
@@ -244,13 +246,17 @@ class DatabaseABC(Mapping[str, Atoms]):
                     ],
                     workers=workers,
                     backend="process",
+                    worker_threads=1,
+                    mp_context="spawn",
                 )
             else:
-                keys = parallel_map(
+                keys = _parallel_map(
                     _key_for_record,
                     [(value, True, self.key_method) for value in vals],
                     workers=workers,
                     backend="process",
+                    worker_threads=1,
+                    mp_context="spawn",
                 )
         new: dict[str, SysGraph] = {}
         for key, value in zip(keys, vals, strict=True):

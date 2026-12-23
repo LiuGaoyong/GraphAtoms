@@ -6,8 +6,6 @@ from collections.abc import Iterable, Iterator, Mapping
 from pathlib import Path
 from typing import Literal, TypeVar, override
 
-from arrayff.parallel.executors import parallel_map as _arrayff_parallel_map
-
 import numpy as np
 from ase import Atoms
 
@@ -154,16 +152,19 @@ class DirDB(DatabaseABC):
             return {}
         if workers == 1 or len(key_list) <= 4:
             return {k: self.get_graph(k, cls=cls) for k in key_list}
+        from graphatoms.parallel import _dispatch_parallel_map
+
         n_workers = (
             min(32, (os.cpu_count() or 1) * 2)
             if int(workers) <= 0
             else int(workers)
         )
-        vals = _arrayff_parallel_map(
+        vals = _dispatch_parallel_map(
             lambda k: self.get_graph(k, cls=cls),
             key_list,
             backend="thread",
             workers=n_workers,
+            worker_threads=None,
         )
         return dict(zip(key_list, vals, strict=True))
 
@@ -192,12 +193,15 @@ class DirDB(DatabaseABC):
             keys = sorted(self.__key_paths)
         if len(keys) <= 8:
             return {key: self[key] for key in keys}
+        from graphatoms.parallel import _dispatch_parallel_map
+
         n_workers = min(32, (os.cpu_count() or 1) * 2)
-        vals = _arrayff_parallel_map(
+        vals = _dispatch_parallel_map(
             self.__getitem__,
             keys,
             backend="thread",
             workers=n_workers,
+            worker_threads=None,
         )
         return dict(zip(keys, vals, strict=True))
 
@@ -217,10 +221,13 @@ class DirDB(DatabaseABC):
             for key, value in items:
                 self._save(key, value)
             return
+        from graphatoms.parallel import _dispatch_parallel_map
+
         n_workers = os.cpu_count() or 1 if int(workers) <= 0 else int(workers)
-        _arrayff_parallel_map(
+        _dispatch_parallel_map(
             lambda kv: self._save(kv[0], kv[1]),
             items,
             backend="thread",
             workers=n_workers,
+            worker_threads=None,
         )

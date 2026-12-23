@@ -23,7 +23,6 @@ system layer and the runner layer without circular imports.
 
 from __future__ import annotations
 
-from concurrent.futures import ThreadPoolExecutor
 import warnings
 from dataclasses import dataclass
 from math import sqrt
@@ -909,13 +908,15 @@ def itlee_check_rows(
             (st, min(st + rmin_chunk, m)) for st in range(0, m, rmin_chunk)
         ]
         if workers != 1 and len(rmin_ranges) > 1:
+            from graphatoms.parallel import _thread_executor
+
             n_workers = None if int(workers) <= 0 else int(workers)
-            with ThreadPoolExecutor(max_workers=n_workers) as executor:
-                parts = list(
-                    executor.map(
-                        lambda rg: _itlee_rows_rmin_chunk(cur[rg[0] : rg[1]]),
-                        rmin_ranges,
-                    )
+            with _thread_executor(
+                nworkers=n_workers, thread_limit=1
+            ) as executor:
+                parts = executor.map(
+                    lambda rg: _itlee_rows_rmin_chunk(cur[rg[0] : rg[1]]),
+                    rmin_ranges,
                 )
             r_cur = np.concatenate(parts)
         else:
@@ -940,15 +941,15 @@ def itlee_check_rows(
     if len(ranges) == 1:
         return _itlee_rows_batch(ref_c, cur, delta, allow_reflection)
     if workers != 1:
+        from graphatoms.parallel import _thread_executor
+
         n_workers = None if int(workers) <= 0 else int(workers)
-        with ThreadPoolExecutor(max_workers=n_workers) as executor:
-            results = list(
-                executor.map(
-                    lambda rg: _itlee_rows_batch(
-                        ref_c, cur[rg[0] : rg[1]], delta, allow_reflection
-                    ),
-                    ranges,
-                )
+        with _thread_executor(nworkers=n_workers, thread_limit=1) as executor:
+            results = executor.map(
+                lambda rg: _itlee_rows_batch(
+                    ref_c, cur[rg[0] : rg[1]], delta, allow_reflection
+                ),
+                ranges,
             )
     else:
         results = [

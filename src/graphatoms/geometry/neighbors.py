@@ -1,8 +1,11 @@
-"""Minimum-image neighbour and spatial index built on ``arrayff.neighbors``.
+"""Minimum-image neighbour and spatial index with optional ``arrayff`` support.
 
-Re-exports the unified mixed-PBC ghost-image KD-tree and MIC primitives from
-:mod:`arrayff.neighbors` and adds chemical-graph CSR traversal
-(:func:`k_hop_neighbors`, :class:`SpatialNeighborIndex`).
+Preferentially delegates mixed-PBC ghost-image KD-tree and MIC primitives to
+optional :mod:`arrayff.neighbors` (``arrayff>=0.4.0``) when installed, and
+seamlessly falls back to the built-in implementation in
+:mod:`graphatoms.geometry._neighbors_builtin` otherwise. Also provides
+chemical-graph CSR traversal (:func:`k_hop_neighbors`,
+:class:`SpatialNeighborIndex`).
 """
 
 from __future__ import annotations
@@ -11,20 +14,35 @@ from collections.abc import Sequence
 from typing import TYPE_CHECKING, Any, Self
 
 import numpy as np
-from arrayff.neighbors import (
-    MICKDTree,
-    PeriodicImageTree,
-    aabb_mic_candidates,
-    complete_cell,
-    displacements_mic,
-    lattice_shifts,
-    mic_pairs_within,
-    mic_self_pairs_within,
-)
-from arrayff.neighbors._mic import _normalize_cell_pbc
+
+from graphatoms._arrayff import get_arrayff_neighbors
+from graphatoms.geometry._neighbors_builtin import _normalize_cell_pbc
 
 if TYPE_CHECKING:
+    from graphatoms.geometry._neighbors_builtin import (
+        MICKDTree,
+        PeriodicImageTree,
+        aabb_mic_candidates,
+        complete_cell,
+        displacements_mic,
+        lattice_shifts,
+        mic_pairs_within,
+        mic_self_pairs_within,
+    )
     from graphatoms.system.graph import SysGraph
+
+_DELEGATED_EXPORTS: frozenset[str] = frozenset(
+    {
+        "MICKDTree",
+        "PeriodicImageTree",
+        "aabb_mic_candidates",
+        "complete_cell",
+        "displacements_mic",
+        "lattice_shifts",
+        "mic_pairs_within",
+        "mic_self_pairs_within",
+    }
+)
 
 __all__ = [
     "MICKDTree",
@@ -38,6 +56,35 @@ __all__ = [
     "mic_pairs_within",
     "mic_self_pairs_within",
 ]
+
+
+def _resolve_mic_attr(name: str) -> Any:
+    """Resolve a MIC/KD-tree symbol from ``arrayff.neighbors`` or built-in."""
+    mod = get_arrayff_neighbors()
+    if mod is not None:
+        return getattr(mod, name)
+    from graphatoms.geometry import _neighbors_builtin
+
+    return getattr(_neighbors_builtin, name)
+
+
+def _clear_delegated_cache() -> None:
+    """Remove cached delegated exports from module globals (for tests)."""
+    g = globals()
+    for name in _DELEGATED_EXPORTS:
+        g.pop(name, None)
+
+
+def __getattr__(name: str) -> Any:
+    if name in _DELEGATED_EXPORTS:
+        value = _resolve_mic_attr(name)
+        globals()[name] = value
+        return value
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+def __dir__() -> list[str]:
+    return sorted(set(globals()) | set(__all__))
 
 
 def k_hop_neighbors(
@@ -89,9 +136,10 @@ def k_hop_neighbors(
 class SpatialNeighborIndex:
     """Reusable PBC-aware spatial KD-tree + symmetric CSR bond index.
 
-    Combines an :class:`arrayff.neighbors.MICKDTree` for fast radius and
-    steric-clash queries with an optional symmetric CSR bond adjacency table
-    for O(local) k-hop traversals and local cluster slicing.
+    Combines a :class:`MICKDTree` (from optional ``arrayff.neighbors`` when
+    installed, else built-in) for fast radius and steric-clash queries with
+    an optional symmetric CSR bond adjacency table for O(local) k-hop
+    traversals and local cluster slicing.
     """
 
     __slots__ = (
@@ -131,7 +179,10 @@ class SpatialNeighborIndex:
         self.cell = cell_arr
         self.pbc = periodic
         self.cutoff = float(cutoff)
-        self._tree = MICKDTree(pos, cell=cell_arr, pbc=periodic, cutoff=cutoff)
+        tree_cls = _resolve_mic_attr("MICKDTree")
+        self._tree: MICKDTree = tree_cls(
+            pos, cell=cell_arr, pbc=periodic, cutoff=cutoff
+        )
         self._neighbor_csr = neighbor_csr
 
     @classmethod
@@ -223,7 +274,8 @@ class SpatialNeighborIndex:
         if max_r <= self.cutoff:
             i, j, d = self._tree.query_points(q_pos, cutoff=max_r)
         else:
-            i, j, d = mic_pairs_within(
+            pairs_fn = _resolve_mic_attr("mic_pairs_within")
+            i, j, d = pairs_fn(
                 q_pos,
                 self._positions,
                 cell=self.cell if np.any(self.pbc) else None,

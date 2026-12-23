@@ -6,8 +6,6 @@ from typing import TYPE_CHECKING, Literal, overload
 import numpy as np
 from ase.data import covalent_radii as COV_R
 
-from graphatoms.geometry.neighbors import mic_self_pairs_within
-
 if TYPE_CHECKING:
     from ase import Atoms
     from scipy import sparse as sp
@@ -135,6 +133,8 @@ def _bond_pairs_raw(
     if not np.isfinite(max_d):
         max_d = 2 * max_cov + 5
     max_d = max(max_d, 1e-3)
+
+    from graphatoms.geometry.neighbors import mic_self_pairs_within
 
     if is_nonperiodic:
         i, j, d = mic_self_pairs_within(

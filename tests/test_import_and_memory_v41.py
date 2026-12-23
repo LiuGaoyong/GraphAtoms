@@ -24,8 +24,9 @@ def test_top_level_import_is_lazy_and_lightweight() -> None:
     code = (
         "import sys, resource; "
         "import graphatoms; "
-        "heavy = [m for m in ('pymatgen','pandas','pyarrow','matplotlib',"
-        "'rdkit','networkx','pydantic','scipy','ase') if m in sys.modules]; "
+        "heavy = [m for m in ('arrayff','pymatgen','pandas','pyarrow',"
+        "'matplotlib','rdkit','networkx','pydantic','scipy','ase') "
+        "if m in sys.modules]; "
         "assert not heavy, f'Loaded heavy modules: {heavy}'; "
         "assert 'System' in dir(graphatoms)"
     )
@@ -44,8 +45,9 @@ def test_local_key_import_skips_pydantic_and_heavy_deps() -> None:
         "import sys; "
         "from graphatoms.system.local_key import "
         "SubstrateReference, local_adsorption_key, LocalAdsorptionMotif; "
-        "heavy = [m for m in ('pymatgen','pandas','pyarrow','matplotlib',"
-        "'rdkit','networkx','pydantic','igraph') if m in sys.modules]; "
+        "heavy = [m for m in ('arrayff','pymatgen','pandas','pyarrow',"
+        "'matplotlib','rdkit','networkx','pydantic','igraph','scipy') "
+        "if m in sys.modules]; "
         "assert not heavy, f'Loaded heavy modules: {heavy}'"
     )
     proc = subprocess.run(

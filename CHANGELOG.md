@@ -15,8 +15,24 @@ All notable releases of `graphatoms` are linked to their corresponding
 
 ### Changed
 
-- Delegated `graphatoms.parallel` and `DirDB` thread pools to `arrayff.parallel`.
-- Re-exported mixed-PBC `MICKDTree`, `complete_cell`, `lattice_shifts`, `displacements_mic`, `mic_pairs_within`, `mic_self_pairs_within`, and `aabb_mic_candidates` directly from `arrayff.neighbors`.
+- Decoupled `arrayff` from mandatory runtime dependencies into the optional
+  `graphatoms[arrayff]` extra (`arrayff>=0.4.0`):
+  - `graphatoms.geometry.neighbors` and `check_atom_is_inner` now prefer
+    `arrayff.neighbors` automatically when `arrayff>=0.4.0` is installed and
+    fall back seamlessly to a built-in mixed-PBC MIC / `MICKDTree`
+    implementation (including tilted partial-PBC orthogonal-cell fixes and
+    lazy `scipy`/`ase` imports) otherwise, controllable via
+    `GRAPHATOMS_USE_ARRAYFF=0`.
+  - `graphatoms.parallel`, `DirDB` I/O pools, `DatabaseABC.add_many`,
+    `Cluster.batch_from_select`, `check_atoms_is_inner`, and `itlee_check_rows`
+    prefer `arrayff.parallel` (unlocking `ray`/`dask`/`dask-mpi`/`mpi`
+    backends) when `arrayff>=0.4.0` is installed and fall back seamlessly to
+    built-in `serial`/`thread`/`multiprocessing`/`joblib` execution with BLAS
+    thread pinning and `state_factory` broadcasting when absent.
+  - Kept `graphatoms.parallel` local batch wrappers (`parallel_map`,
+    `from_ase_many`, `canonical_keys`, `match_many`, `match_targets`,
+    `local_adsorption_keys`) active without external-package deprecation
+    warnings (only `select_clusters_many` recommends `Cluster.batch_from_select`).
 - Deprecated `graphatoms.geometry.{find_sites_pymatgen, find_sites_acat, compute_site_frame, generate_adsorption_poses}` in favour of `adsorption.geometry`.
 - Removed unused `pandas` runtime dependency.
 
@@ -454,7 +470,7 @@ it stays usable for very large systems; its output is unchanged.
 | [0.0.3] | 2025-09-10          |
 | [0.0.2] | 2025-09-07          |
 
-[4.1.0]: https://github.com/LiuGaoyong/GraphAtoms/compare/v4.0.0...HEAD
+[4.1.0]: https://pypi.org/project/graphatoms/4.1.0/
 [4.0.0]: https://pypi.org/project/graphatoms/4.0.0/
 [3.1.1]: https://pypi.org/project/graphatoms/3.1.1/
 [3.1.0]: https://pypi.org/project/graphatoms/3.1.0/

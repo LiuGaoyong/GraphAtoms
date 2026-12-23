@@ -162,16 +162,18 @@ wheels = [
 
 [[package]]
 name = "arrayff"
-version = "0.2.0"
+version = "0.4.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "ase" },
+    { name = "joblib" },
     { name = "numpy" },
     { name = "scipy" },
+    { name = "threadpoolctl" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/87/c5/4266015ddf60167ff001a5aad681a9056031257e35265108f26eced39748/arrayff-0.2.0.tar.gz", hash = "sha256:5ff9d0b5b515879af18f920656e1ffbc48cd9865943075cf4ae946b37d493b7c", size = 241390, upload-time = "2026-12-05T15:08:00.284Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/40/17/2a35a7711877b4b118dcd22bafd24d265fc88390ef3e70134af72844a228/arrayff-0.4.0.tar.gz", hash = "sha256:49059cc9ddd425b71145a91f596f99b668e9a42fcfe191865a6fb0f4d9d41771", size = 11540116, upload-time = "2026-12-22T11:08:06.728Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/c9/22/029bf45e71e831e7e10885f90f9cc43d6b1e170bf486040c4f68094ccc9f/arrayff-0.2.0-py3-none-any.whl", hash = "sha256:19b61bd64c0630c56ae00720fc44f772b50aa7183daa5384990a2de531b55041", size = 277970, upload-time = "2026-12-05T15:07:58.619Z" },
+    { url = "https://files.pythonhosted.org/packages/87/4e/6dcf4ab13a167b7da514a5464e382411b9388ba3789f81ee039e794cc5d6/arrayff-0.4.0-py3-none-any.whl", hash = "sha256:bc623fc6797faa7f962b92187335c6afa2e4ee992c9e12cc592142cc22be7e6e", size = 11653439, upload-time = "2026-12-22T11:08:04.477Z" },
 ]
 
 [[package]]
@@ -951,7 +953,6 @@ dependencies = [
     { name = "annotated-types" },
     { name = "array-api-compat" },
     { name = "array-api-extra" },
-    { name = "arrayff" },
     { name = "ase" },
     { name = "igraph" },
     { name = "joblib" },
@@ -975,12 +976,16 @@ acat = [
 ]
 all = [
     { name = "acat" },
+    { name = "arrayff" },
     { name = "h5py" },
     { name = "hydra-core" },
     { name = "networkx" },
     { name = "pynauty" },
     { name = "python-snappy" },
     { name = "rustworkx" },
+]
+arrayff = [
+    { name = "arrayff" },
 ]
 hdf5 = [
     { name = "h5py" },
@@ -1005,6 +1010,7 @@ snappy = [
 dev = [
     { name = "acat" },
     { name = "array-api-strict" },
+    { name = "arrayff" },
     { name = "h5py" },
     { name = "hydra-core" },
     { name = "networkx" },
@@ -1030,7 +1036,8 @@ requires-dist = [
     { name = "annotated-types" },
     { name = "array-api-compat", specifier = ">=1.10" },
     { name = "array-api-extra", specifier = ">=0.11" },
-    { name = "arrayff", specifier = ">=0.2" },
+    { name = "arrayff", marker = "extra == 'all'", specifier = ">=0.4.0" },
+    { name = "arrayff", marker = "extra == 'arrayff'", specifier = ">=0.4.0" },
     { name = "ase", specifier = ">=3.28" },
     { name = "h5py", marker = "extra == 'all'", specifier = ">=3.16" },
     { name = "h5py", marker = "extra == 'hdf5'", specifier = ">=3.16" },
@@ -1059,12 +1066,13 @@ requires-dist = [
     { name = "tomli-w" },
     { name = "typing-extensions" },
 ]
-provides-extras = ["snappy", "rustworkx", "networkx", "nauty", "acat", "hdf5", "hydra", "all"]
+provides-extras = ["arrayff", "snappy", "rustworkx", "networkx", "nauty", "acat", "hdf5", "hydra", "all"]
 
 [package.metadata.requires-dev]
 dev = [
     { name = "acat", specifier = ">=2.0" },
     { name = "array-api-strict" },
+    { name = "arrayff", specifier = ">=0.4.0" },
     { name = "h5py", specifier = ">=3.16" },
     { name = "hydra-core", specifier = ">=1.1" },
     { name = "networkx", specifier = ">=3" },
@@ -3374,6 +3382,15 @@ source = { registry = "https://pypi.org/simple" }
 sdist = { url = "https://files.pythonhosted.org/packages/1c/dc/0aff23d6036a4d3bf4f1d8c8204c5c79c4437e25e0ae94ffe4bbb55ee3c2/texttable-1.7.0.tar.gz", hash = "sha256:2d2068fb55115807d3ac77a4ca68fa48803e84ebb0ee2340f858107a36522638", size = 12831, upload-time = "2023-10-03T09:48:12.272Z" }
 wheels = [
     { url = "https://files.pythonhosted.org/packages/24/99/4772b8e00a136f3e01236de33b0efda31ee7077203ba5967fcc76da94d65/texttable-1.7.0-py2.py3-none-any.whl", hash = "sha256:72227d592c82b3d7f672731ae73e4d1f88cd8e2ef5b075a7a7f01a23a3743917", size = 10768, upload-time = "2023-10-03T09:48:10.434Z" },
+]
+
+[[package]]
+name = "threadpoolctl"
+version = "3.8.0"
+source = { registry = "https://pypi.org/simple" }
+sdist = { url = "https://files.pythonhosted.org/packages/56/97/b4748951a683e369513691c8eea33d100298d556308dcb0ab66b132a67f0/threadpoolctl-3.8.0.tar.gz", hash = "sha256:01080674ad7ac6182429c918a79de92da789bb448acc02fc0b620b1abd6b6137", size = 39424, upload-time = "2026-11-05T11:08:51.112Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/54/1b/831f2de4840a25db1dd7b1afea433ccafe6bb10aca07e13264f2079462d0/threadpoolctl-3.8.0-py3-none-any.whl", hash = "sha256:f1b49c82704d50f13ffae019c727b0fa4f6791a58f48f06a09c45face1be66da", size = 32091, upload-time = "2026-11-05T11:08:49.773Z" },
 ]
 
 [[package]]

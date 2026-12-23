@@ -46,11 +46,15 @@ safety.
   (`dict`), sharded folder (`DirDB`), HDF5 and SQLite backends, native
   `get_graph` / `get_many_graphs` reads, lossless `AtomTag` round-trips, and
   persistent `session()` context managers.
-- **Parallel batch processing**: `graphatoms.parallel` provides
-  `parallel_map`, `from_ase_many`, `canonical_keys`, `local_adsorption_keys`,
-  `match_many`, `match_targets` and `select_clusters_many`, using threads for
-  GIL-releasing numeric code and lightweight process pools for GIL-bound
-  graph operations.  All single-object APIs default to `workers=1`.
+- **Parallel batch processing**: Single-operator `workers=` parameters
+  (`check_atoms_is_inner`, `bond_list`, `itlee_check_rows`,
+  `Cluster.batch_from_select`, `DatabaseABC.add_many`, `DirDB`, and
+  `local_adsorption_keys`) include built-in local `serial`/`thread`/
+  `multiprocessing`/`joblib` execution with BLAS thread pinning, and
+  automatically prefer optional `arrayff>=0.4.0` (`graphatoms[arrayff]`) when
+  installed to unlock `ray`, `dask`, `dask-mpi`, and `mpi` distributed
+  backends.  All single-object APIs default to `workers=1` so they compose
+  safely inside external distributed jobs.
 - **Array API compatibility**: backend-agnostic helpers that work with
   NumPy, PyTorch, JAX, CuPy and other array-API-compliant libraries.
 
@@ -292,34 +296,36 @@ transaction and optionally computes record keys in parallel.
 ### Parallel batch processing
 
 ```python
-from graphatoms.parallel import (
-    canonical_keys,
-    from_ase_many,
-    local_adsorption_keys,
-    match_many,
-    select_clusters_many,
-)
+from graphatoms.parallel import parallel_map
+from graphatoms.system import Cluster, System
+from graphatoms.system.local_key import local_adsorption_keys
 
-systems = from_ase_many(
+systems = parallel_map(
+    lambda a: System.from_ase(a, parse_atoms_is_outer_or_not=True),
     atoms_list,
-    parse_atoms_is_outer_or_not=True,
-    workers=4,
     backend="thread",  # cKDTree/BLAS release the GIL
+    workers=4,
 )
-keys = canonical_keys(systems, workers=4)  # igraph holds the GIL -> process
-clusters = select_clusters_many(
-    system, cores, method="distance", workers=4, backend="thread"
+keys = local_adsorption_keys(
+    adsorbate_frames, reference=substrate_ref, workers=4
+)
+clusters = Cluster.batch_from_select(
+    system, cores, method="distance", workers=4
 )
 ```
 
-Numeric kernels (`check_atoms_is_inner(..., workers=4)`,
-`bond_list(..., workers=4)`, `itlee_check_rows(..., workers=4)`,
-`select_clusters_many`) release the GIL and use threads.  `igraph` (BLISS,
-LAD/VF2) and `pynauty` hold the GIL, so `canonical_keys`,
-`local_adsorption_keys` and igraph `match_many`/`match_targets` default to
-process pools; worker BLAS threads are pinned to 1 to avoid
-oversubscription.  Single-object APIs default to `workers=1` so they compose
-safely inside external `joblib`/`dask`/MPI jobs.
+`graphatoms` ships a zero-external-dependency built-in local parallel layer
+(`serial`, `thread`, `multiprocessing`, `joblib`) with BLAS thread pinning and
+once-per-worker `shared_state` / `state_factory` broadcasting.  When optional
+`arrayff>=0.4.0` (`pip install "graphatoms[arrayff]"`) is installed, all
+internal parallelism (`check_atoms_is_inner`, `itlee_check_rows`,
+`Cluster.batch_from_select`, `DatabaseABC.add_many`, `DirDB`, and
+`graphatoms.parallel.*`) automatically prefers `arrayff.parallel`, unlocking
+distributed `ray`, `dask`, `dask-mpi`, and `mpi` backends as well.  Set
+`GRAPHATOMS_USE_ARRAYFF=0` to force the built-in implementations even when
+`arrayff` is installed.  Single-object APIs always default to `workers=1` so
+`graphatoms` composes cleanly inside outer `joblib`, `ray`, `dask-mpi`, or
+`mpi` workflows.
 
 Databases written by graphatoms 3.x used a different key; convert them once
 with:
@@ -405,9 +411,10 @@ from graphatoms.system.database import get_db
 from graphatoms.geometry import bond_list, check_atoms_is_inner
 ```
 
-Neighbour lists and point-pair distances come from
-[`arrayff`](https://pypi.org/project/arrayff/) (`arrayff.neighbors`), not
-from `graphatoms.geometry`.
+Mixed-PBC neighbour queries and `MICKDTree` live in
+`graphatoms.geometry.neighbors` (with a full built-in implementation that
+automatically prefers optional [`arrayff`](https://pypi.org/project/arrayff/)
+`>=0.4.0` when installed).
 
 ## Data model
 
@@ -432,7 +439,6 @@ Runtime dependencies:
 
 - Python >= 3.12
 - ase >= 3.28
-- arrayff >= 0.0.1
 - pymatgen > 2023.6
 - rdkit >= 2025
 - numpy >= 2, < 3
@@ -440,7 +446,6 @@ Runtime dependencies:
 - array-api-compat >= 1.10
 - array-api-extra >= 0.11
 - pyarrow >= 21
-- pandas >= 2
 - igraph >= 0.11
 - numpydantic
 - pydantic >= 2.10
@@ -456,6 +461,7 @@ Optional extras:
 
 | Extra       | Adds            | Used for                                   |
 |-------------|-----------------|--------------------------------------------|
+| `arrayff`   | arrayff>=0.4.0  | preferred MIC neighbors & distributed parallel (`ray`/`dask`/`dask-mpi`/`mpi`) |
 | `snappy`    | python-snappy   | faster compression                         |
 | `rustworkx` | rustworkx       | `backend="rustworkx"` subgraph matching    |
 | `networkx`  | networkx        | `backend="networkx"` subgraph matching     |
@@ -496,11 +502,18 @@ on NumPy, PyTorch and JAX arrays.
 
 ## Version Compatibility
 
-`GraphAtoms` depends only on [`arrayff`](https://pypi.org/project/arrayff/#history). Verified [PyPI](https://pypi.org/project/graphatoms/#history) version combinations:
+`GraphAtoms` (`>4.1.0`) has **no mandatory internal dependencies** and stands
+alongside [`arrayff`](https://pypi.org/project/arrayff/#history) as an
+independent foundation library. Installing `arrayff>=0.4.0`
+(`pip install "graphatoms[arrayff]"`) is optional and automatically enables
+preferred delegation to `arrayff.neighbors` and `arrayff.parallel` (with
+seamless built-in fallbacks when absent or when an older `arrayff<0.4.0` is
+present). Verified [PyPI](https://pypi.org/project/graphatoms/#history)
+version combinations:
 
 | [`graphatoms`](https://pypi.org/project/graphatoms/#history) | Python | [`arrayff`](https://pypi.org/project/arrayff/#history) | Notes |
 | --- | --- | --- | --- |
-| `>4.1.0` (`HEAD`, Unreleased) | `3.12 - 3.13` | `>0.3.0` (`HEAD`) | Delegates parallel engine (`arrayff.parallel`) and mixed-PBC MIC (`arrayff.neighbors`) to `arrayff` |
+| `>4.1.0` (`HEAD`, Unreleased) | `3.12 - 3.13` | `>=0.4.0` (optional) | Standalone with built-in MIC & local parallel; prefers `arrayff.neighbors` & `arrayff.parallel` automatically when `arrayff>=0.4.0` is installed |
 | `4.1.0` (Latest PyPI) | `3.12 - 3.13` | `0.2.0 - 0.3.0` | Compact `int32` subgraph matching and two-level local BLISS motifs |
 | `4.0.0` | `3.12 - 3.13` | `0.2.0 - 0.3.0` | BLISS canonical DB key and module layout overhaul |
 | `3.1.0 - 3.1.1` | `3.12 - 3.13` | `0.0.1 - 0.1.0` | First `graphatoms` release depending on `arrayff` |

@@ -1,7 +1,6 @@
 """Distance calculation factory for atomic configurations."""
 
 from collections.abc import Sequence
-from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
 from ase.cell import Cell
@@ -49,23 +48,53 @@ def check_atom_is_inner(  # noqa: D417
     if len(idxs_neighbor) == 0:
         return False
     else:
-        from arrayff.neighbors import distance_pairs
+        from graphatoms._arrayff import get_arrayff_neighbors
 
         # create sphere surface points sampling
         mesh = inverse_3d_sphere_surface_sampling(1000)
         mesh = p1 = geometry[index] + mesh * COV_R[numbers[index]]
         # get distance between mesh and neighbor
         p2 = np.atleast_2d(geometry[idxs_neighbor])
-        src, tgt, d = distance_pairs(
-            quantities="ijd",
-            p1=p1,
-            p2=p2,
-            cutoff=(
-                np.max(COV_R[numbers[idxs_neighbor]])
-                + float(COV_R[numbers[index]])
-            ),
-            cell=cell,
+        cutoff = float(
+            np.max(COV_R[numbers[idxs_neighbor]]) + float(COV_R[numbers[index]])
         )
+        aff_nbr = get_arrayff_neighbors()
+        if aff_nbr is not None:
+            src, tgt, d = aff_nbr.distance_pairs(
+                quantities="ijd",
+                p1=p1,
+                p2=p2,
+                cutoff=cutoff,
+                cell=cell,
+            )
+        else:
+            from graphatoms.geometry.neighbors import MICKDTree
+
+            cell_arr = None if cell is None else np.asarray(cell, dtype=float)
+            pbc_arr: np.ndarray | bool = (
+                False if cell_arr is None else np.any(cell_arr != 0.0, axis=1)
+            )
+            try:
+                tree = MICKDTree(p2, cell=cell_arr, pbc=pbc_arr, cutoff=cutoff)
+                src, tgt, d, _ = tree.query_all_images(p1, cutoff=cutoff)
+            except ValueError:
+                from ase.neighborlist import primitive_neighbor_list
+
+                all_pos = np.vstack([p1, p2])
+                i_all, j_all, d_all = primitive_neighbor_list(
+                    "ijd",
+                    pbc=pbc_arr,
+                    cell=cell_arr
+                    if cell_arr is not None
+                    else np.zeros((3, 3), dtype=float),
+                    positions=all_pos,
+                    cutoff=cutoff,
+                )
+                n_mesh = len(p1)
+                cross = (i_all < n_mesh) & (j_all >= n_mesh)
+                src = i_all[cross]
+                tgt = j_all[cross] - n_mesh
+                d = d_all[cross]
         # get mesh mask array; `tgt` indexes `p2`, so map it back to the
         # neighbour's atomic number before looking up its covalent radius.
         mask = d >= COV_R[numbers[idxs_neighbor][tgt]]
@@ -447,8 +476,10 @@ def check_atoms_is_inner(
             )
             result[a0:a1] = block_inner
     else:
+        from graphatoms.parallel import _thread_executor
+
         n_workers = None if int(workers) <= 0 else int(workers)
-        with ThreadPoolExecutor(max_workers=n_workers) as executor:
+        with _thread_executor(nworkers=n_workers, thread_limit=1) as executor:
             futures = executor.map(
                 lambda blk: _eval_atom_block(
                     blk[0],

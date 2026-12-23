@@ -1,16 +1,30 @@
-"""Tests for GraphAtoms public APIs and ArrayFF parallel/neighbor delegation."""
+"""Tests for GraphAtoms public APIs and optional ArrayFF dispatch."""
 
 from __future__ import annotations
 
+import sys
+import types
+import warnings
 from pathlib import Path
 
 import numpy as np
 import pytest
 from ase.build import fcc111, molecule
 
-from arrayff.neighbors import MICKDTree as ArrayFFMICKDTree
-from graphatoms.geometry.neighbors import MICKDTree
-from graphatoms.parallel import parallel_map
+from graphatoms._arrayff import (
+    ENV_VAR,
+    _reset_arrayff_cache,
+    active_neighbors_backend,
+    active_parallel_backend,
+    has_arrayff_neighbors,
+)
+from graphatoms.geometry import _neighbors_builtin
+from graphatoms.geometry import neighbors as ga_neighbors
+from graphatoms.parallel import (
+    local_adsorption_keys,
+    parallel_map,
+    select_clusters_many,
+)
 from graphatoms.system import Cluster, Gas, System
 from graphatoms.system.database import get_db
 from graphatoms.system.subiso import MatchSignature, select_subgraph_algorithm
@@ -20,17 +34,144 @@ def _double(x: int) -> int:
     return x * 2
 
 
-def test_mickdtree_is_reexported_from_arrayff():
-    assert MICKDTree is ArrayFFMICKDTree
+def test_prefers_arrayff_when_installed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    arrayff_nbr = pytest.importorskip("arrayff.neighbors")
+    if not hasattr(arrayff_nbr, "MICKDTree"):
+        pytest.skip("arrayff>=0.4.0 not installed")
+    monkeypatch.delenv(ENV_VAR, raising=False)
+    _reset_arrayff_cache()
+    assert active_neighbors_backend() == "arrayff"
+    assert active_parallel_backend() == "arrayff"
+    assert ga_neighbors.MICKDTree is arrayff_nbr.MICKDTree
 
 
-def test_parallel_map_supports_backends():
+def test_falls_back_to_builtin_when_env_disabled(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv(ENV_VAR, "0")
+    _reset_arrayff_cache()
+    assert active_neighbors_backend() == "builtin"
+    assert active_parallel_backend() == "builtin"
+    assert ga_neighbors.MICKDTree is _neighbors_builtin.MICKDTree
+    monkeypatch.delenv(ENV_VAR, raising=False)
+    _reset_arrayff_cache()
+
+
+def test_falls_back_to_builtin_for_incompatible_old_arrayff(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fake_root = types.ModuleType("arrayff")
+    fake_nbr = types.ModuleType("arrayff.neighbors")
+    fake_par = types.ModuleType("arrayff.parallel")
+    monkeypatch.delenv(ENV_VAR, raising=False)
+    monkeypatch.setitem(sys.modules, "arrayff", fake_root)
+    monkeypatch.setitem(sys.modules, "arrayff.neighbors", fake_nbr)
+    monkeypatch.setitem(sys.modules, "arrayff.parallel", fake_par)
+    _reset_arrayff_cache()
+    assert active_neighbors_backend() == "builtin"
+    assert active_parallel_backend() == "builtin"
+    assert ga_neighbors.MICKDTree is _neighbors_builtin.MICKDTree
+    _reset_arrayff_cache()
+
+
+@pytest.mark.parametrize("force_builtin", [False, True])
+def test_parallel_map_supports_local_backends(
+    force_builtin: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    if force_builtin:
+        monkeypatch.setenv(ENV_VAR, "0")
+    else:
+        monkeypatch.delenv(ENV_VAR, raising=False)
+    _reset_arrayff_cache()
     items = list(range(8))
     expected = [x * 2 for x in items]
-    for backend in ("serial", "thread", "process", "multiprocessing"):
-        assert (
-            parallel_map(_double, items, workers=2, backend=backend) == expected
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always", DeprecationWarning)
+        for backend in (
+            "serial",
+            "thread",
+            "process",
+            "multiprocessing",
+            "joblib",
+        ):
+            assert (
+                parallel_map(_double, items, workers=2, backend=backend)
+                == expected
+            )
+    dep_warns = [
+        w
+        for w in caught
+        if issubclass(w.category, DeprecationWarning)
+        and "graphatoms.parallel" in str(w.message)
+    ]
+    assert not dep_warns
+    monkeypatch.delenv(ENV_VAR, raising=False)
+    _reset_arrayff_cache()
+
+
+@pytest.mark.parametrize("force_builtin", [False, True])
+def test_first_class_parallel_apis_work_in_both_modes(
+    force_builtin: bool,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    if force_builtin:
+        monkeypatch.setenv(ENV_VAR, "0")
+    else:
+        monkeypatch.delenv(ENV_VAR, raising=False)
+    _reset_arrayff_cache()
+
+    clean = fcc111("Cu", size=(2, 2, 3), vacuum=8.0)
+    sys_ = System.from_ase(clean, parse_atoms_is_outer_or_not=True)
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always", DeprecationWarning)
+        keys = local_adsorption_keys(
+            [clean, clean.copy()],
+            reference=clean,
+            is_adsorbate=len(clean),
+            workers=2,
+            backend="joblib",
         )
+        clusters = Cluster.batch_from_select(
+            sys_, [[0], [1]], method="distance", env_threshold=4.0, workers=2
+        )
+        db = get_db(
+            path=tmp_path / f"dir_db_{int(force_builtin)}", format="folder"
+        )
+        db.add_many([sys_], workers=2)
+    dep_warns = [
+        w
+        for w in caught
+        if issubclass(w.category, DeprecationWarning)
+        and "graphatoms.parallel" in str(w.message)
+    ]
+    assert not dep_warns
+    assert len(keys) == 2 and len(clusters) == 2
+    assert has_arrayff_neighbors() is (
+        not force_builtin and _arrayff_v04_present()
+    )
+    monkeypatch.delenv(ENV_VAR, raising=False)
+    _reset_arrayff_cache()
+
+
+def _arrayff_v04_present() -> bool:
+    try:
+        import arrayff.neighbors as mod
+    except ImportError:
+        return False
+    return hasattr(mod, "MICKDTree")
+
+
+def test_select_clusters_many_recommends_batch_from_select() -> None:
+    slab = fcc111("Cu", size=(2, 2, 3), vacuum=8.0)
+    sys_ = System.from_ase(slab)
+    with pytest.warns(DeprecationWarning, match="Cluster.batch_from_select"):
+        res = select_clusters_many(
+            sys_, [[0], [1]], method="distance", env_threshold=4.0, workers=1
+        )
+    assert len(res) == 2
 
 
 def test_get_neighbors_multi_hop():

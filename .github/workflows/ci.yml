@@ -53,6 +53,14 @@ jobs:
         run: >-
           uv run pytest -o addopts="-rf"
           --cov=graphatoms --cov-report=term-missing:skip-covered
+      - name: Pytest (standalone without optional arrayff)
+        if: matrix.os == 'ubuntu-latest' && matrix.python-version == '3.12'
+        run: >-
+          uv run --isolated --no-default-groups --extra hdf5 --extra hydra
+          --with pytest python -c
+          "import importlib.util; assert importlib.util.find_spec('arrayff') is None"
+          && uv run --isolated --no-default-groups --extra hdf5 --extra hydra
+          --with pytest pytest -o addopts="-rf"
       - name: Pytest
         if: matrix.os != 'ubuntu-latest' || matrix.python-version != '3.12'
         run: uv run pytest -o addopts="-rf"

@@ -222,11 +222,11 @@ class Cluster(SysGraph):
 
         if workers == 1 or len(core_list) <= 1:
             return [_one(c) for c in core_list]
-        from concurrent.futures import ThreadPoolExecutor
+        from graphatoms.parallel import _thread_executor
 
         n_workers = None if int(workers) <= 0 else int(workers)
-        with ThreadPoolExecutor(max_workers=n_workers) as executor:
-            return list(executor.map(_one, core_list))
+        with _thread_executor(nworkers=n_workers, thread_limit=1) as executor:
+            return executor.map(_one, core_list)
 
     @classmethod
     def __select_by_hop(

@@ -29,7 +29,6 @@ classifiers = [
 ]
 dependencies = [
     "ase>=3.28",
-    "arrayff>=0.2",
     "pymatgen>2023.6",
     "rdkit>=2025",
     "numpy>=2,<3",
@@ -50,6 +49,7 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+arrayff = ["arrayff>=0.4.0"]      # preferred MIC neighbors & distributed parallel
 snappy = ["python-snappy>=0.7.3"] # faster data compression
 rustworkx = ["rustworkx>=0.15"]   # subgraph isomorphism backend
 networkx = ["networkx>=3"]        # subgraph isomorphism backend
@@ -58,6 +58,7 @@ acat = ["acat>=2.0"]              # adsorption site enumeration
 hdf5 = ["h5py>=3.16"]             # AseH5DB / get_db(format="hdf5")
 hydra = ["hydra-core>=1.1"]       # pymatgen NearNeighbors from a config
 all = [
+    "arrayff>=0.4.0",
     "python-snappy>=0.7.3",
     "rustworkx>=0.15",
     "networkx>=3",
@@ -69,6 +70,7 @@ all = [
 
 [dependency-groups]
 dev = [
+    "arrayff>=0.4.0",
     "ruff>=0.11",
     "pyright>=1.1.400",
     "python-snappy>=0.7.3",
@@ -175,7 +177,6 @@ benchmark = "pytest benchmarks"
 # Runtime dependencies (keep in sync with [project].dependencies).
 [tool.pixi.dependencies]
 python = ">=3.12"
-arrayff = ">=0.2"
 array-api-compat = ">=1.15.0"
 array-api-extra = ">=0.11.0"
 ase = ">=3.28.0"
@@ -196,6 +197,7 @@ typing-extensions = ">=4.12.0"
 spglib = ">=2"
 
 [tool.pixi.feature.dev.dependencies]
+arrayff = ">=0.4.0"
 ruff = ">=0.11"
 pyright = ">=1.1.400"
 python-snappy = ">=0.7.3"
