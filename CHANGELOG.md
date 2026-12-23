@@ -3,7 +3,9 @@
 All notable releases of `graphatoms` are linked to their corresponding
 [PyPI release history](https://pypi.org/project/graphatoms/#history).
 
-## [Unreleased]
+## [4.2.0] - 2026-12-23
+
+- **PyPI**: <https://pypi.org/project/graphatoms/4.2.0/>
 
 ### Added
 
@@ -74,7 +76,7 @@ All notable releases of `graphatoms` are linked to their corresponding
 - **Cluster, Mutations, IO, Thermochemistry & Security**:
   - `Cluster.select2dct` reorders `movefixtag` alongside sorted `sub_idxs` (and accepts Python lists); `Cluster.from_select(..., as_isolated_cluster=True)` strips cross-PBC wrap-around bonds and recomputes Euclidean distances.
   - `SysGraph._remove_atoms` decrements `coordination` by exact broken-bond counts (preserving external CN on movable boundary atoms); `_update_geometry` refreshes `is_outer`; `_update_adsorption(parse_bonds=None)` preserves existing bonds; `nfix == 0` `Cluster` objects support all update operators and ASE round-trips; `Gas` composition changes drop stale `symmetry_number`/`spin`.
-  - Fixed `_sysgraph_from_dict` scalar `pbc` and slow-path `pair=None` clobbering, `from_ase` honoring explicit `parse_bonds`, igraph round-trip preserving `Gas` attributes and `pair is None`, `FixAtoms` force filtering in `fmax`, `NaN` rejection in `check_minima`/`check_ts`, permutation-invariant `SysGraph.smarts`, read-only freezing of all cached array properties and `get_igraph()` defensive copies, and recursive `_target_` class validation in `utils.parser.hydra_parse`.
+  - Fixed `_sysgraph_from_dict` scalar `pbc` and slow-path `pair=None` clobbering, `from_ase` honoring explicit `parse_bonds`, igraph round-trip preserving `Gas` attributes and `pair is None`, `FixAtoms` force filtering in `fmax`, `NaN` rejection in `check_minima`/`check_ts`, permutation-invariant `SysGraph.smarts`, read-only freezing of all cached array properties and `get_igraph()` defensive copies, and recursive `_target_` safety validation in `utils.parser.hydra_parse` (blocking dangerous execution modules/builtins while allowing scientific class/classmethod/factory callables).
   - `Gas`: added MIC unwrapping for periodic boxes, bounded max-perpendicular-distance linearity checks (`0.05 Å`), rot/trans noise filtering (`-50 cm^-1`) on gas-phase TS, separated Truhlar entropy clamping (`clamp_vib=True`) from unclamped ZPE/enthalpy (`G = H - T*S`), validated half-integer `spin`, allowed `sticking=0.0`, and added open-shell ground-state spin defaults (`C`, `N`, `O`, `Si`, `P`, `S`, `B2`, `NH`, `CH2`, `O2`, `S2`).
 - **Models, Serde, Databases, Parallel & Array API**:
   - `base.arrays`, `base.model`, `base.serialize`, `base.arrow_schema`: added self-describing endian-safe `\x00GAND1\x00` wire header with `-0.0 -> +0.0` normalization and bare `NDArray` JSON validation/freezing; rejected plain strings in Python validation mode; unpacked 0-d NPZ scalars; preserved `NaN`/`Inf` in `to_dict(pyarrow_compatible=True)` and allowed arbitrary Python lists; decoded JSON before applying `parse_bonds` in `SysGraph.from_str`; preserved outer `Field` metadata and Optional dict values in `get_pyarrow_schema`.
@@ -516,6 +518,7 @@ it stays usable for very large systems; its output is unchanged.
 | [0.0.3] | 2025-09-10          |
 | [0.0.2] | 2025-09-07          |
 
+[4.2.0]: https://pypi.org/project/graphatoms/4.2.0/
 [4.1.0]: https://pypi.org/project/graphatoms/4.1.0/
 [4.0.0]: https://pypi.org/project/graphatoms/4.0.0/
 [3.1.1]: https://pypi.org/project/graphatoms/3.1.1/
