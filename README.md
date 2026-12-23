@@ -165,7 +165,10 @@ strings, so do not mix them in one database. Database keys use `bliss`.
 For very large systems, `get_canonical_key("bliss_sparse")` computes an exact
 BLISS key hashed from the sorted canonical edge list in $O(E \log E)$ instead
 of the $O(N^2)$ upper-triangle bitmap; it uses its own digest domain and is
-not interchangeable with `"bliss"`.
+not interchangeable with `"bliss"`. Pass `distance_digits=2` to incorporate
+quantized bond lengths (with default `distance_mode="star"` for star-multiset
+signatures or `distance_mode="edge"` for exact edge-weighted canonicalization
+via coloured bond-midpoint subdivision).
 
 ### Subgraph isomorphism backends
 
@@ -385,20 +388,25 @@ from **564.6 MB -> 20.4 MB** (`27.7x`), `__IGRAPH` peak drops from
 
 ```
 src/graphatoms/
+├── _arrayff.py        # optional arrayff>=0.4.0 capability probe & routing
+├── _exec.py           # Layer-0 parallel execution primitives (no cycles)
+├── _parallel_builtin.py # built-in local serial/thread/mp/joblib executor
 ├── arrayapi/          # array-API namespace resolution and typing
 ├── base/              # Pydantic/numpydantic base models, serialization,
 │                      # PyArrow schemas
 ├── geometry/          # bond_list, inner_outer, neighbors (MIC KD-tree),
-│                      # mic, rotation, sample, itlee, sites, symmetry
-├── system/            # core classes
+│                      # mic, rotation, sample, sasa, itlee, sites, symmetry
+├── system/            # core classes (strict acyclic internal split)
 │   ├── atoms.py       # Box, Energetics, Matter, Structure
-│   ├── bonds.py       # BondGraph: graph metrics, hashes, matching
-│   ├── graph.py       # SysGraph: structure + bonds + atom tags
-│   ├── system.py      # System: full periodic/extended systems
+│   ├── bonds.py       # BondGraph (+ _canonical, _cycles, _match_utils)
+│   ├── subiso.py      # 4-backend subgraph isomorphism (+ _subiso_backends)
+│   ├── local_key.py   # local adsorption keys (+ _local_bonds, _substrate_ref)
+│   ├── graph.py       # SysGraph (+ _tags, _match_dispatch, _mutations, _io)
+│   ├── system.py      # System & site-core enumeration (+ _sites)
 │   ├── cluster.py     # Cluster: movable/fixed regions around a site
 │   ├── gas.py         # Gas: ideal-gas thermochemistry
-│   └── database/      # memory, folder, HDF5, SQLite backends, migration
-├── parallel.py        # parallel_map and batch parallel APIs
+│   └── database/      # lazy exports: memory, folder, HDF5, SQLite, migrate
+├── parallel.py        # parallel_map and batch parallel facades
 └── utils/             # bytestool, parser (Hydra), rdutils, subgraph
 tests/                 # pytest suite (test data in tests/data/)
 benchmarks/            # performance benchmarks

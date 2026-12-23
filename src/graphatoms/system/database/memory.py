@@ -11,6 +11,8 @@ from graphatoms.system.database.abc import DatabaseABC
 
 T_Graph = TypeVar("T_Graph", bound=SysGraph)
 
+__all__ = ["DictDB"]
+
 
 class DictDB(DatabaseABC):
     """The in-memory database class storing ``SysGraph`` instances directly."""

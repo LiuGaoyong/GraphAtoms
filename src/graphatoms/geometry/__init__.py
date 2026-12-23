@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import importlib
+import sys
+import types
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
@@ -19,6 +21,7 @@ if TYPE_CHECKING:
     )
     from graphatoms.geometry.itlee import (
         ITLEEReference,
+        ITLEEResult,
         ITLIEEResult,
         delta_from_energy_error,
         itlee_check_permutation,
@@ -49,6 +52,7 @@ if TYPE_CHECKING:
 _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "AdsorptionSite": ("graphatoms.geometry.sites", "AdsorptionSite"),
     "ITLEEReference": ("graphatoms.geometry.itlee", "ITLEEReference"),
+    "ITLEEResult": ("graphatoms.geometry.itlee", "ITLEEResult"),
     "ITLIEEResult": ("graphatoms.geometry.itlee", "ITLIEEResult"),
     "MICKDTree": ("graphatoms.geometry.neighbors", "MICKDTree"),
     "PeriodicImageTree": (
@@ -117,6 +121,7 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
 __all__ = [
     "AdsorptionSite",
     "ITLEEReference",
+    "ITLEEResult",
     "ITLIEEResult",
     "MICKDTree",
     "PeriodicImageTree",
@@ -156,3 +161,20 @@ def __getattr__(name: str) -> Any:
 
 def __dir__() -> list[str]:
     return sorted(set(globals()) | set(__all__))
+
+
+class _GeometryModule(types.ModuleType):
+    """Prevent submodule ``bond_list`` from shadowing function ``bond_list``."""
+
+    def __setattr__(self, name: str, value: Any) -> None:
+        if (
+            name == "bond_list"
+            and isinstance(value, types.ModuleType)
+            and hasattr(value, "bond_list")
+        ):
+            super().__setattr__(name, value.bond_list)
+            return
+        super().__setattr__(name, value)
+
+
+sys.modules[__name__].__class__ = _GeometryModule

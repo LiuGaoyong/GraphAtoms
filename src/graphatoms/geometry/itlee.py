@@ -50,6 +50,7 @@ def _condensed_dist(points: np.ndarray) -> np.ndarray:
 
 __all__ = [
     "ITLEEReference",
+    "ITLEEResult",
     "ITLIEEResult",
     "delta_from_energy_error",
     "itlee_check_permutation",
@@ -60,7 +61,7 @@ __all__ = [
 
 
 @dataclass(frozen=True)
-class ITLIEEResult:
+class ITLEEResult:
     """Result of an ITLEE comparison.
 
     Attributes:
@@ -106,6 +107,10 @@ class ITLIEEResult:
         result = np.zeros((self.n, self.n), dtype=bool)
         result[np.arange(self.n), self.permutation] = True
         return result
+
+
+# Backward-compatible spelling kept alongside canonical ITLEEResult.
+ITLIEEResult = ITLEEResult
 
 
 def _as_positions(points: ArrayLike, name: str = "points") -> np.ndarray:
@@ -208,13 +213,13 @@ def _procrustes(
     allow_reflection: bool = False,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Fit ``ref ~= cur @ O.T + t`` and return ``(O, t, distances)``."""
+    if len(ref) == 0:
+        return np.eye(3), np.zeros(3), np.zeros(0, dtype=float)
+
     ref_centroid = ref.mean(axis=0)
     cur_centroid = cur.mean(axis=0)
     ref_c = ref - ref_centroid
     cur_c = cur - cur_centroid
-
-    if len(ref) == 0:
-        return np.eye(3), np.zeros(3), np.zeros(0, dtype=float)
 
     cross = cur_c.T @ ref_c
     u, _, vt = np.linalg.svd(cross)
@@ -375,37 +380,23 @@ def _procrustes_l2(
     cur: np.ndarray,
     allow_reflection: bool = False,
 ) -> float:
-    """Return the optimal Procrustes L2 residual without allocating arrays.
+    """Return the exact Procrustes L2 residual ``||ref_c - cur_c R^T||``.
 
-    Uses ``||ref_c - cur_c R^T||_F^2 = ||ref_c||_F^2 + ||cur_c||_F^2
-    - 2 (s0 + s1 + sigma * s2)`` where ``s`` are the singular values of
-    ``cur_c.T @ ref_c`` and ``sigma`` is -1 when a reflection correction is
-    applied.
+    Evaluates the direct Frobenius residual after fitting ``R`` via SVD rather
+    than ``||ref_c||^2 + ||cur_c||^2 - 2 sum(s)`` to avoid catastrophic
+    cancellation when ``ref`` and ``cur`` are nearly identical.
     """
-    ref_centroid = ref.mean(axis=0)
-    cur_centroid = cur.mean(axis=0)
-    ref_c = ref - ref_centroid
-    cur_c = cur - cur_centroid
     if len(ref) == 0:
         return 0.0
+    ref_c = ref - ref.mean(axis=0)
+    cur_c = cur - cur.mean(axis=0)
     cross = cur_c.T @ ref_c
-    u, s, vt = np.linalg.svd(cross)
-    sign = 1.0
-    if not allow_reflection:
+    u, _, vt = np.linalg.svd(cross)
+    rotation = vt.T @ u.T
+    if not allow_reflection and np.linalg.det(rotation) < 0:
+        vt[-1, :] *= -1.0
         rotation = vt.T @ u.T
-        if np.linalg.det(rotation) < 0:
-            sign = -1.0
-    sv_sum = (
-        float(np.sum(s[:-1]) + sign * s[-1])
-        if len(s) == 3
-        else float(np.sum(s))
-    )
-    l2_sq = (
-        float(np.sum(ref_c * ref_c))
-        + float(np.sum(cur_c * cur_c))
-        - 2.0 * sv_sum
-    )
-    return sqrt(max(l2_sq, 0.0))
+    return float(np.linalg.norm(ref_c - cur_c @ rotation.T))
 
 
 def _anchor_index(ref: np.ndarray, ref_colors: np.ndarray) -> int:
@@ -563,7 +554,6 @@ def _match_permutation(
             )
             cand = np.flatnonzero(mask).tolist()
             if not cand:
-                candidates.append([])
                 break
             candidates.append(cand)
         if len(candidates) != n:
@@ -662,8 +652,8 @@ class ITLEEReference:
         cur = _as_positions(cur_positions, "cur_positions")
         if self.n != len(cur):
             return None
-        if delta <= 0:
-            raise ValueError("delta must be positive.")
+        if not (np.isfinite(delta) and delta > 0):
+            raise ValueError("delta must be finite and positive.")
         cur_colors_arr = _as_colors(cur_colors, len(cur), "cur_colors")
         if not _same_color_multiset(self.colors, cur_colors_arr):
             return None
@@ -752,8 +742,8 @@ def itlee_check_permutation(
     cur = _as_positions(cur_positions, "cur_positions")
     if len(ref) != len(cur):
         return None
-    if delta <= 0:
-        raise ValueError("delta must be positive.")
+    if not (np.isfinite(delta) and delta > 0):
+        raise ValueError("delta must be finite and positive.")
     perm = np.asarray(permutation, dtype=int).reshape(-1)
     if len(perm) != len(ref):
         raise ValueError("permutation must have the same length as ref.")
@@ -892,8 +882,10 @@ def itlee_check_rows(
             f"cur_positions must have shape (m, {len(ref)}, 3), "
             f"got {cur.shape}."
         )
-    if delta <= 0:
-        raise ValueError("delta must be positive.")
+    if not np.all(np.isfinite(cur)):
+        raise ValueError("cur_positions contains NaN or infinite values.")
+    if not (np.isfinite(delta) and delta > 0):
+        raise ValueError("delta must be finite and positive.")
     m, k = cur.shape[:2]
     if m == 0:
         return np.zeros(0, dtype=bool), np.zeros(0)
@@ -908,7 +900,7 @@ def itlee_check_rows(
             (st, min(st + rmin_chunk, m)) for st in range(0, m, rmin_chunk)
         ]
         if workers != 1 and len(rmin_ranges) > 1:
-            from graphatoms.parallel import _thread_executor
+            from graphatoms._exec import _thread_executor
 
             n_workers = None if int(workers) <= 0 else int(workers)
             with _thread_executor(
@@ -941,7 +933,7 @@ def itlee_check_rows(
     if len(ranges) == 1:
         return _itlee_rows_batch(ref_c, cur, delta, allow_reflection)
     if workers != 1:
-        from graphatoms.parallel import _thread_executor
+        from graphatoms._exec import _thread_executor
 
         n_workers = None if int(workers) <= 0 else int(workers)
         with _thread_executor(nworkers=n_workers, thread_limit=1) as executor:
@@ -995,8 +987,8 @@ def itlee_equiv(
     cur = _as_positions(cur_positions, "cur_positions")
     if len(ref) != len(cur):
         return None
-    if delta <= 0:
-        raise ValueError("delta must be positive.")
+    if not (np.isfinite(delta) and delta > 0):
+        raise ValueError("delta must be finite and positive.")
 
     ref_colors_arr = _as_colors(ref_colors, len(ref), "ref_colors")
     cur_colors_arr = _as_colors(cur_colors, len(cur), "cur_colors")

@@ -14,6 +14,18 @@ if TYPE_CHECKING:
 
 __all__ = ["bond_list", "bond_pairs_raw"]
 
+_VORONOI_PYMATGEN_NNS = frozenset(
+    {
+        "VoronoiNN",
+        "IsayevNN",
+        "CrystalNN",
+        "MinimumVIRENN",
+        "BrunnerNNReal",
+        "BrunnerNNRelative",
+        "BrunnerNNReciprocal",
+    }
+)
+
 
 def _normalize_pair_overrides(
     pair_overrides: Mapping[tuple[int, int], float] | None,
@@ -109,6 +121,11 @@ def _bond_pairs_raw(
     cell_arr = np.asarray(cell, dtype=float)
     pbc_arr = np.asarray(pbc, dtype=bool).reshape(3)
     n = len(nums)
+    if n > 0 and (int(nums.min()) < 0 or int(nums.max()) >= len(COV_R)):
+        raise ValueError(
+            f"Atomic numbers must lie in [0, {len(COV_R) - 1}], "
+            f"got [{int(nums.min())}, {int(nums.max())}]."
+        )
     is_nonperiodic = int(np.sum(cell_arr.any(1) & pbc_arr)) == 0
     if n == 0 or (n == 1 and is_nonperiodic):
         empty_p = np.empty((0, 2), dtype=np.int32)
@@ -120,6 +137,11 @@ def _bond_pairs_raw(
     multiply_factor = (
         1.0 if cfg is None else float(cfg.get("multiply_factor", 1.0))  # type: ignore[arg-type]
     )
+    if not np.isfinite(plus_factor) or not np.isfinite(multiply_factor):
+        raise ValueError(
+            f"plus_factor ({plus_factor!r}) and multiply_factor "
+            f"({multiply_factor!r}) must be finite numbers."
+        )
     cfg_overrides = (
         None if cfg is None else cfg.get("pair_overrides")  # type: ignore[arg-type]
     )
@@ -130,8 +152,6 @@ def _bond_pairs_raw(
     max_d: float = 2 * max_cov * multiply_factor + plus_factor + 1e-6
     if overrides:
         max_d = max(max_d, max(overrides.values()) + 1e-6)
-    if not np.isfinite(max_d):
-        max_d = 2 * max_cov + 5
     max_d = max(max_d, 1e-3)
 
     from graphatoms.geometry.neighbors import mic_self_pairs_within
@@ -154,8 +174,6 @@ def _bond_pairs_raw(
                 workers=workers,
             )
         except ValueError:
-            # Rank-deficient periodic cell: fall back safely to ASE when
-            # possible; re-raise a clear ValueError if ASE cannot solve it.
             from ase.neighborlist import primitive_neighbor_list
 
             try:
@@ -212,6 +230,36 @@ def _bond_pairs_raw(
 bond_pairs_raw = _bond_pairs_raw
 
 
+def _prepare_pymatgen_periodic_atoms(
+    atoms: Atoms, *, force_3d_pbc: bool
+) -> Atoms:
+    """Complete missing non-periodic cell axes with generous vacuum."""
+    work = atoms.copy()
+    cell_arr = np.asarray(work.cell.array, dtype=float)
+    periodic = np.asarray(work.pbc, dtype=bool).reshape(3) & cell_arr.any(
+        axis=1
+    )
+    if work.cell.rank < 3:
+        from graphatoms.geometry._neighbors_builtin import (
+            _orthogonal_periodic_cell,
+        )
+
+        ortho = _orthogonal_periodic_cell(cell_arr, periodic)
+        pos = np.asarray(work.positions, dtype=float)
+        for axis in range(3):
+            if not periodic[axis]:
+                unit = ortho[axis] / max(
+                    float(np.linalg.norm(ortho[axis])), 1e-12
+                )
+                proj = pos @ unit if len(pos) else np.zeros(1)
+                span = float(proj.max() - proj.min()) if len(pos) else 0.0
+                ortho[axis] = unit * max(span + 20.0, 20.0)
+        work.set_cell(ortho, scale_atoms=False)
+    if force_3d_pbc:
+        work.pbc = True
+    return work
+
+
 def bond_list(
     atoms: Atoms,
     method: str | Literal["raw", "pymatgen"] = "raw",
@@ -224,8 +272,9 @@ def bond_list(
 
     Args:
         atoms: ASE Atoms object.
-        method: "raw" (covalent radii) or "pymatgen" (nearest neighbor strategy).
-        cfg: Hydra config for the method. For "raw": ``plus_factor`` (Å,
+        method: "raw" (covalent radii) or "pymatgen" (nearest-neighbor
+            strategy).
+        cfg: Hydra config for the method. For "raw": ``plus_factor`` (A,
             default 0.3) and ``multiply_factor`` (default 1.0); a pair is bonded
             when ``d < (r_i + r_j) * multiply_factor + plus_factor``. For
             "pymatgen": a ``_target_`` naming a ``NearNeighbors`` class.
@@ -234,11 +283,11 @@ def bond_list(
             (``1`` runs serially, ``<= 0`` uses all CPUs).
 
     Returns:
-        A ``(natoms, natoms)`` integer CSR matrix. Each bond is stored once
-        (``i <= j`` for the "raw" method; ``i < j`` unless a tiny periodic
-        cell produces a periodic self-image), so use ``m + m.T`` for a
-        symmetric view.
-    """  # noqa: E501
+        A ``(natoms, natoms)`` binary integer CSR matrix (every stored entry
+        is ``1``). Each bond is stored once (``i <= j``; ``i < j`` unless a
+        tiny periodic cell produces a periodic self-image), so use ``m + m.T``
+        for a symmetric view.
+    """
     if infer_order:
         raise NotImplementedError("infer_order is not implemented now.")
     from scipy import sparse as sp
@@ -264,7 +313,7 @@ def bond_list(
             shape=(n, n),
             dtype=int,
         )
-    elif method == "pymatgen":
+    if method == "pymatgen":
         # Lazy imports: pymatgen/hydra are heavy and not needed for "raw".
         from omegaconf import DictConfig
         from pymatgen.core.structure import Molecule, Structure
@@ -290,19 +339,7 @@ def bond_list(
         )
 
         nn = str(cfg.get("_target_", "")).split(".")[-1]
-        if (
-            is_nonperiodic
-            and nn
-            in (
-                "VoronoiNN",
-                "IsayevNN",
-                "CrystalNN",
-                "MinimumVIRENN",
-                "BrunnerNNReal",
-                "BrunnerNNRelative",
-                "BrunnerNNReciprocal",
-            )
-        ) or (
+        if (is_nonperiodic and nn in _VORONOI_PYMATGEN_NNS) or (
             not is_nonperiodic
             and nn
             in (
@@ -319,8 +356,15 @@ def bond_list(
                 "The pymatgen.core.local_env.CutOffDictNN is not supported."
             )
 
+        work_atoms = (
+            atoms
+            if is_nonperiodic
+            else _prepare_pymatgen_periodic_atoms(
+                atoms, force_3d_pbc=(nn in _VORONOI_PYMATGEN_NNS)
+            )
+        )
         obj: Molecule | Structure = AseAtomsAdaptor.get_structure(
-            atoms=atoms,  # type: ignore
+            atoms=work_atoms,  # type: ignore
             cls=(Molecule if is_nonperiodic else Structure),
         )
         Graph = MoleculeGraph if is_nonperiodic else StructureGraph
@@ -335,8 +379,13 @@ def bond_list(
         )
     if len(edges) == 0:
         return sp.csr_matrix((n, n), dtype=int)
-    lo = np.minimum(edges[:, 0], edges[:, 1])
-    hi = np.maximum(edges[:, 0], edges[:, 1])
+    lo = np.minimum(edges[:, 0], edges[:, 1]).astype(np.int64, copy=False)
+    hi = np.maximum(edges[:, 0], edges[:, 1]).astype(np.int64, copy=False)
+    # Deduplicate parallel MultiDiGraph periodic edges so entries stay binary 1.
+    key = lo * n + hi
+    _, first_idx = np.unique(key, return_index=True)
+    lo = lo[first_idx]
+    hi = hi[first_idx]
     return sp.csr_matrix(
         (np.ones(len(lo), dtype=int), (lo, hi)),
         shape=(n, n),

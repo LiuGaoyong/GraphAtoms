@@ -24,6 +24,8 @@ __all__ = ["Cluster"]
 class Cluster(SysGraph):
     """Cluster extracted from a system with fixed/moved atom tags."""
 
+    _allow_periodic_itlee: ClassVar[bool] = True
+
     # Fields holding one value per atom; `select2dct` slices exactly these.
     _PER_ATOM_FIELDS: ClassVar[frozenset[str]] = frozenset(
         {"numbers", "positions", "coordination"}
@@ -103,12 +105,21 @@ class Cluster(SysGraph):
         do_unwrap = bool(unwrap_to_core or as_isolated_cluster)
 
         if method == "hop":
-            moved = 2 if max_moved_threshold is None else max_moved_threshold
             env = 3 if env_threshold is None else env_threshold
+            moved = (
+                min(2, env)
+                if max_moved_threshold is None
+                else max_moved_threshold
+            )
             if int(moved) != moved or int(env) != env:
                 raise ValueError(
                     'For method="hop" the thresholds are hop counts and '
                     f"must be integers; got {moved!r} and {env!r}."
+                )
+            if moved < 0 or env < 0:
+                raise ValueError(
+                    "Hop thresholds must be >= 0; "
+                    f"got max_moved_threshold={moved!r}, env_threshold={env!r}."
                 )
             if env < moved:
                 raise ValueError(
@@ -122,13 +133,32 @@ class Cluster(SysGraph):
                 neighbor_ids=neighbor_ids,
             )
         elif method == "distance":
-            moved = 8.0 if max_moved_threshold is None else max_moved_threshold
-            env = 15.0 if env_threshold is None else env_threshold
+            env_f = float(15.0 if env_threshold is None else env_threshold)
+            moved_f = (
+                min(8.0, env_f)
+                if max_moved_threshold is None
+                else float(max_moved_threshold)
+            )
+            if not (np.isfinite(moved_f) and np.isfinite(env_f)):
+                raise ValueError(
+                    "Distance thresholds must be finite numbers; "
+                    f"got {moved_f!r} and {env_f!r}."
+                )
+            if moved_f < 0.0 or env_f < 0.0:
+                raise ValueError(
+                    "Distance thresholds must be >= 0; "
+                    f"got max_moved_threshold={moved_f!r}, "
+                    f"env_threshold={env_f!r}."
+                )
+            if env_f < moved_f:
+                raise ValueError(
+                    "env_threshold must be >= max_moved_threshold."
+                )
             cluster = cls.__select_by_distance(
                 system,
                 core,
-                env_distance=float(env),
-                max_moved_distance=float(moved),
+                env_distance=env_f,
+                max_moved_distance=moved_f,
                 workers=workers,
                 neighbor_ids=neighbor_ids,
                 spatial_index=tree,
@@ -137,7 +167,12 @@ class Cluster(SysGraph):
             raise ValueError(f"Unknown method: {method}")
 
         if do_unwrap and cluster.is_periodic:
-            unwrapped = _unwrap_periodic_cluster_positions(cluster)
+            unwrapped = np.array(
+                _unwrap_periodic_cluster_positions(cluster),
+                dtype=float,
+                copy=True,
+            )
+            unwrapped.setflags(write=False)
             update: dict[str, Any] = {"positions": unwrapped}
             if as_isolated_cluster:
                 update["cell"] = None
@@ -222,7 +257,7 @@ class Cluster(SysGraph):
 
         if workers == 1 or len(core_list) <= 1:
             return [_one(c) for c in core_list]
-        from graphatoms.parallel import _thread_executor
+        from graphatoms._exec import _thread_executor
 
         n_workers = None if int(workers) <= 0 else int(workers)
         with _thread_executor(nworkers=n_workers, thread_limit=1) as executor:

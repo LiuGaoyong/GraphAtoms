@@ -18,9 +18,6 @@ if TYPE_CHECKING:
     from igraph import Graph as IGraph
 
 __all__ = [
-    "_hash_canonical_form",
-    "_hash_text",
-    "_iter_edges",
     "canonical_key",
     "canonical_key_from_arrays",
     "canonical_key_nauty",
@@ -30,6 +27,7 @@ __all__ = [
 ]
 
 _ZERO_BLOCK = bytes(1 << 20)
+_EDGE_VERTEX_COLOR_OFFSET = 1_000_000_000
 
 
 def _iter_edges(pair: np.ndarray, step: int = 8192):
@@ -55,6 +53,10 @@ def _hash_canonical_form(edges: np.ndarray, n: int, colors: np.ndarray) -> str:
     if edges.size:
         lo = np.minimum(edges[:, 0], edges[:, 1])
         hi = np.maximum(edges[:, 0], edges[:, 1])
+        if np.any(lo == hi):
+            raise ValueError(
+                "Self-loop edges are not supported in canonical_key."
+            )
         idx = np.unique(lo * n - lo * (lo + 1) // 2 + (hi - lo - 1))
         pos, start = np.unique(idx >> 3, return_index=True)
         bit = np.left_shift(1, idx & 7).astype(np.uint8)
@@ -80,7 +82,7 @@ def _hash_canonical_form(edges: np.ndarray, n: int, colors: np.ndarray) -> str:
                 buf[rel] = val[b_start:b_end]
                 h.update(view[:length])
                 buf[rel] = 0
-    h.update(np.asarray(colors, dtype=int).tobytes())
+    h.update(np.asarray(colors, dtype="<i8").tobytes())
     return h.hexdigest()
 
 
@@ -128,13 +130,10 @@ def canonical_key_sparse(
         lo = np.minimum(canon_edges[:, 0], canon_edges[:, 1])
         hi = np.maximum(canon_edges[:, 0], canon_edges[:, 1])
         if n < (1 << 31):
-            packed = (lo << 32) | hi
-            packed.sort()
+            packed = np.unique((lo << 32) | hi)
             canon_edges = np.column_stack([packed >> 32, packed & 0xFFFFFFFF])
         else:
-            canon_edges = np.column_stack([lo, hi])
-            order = np.lexsort((canon_edges[:, 1], canon_edges[:, 0]))
-            canon_edges = canon_edges[order]
+            canon_edges = np.unique(np.column_stack([lo, hi]), axis=0)
     else:
         canon_edges = np.empty((0, 2), dtype=np.int64)
     h = hashlib.blake2b(digest_size=16, person=b"GraphAtoms-v2")
@@ -172,6 +171,75 @@ def canonical_key_nauty(
     pos = np.empty(n, dtype=np.int64)
     pos[lab] = np.arange(n)
     return _hash_canonical_form(pos[p], n, c[lab])
+
+
+def _canonical_edge_weighted_key(
+    n: int,
+    edges: np.ndarray,
+    colors: np.ndarray,
+    distances: np.ndarray,
+    distance_digits: int,
+    method: Literal["bliss", "bliss_sparse", "nauty"],
+) -> str:
+    """Exact edge-weighted canonical key via bond-midpoint vertex subdivision.
+
+    Subdivides each undirected bond ``(u, v)`` into two edges ``(u, e_k)`` and
+    ``(e_k, v)`` through a virtual vertex ``e_k`` coloured by its quantized
+    bond length. Unlike 1-hop distance star multisets, this is a complete
+    isomorphism invariant for edge-weighted graphs (even regular rings/slabs).
+    """
+    if not isinstance(distance_digits, int) or isinstance(
+        distance_digits, bool
+    ):
+        raise ValueError("`distance_digits` must be an integer.")
+    if distance_digits < 0:
+        raise ValueError(
+            f"`distance_digits` must be non-negative, got {distance_digits}."
+        )
+    m = len(edges)
+    if m == 0:
+        if method == "nauty":
+            return canonical_key_nauty(n, edges, colors)
+        from igraph import Graph as IGraph
+
+        g = IGraph(n=n, edges=[], directed=False)
+        return (
+            canonical_key(g, colors, edges=edges)
+            if method == "bliss"
+            else canonical_key_sparse(g, colors, edges=edges)
+        )
+    q = np.round(
+        np.asarray(distances, dtype=np.float64).ravel(), distance_digits
+    )
+    if len(q) != m:
+        raise ValueError(
+            f"distances length ({len(q)}) does not match edges ({m})."
+        )
+    q = np.where(q == 0.0, 0.0, q)
+    # Encode quantized bond length deterministically as an integer color
+    # offset above any atom colour.
+    scale = 10**distance_digits
+    q_int = np.rint(q * scale).astype(np.int64)
+    edge_colors = _EDGE_VERTEX_COLOR_OFFSET + q_int
+    all_colors = np.concatenate(
+        [np.asarray(colors, dtype=np.int64), edge_colors]
+    )
+    e_ids = np.arange(n, n + m, dtype=np.int64)
+    sub_edges = np.vstack(
+        [
+            np.column_stack([edges[:, 0].astype(np.int64), e_ids]),
+            np.column_stack([edges[:, 1].astype(np.int64), e_ids]),
+        ]
+    )
+    total_n = n + m
+    if method == "nauty":
+        return canonical_key_nauty(total_n, sub_edges, all_colors)
+    from igraph import Graph as IGraph
+
+    g = IGraph(n=total_n, edges=_iter_edges(sub_edges), directed=False)
+    if method == "bliss_sparse":
+        return canonical_key_sparse(g, all_colors, edges=sub_edges)
+    return canonical_key(g, all_colors, edges=sub_edges)
 
 
 def wl_hashes_from_arrays(
@@ -216,8 +284,15 @@ def wl_hashes_from_arrays(
             )
         labels = [str(c) for c in col_list]
 
-    if hash_depth <= 0 or edges.size == 0:
-        return [_hash_text(s) for s in labels]
+    depth = int(hash_depth)
+    if depth <= 0:
+        return labels
+    if edges.size == 0:
+        # Match BondGraph._weisfeiler_lehman_labels exact iteration count even
+        # when the graph has zero edges.
+        for _ in range(depth):
+            labels = [_hash_text(s) for s in labels]
+        return labels
 
     adj: list[list[int]] = [[] for _ in range(n)]
     for u, v in edges.tolist():
@@ -225,7 +300,7 @@ def wl_hashes_from_arrays(
             adj[u].append(v)
             adj[v].append(u)
 
-    for _ in range(int(hash_depth)):
+    for _ in range(depth):
         labels = [
             _hash_text(labels[u] + "".join(sorted(labels[v] for v in adj[u])))
             for u in range(n)
@@ -263,6 +338,8 @@ def distance_signature_from_arrays(
     quantized = np.round(
         np.asarray(distance, dtype=np.float64).ravel(), distance_digits
     )
+    # Canonicalize -0.0 -> +0.0 so signed zero never splits identical keys.
+    quantized = np.where(quantized == 0.0, 0.0, quantized)
     uniq_cols = sorted(set(colour_list))
     scale = 10**distance_digits
     q_min = float(quantized.min())
@@ -374,12 +451,30 @@ def canonical_key_from_arrays(
     ] = "bliss",
     distances: np.ndarray | None = None,
     distance_digits: int | None = None,
+    distance_mode: Literal["star", "edge"] = "star",
 ) -> str:
     """Compute a canonical graph key directly from NumPy arrays.
 
     Produces a digest byte-identical to :meth:`SysGraph.get_canonical_key`
     without constructing a Pydantic model.
+
+    Args:
+        numbers: ``(n,)`` atomic numbers.
+        pair: Optional ``(E, 2)`` undirected bond pairs.
+        coordination: Optional ``(n,)`` coordination numbers (defaults to graph
+            degree).
+        method: ``"bliss"``, ``"bliss_sparse"``, ``"nauty"``, or
+            ``"weisfeiler_lehman"``.
+        distances: Optional ``(E,)`` bond lengths aligned with ``pair``.
+        distance_digits: Optional decimal rounding places for bond lengths.
+        distance_mode: ``"star"`` (default, v4.1-compatible 1-hop distance
+            star signature) or ``"edge"`` (exact edge-weighted canonical key
+            via virtual bond-midpoint subdivision).
     """
+    if distance_mode not in ("star", "edge"):
+        raise ValueError(
+            f"distance_mode must be 'star' or 'edge', got {distance_mode!r}."
+        )
     nums = np.asarray(numbers, dtype=np.int64).ravel()
     n = len(nums)
     edges = (
@@ -387,6 +482,29 @@ def canonical_key_from_arrays(
         if pair is None or np.asarray(pair).size == 0
         else np.asarray(pair, dtype=np.int32).reshape(-1, 2)
     )
+    dist_arr = (
+        None
+        if distances is None
+        else np.asarray(distances, dtype=np.float64).ravel()
+    )
+    if edges.size:
+        if int(edges.min()) < 0 or int(edges.max()) >= n:
+            raise ValueError(f"pair has indices outside [0, {n}).")
+        if np.any(edges[:, 0] == edges[:, 1]):
+            raise ValueError("Self-loop bonds are not allowed in pair.")
+        lo = np.minimum(edges[:, 0], edges[:, 1]).astype(np.int64)
+        hi = np.maximum(edges[:, 0], edges[:, 1]).astype(np.int64)
+        packed = (lo << 32) | hi
+        _, first = np.unique(packed, return_index=True)
+        if len(first) != len(edges) or not np.array_equal(
+            first, np.arange(len(edges))
+        ):
+            edges = np.column_stack(
+                [lo[first].astype(np.int32), hi[first].astype(np.int32)]
+            )
+            if dist_arr is not None:
+                dist_arr = dist_arr[first]
+
     if coordination is None:
         cn = (
             np.bincount(edges.ravel(), minlength=n).astype(np.int64)
@@ -405,8 +523,25 @@ def canonical_key_from_arrays(
                 "distance_digits with method='weisfeiler_lehman' requires "
                 "SysGraph.get_canonical_key."
             )
-        labels = wl_hashes_from_arrays(nums, edges, hash_depth=3)
+        init_colors = [
+            f"{z}-{c}-" for z, c in zip(nums.tolist(), cn.tolist(), strict=True)
+        ]
+        labels = wl_hashes_from_arrays(
+            nums, edges, hash_depth=3, atomcolor=init_colors
+        )
         return _hash_text(",".join(sorted(labels)))
+
+    if method not in ("bliss", "bliss_sparse", "nauty"):
+        raise ValueError(f"Unknown method for canonical key: {method!r}")
+
+    if distance_digits is not None and distance_mode == "edge":
+        if dist_arr is None:
+            raise ValueError(
+                "`distances` is required when `distance_digits` set."
+            )
+        return _canonical_edge_weighted_key(
+            n, edges, colors, dist_arr, distance_digits, method
+        )
 
     if method in ("bliss", "bliss_sparse"):
         from igraph import Graph as IGraph
@@ -417,16 +552,14 @@ def canonical_key_from_arrays(
             if method == "bliss"
             else canonical_key_sparse(g, colors, edges=edges)
         )
-    elif method == "nauty":
-        base = canonical_key_nauty(n, edges, colors)
     else:
-        raise ValueError(f"Unknown method for canonical key: {method!r}")
+        base = canonical_key_nauty(n, edges, colors)
 
     if distance_digits is None:
         return base
-    if distances is None:
+    if dist_arr is None:
         raise ValueError("`distances` is required when `distance_digits` set.")
     sig = distance_signature_from_arrays(
-        nums, cn, edges, distances, distance_digits=distance_digits
+        nums, cn, edges, dist_arr, distance_digits=distance_digits
     )
     return _hash_text(base + sig)

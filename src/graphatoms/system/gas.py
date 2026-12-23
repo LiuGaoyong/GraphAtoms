@@ -2,6 +2,7 @@ import threading
 import warnings
 from collections.abc import Mapping, Sequence
 from functools import cached_property
+from types import MappingProxyType
 from typing import TYPE_CHECKING, Annotated, Any, Literal, Self, override
 
 import numpy as np
@@ -27,18 +28,24 @@ if TYPE_CHECKING:
 
 
 _WARNINGS_LOCK = threading.Lock()
+_DEFAULT_PARSE_BONDS: Mapping[str, Any] = MappingProxyType({"method": "raw"})
+# Relative singular-value threshold for linear molecules (s[1] / max(s[0], 1)).
+# Absorbs typical DFT bending noise (~0.005 A on CO2) while remaining well
+# below any genuinely bent molecule (H2O ~ 0.41, NO2 ~ 0.24, SO2 ~ 0.26).
+_LINEAR_SVD_TOL = 0.03
+
+__all__ = ["Gas"]
 
 
 class Gas(System):
-    """Gas molecule with thermochemistry support.
-
-    Such as enthalpy, entropy, free energy.
+    """Gas molecule with ideal-gas thermochemistry support.
 
     Attributes:
-        symmetry_number: Override for the rotational symmetry number. None
+        symmetry_number: Override for the rotational symmetry number. ``None``
             (default) detects it from the point group.
-        spin: Override for the total electronic spin S. None (default) uses
-            1.0 for O2 and 0.0 otherwise.
+        spin: Override for the total electronic spin ``S``. ``None`` (default)
+            uses ``1.0`` for O2, ``0.5`` for odd-electron neutral radicals,
+            and ``0.0`` for even-electron closed-shell species.
     """
 
     symmetry_number: PositiveInt | None = None
@@ -54,6 +61,7 @@ class Gas(System):
             raise ValueError("A Gas cannot have `is_outer` atoms.")
         if self.is_adsorbate is None:
             arr = np.ones_like(self.numbers, dtype=bool)
+            arr.setflags(write=False)
             object.__setattr__(self, "is_adsorbate", arr)
         return self
 
@@ -64,16 +72,19 @@ class Gas(System):
 
         if self.natoms == 0:
             return ""
-        elif self.nbonds == 0:
+        if self.nbonds == 0:
             smi = ".".join(f"[{s}]" for s in self.symbols)
-            return rdtool.Chem.CanonSmiles(smi)
-        else:
-            return rdtool.get_smiles(
-                numbers=self.numbers,
-                source=self.source,
-                target=self.target,
-                canonical=True,
-            )
+            try:
+                return str(rdtool.Chem.CanonSmiles(smi))
+            except Exception:  # noqa: BLE001 - bare metal atoms
+                return smi
+        return rdtool.get_smiles(
+            numbers=self.numbers,
+            source=self.source,
+            target=self.target,
+            geometry=self.positions,
+            canonical=True,
+        )
 
     @override
     @classmethod
@@ -83,9 +94,9 @@ class Gas(System):
         *,
         sticking: Annotated[float, Field(ge=0, le=1, strict=True)]
         | None = None,
-        parse_bonds: Mapping[str, Any] | None = {"method": "raw"},
+        parse_bonds: Mapping[str, Any] | None = _DEFAULT_PARSE_BONDS,
         parse_atoms_is_outer_or_not: bool = False,
-        **kwargs,
+        **kwargs: Any,
     ) -> Self:
         if sticking is None:
             raw_stick = atoms.info.get("sticking")
@@ -94,7 +105,7 @@ class Gas(System):
             stick_val = sticking
         return super().from_ase(
             atoms=atoms,
-            parse_bonds=parse_bonds,
+            parse_bonds=None if parse_bonds is None else dict(parse_bonds),
             parse_atoms_is_outer_or_not=parse_atoms_is_outer_or_not,
             **(kwargs | dict(sticking=stick_val)),
         )
@@ -105,9 +116,9 @@ class Gas(System):
         name: str,
         *,
         sticking: Annotated[float, Field(ge=0, le=1, strict=True)] = 1.0,
-        parse_bonds: Mapping[str, Any] | None = {"method": "raw"},
+        parse_bonds: Mapping[str, Any] | None = _DEFAULT_PARSE_BONDS,
         parse_atoms_is_outer_or_not: bool = False,
-        **kwargs,
+        **kwargs: Any,
     ) -> Self:
         from ase.build import molecule
 
@@ -125,9 +136,9 @@ class Gas(System):
         name_or_smiles: str,
         *,
         sticking: Annotated[float, Field(ge=0, le=1, strict=True)] = 1.0,
-        parse_bonds: Mapping[str, Any] | None = {"method": "raw"},
+        parse_bonds: Mapping[str, Any] | None = _DEFAULT_PARSE_BONDS,
         parse_atoms_is_outer_or_not: bool = False,
-        **kwargs,
+        **kwargs: Any,
     ) -> Self:
         kwargs["sticking"] = sticking
         kwargs["parse_bonds"] = parse_bonds
@@ -143,9 +154,9 @@ class Gas(System):
         smiles: str,
         *,
         sticking: Annotated[float, Field(ge=0, le=1, strict=True)] = 1.0,
-        parse_bonds: Mapping[str, Any] | None = {"method": "raw"},
+        parse_bonds: Mapping[str, Any] | None = _DEFAULT_PARSE_BONDS,
         parse_atoms_is_outer_or_not: bool = False,
-        **kwargs,
+        **kwargs: Any,
     ) -> Self:
         from graphatoms.utils import rdutils as rdtool
 
@@ -161,13 +172,16 @@ class Gas(System):
 
     @cached_property
     def geometry_type(self) -> "IDEAL_GAS_GEOMETRY_OPTIONS":
-        """Return "monatomic", "linear" or "nonlinear", independent of order."""
+        """Return ``"monatomic"``, ``"linear"`` or ``"nonlinear"``."""
+        if self.natoms == 0:
+            raise ValueError("Cannot determine geometry_type of an empty Gas.")
         if self.natoms == 1:
             return "monatomic"
+        if self.natoms == 2:
+            return "linear"
         centered = self.positions - self.positions.mean(axis=0)
         s = np.linalg.svd(centered, compute_uv=False)
-        # All atoms lie on one line iff the point cloud has rank 1.
-        if s.size < 2 or s[1] <= 1e-3 * max(float(s[0]), 1.0):
+        if s.size < 2 or s[1] <= _LINEAR_SVD_TOL * max(float(s[0]), 1.0):
             return "linear"
         return "nonlinear"
 
@@ -175,20 +189,7 @@ class Gas(System):
         self,
         mode: Literal["auto", "com"] | Sequence[int] = "auto",
     ) -> list[tuple[int, ...]]:
-        """Return symmetry-reduced adsorption anchor candidates for this gas.
-
-        Each candidate is a tuple of atom indices:
-        * ``()`` — centre-of-mass / molecular-plane orientation (side-on for
-          linear molecules, flat/face-on for planar molecules like CO2, C2H4
-          or benzene);
-        * ``(i,)`` — monodentate placement anchored at atom ``i``;
-        * ``(i, j)`` — bidentate placement anchored across bonded atoms
-          ``(i, j)``.
-
-        Args:
-            mode: ``"auto"`` (default), ``"com"``, or an explicit sequence of
-                atom indices.
-        """
+        """Return symmetry-reduced adsorption anchor candidates for this gas."""
         n = self.natoms
         if n == 0:
             return []
@@ -213,36 +214,32 @@ class Gas(System):
 
         centered = self.positions - self.positions.mean(axis=0)
         s = np.linalg.svd(centered, compute_uv=False)
-        is_linear = s.size < 2 or s[1] <= 1e-3 * max(float(s[0]), 1.0)
+        is_linear = s.size < 2 or s[1] <= _LINEAR_SVD_TOL * max(
+            float(s[0]), 1.0
+        )
         is_planar = (
             n >= 3
             and not is_linear
             and (s.size < 3 or s[2] <= 0.05 * max(float(s[0]), 1.0))
         )
 
-        # Deduplicate atoms by WL environment class.
         atom_hashes = self.hashes
         seen_single: set[str] = set()
         singles: list[tuple[int, ...]] = []
         has_heavy = bool(np.any(self.numbers > 1))
         for i in range(n):
             if has_heavy and int(self.numbers[i]) == 1 and n > 2:
-                # For polyatomic molecules with heavy atoms, include at most
-                # one representative per heavy class first; H classes follow.
                 continue
             h = atom_hashes[i]
             if h not in seen_single:
                 seen_single.add(h)
                 singles.append((i,))
-        # Also include unique H anchors when no heavy atoms or small molecules
-        # (e.g. H2O, NH3, CH4) where H-down orientation can be relevant.
         for i in range(n):
             h = atom_hashes[i]
             if h not in seen_single:
                 seen_single.add(h)
                 singles.append((i,))
 
-        # Unique bonded bidentate heavy-atom pairs (or all pairs if all-H).
         bidentate: list[tuple[int, ...]] = []
         if self.pair is not None and self.P.size:
             seen_pair: set[tuple[str, str]] = set()
@@ -271,12 +268,7 @@ class Gas(System):
 
     @cached_property
     def rotational_symmetry_number(self) -> int:
-        """Rotational symmetry number sigma, from the molecular point group.
-
-        Uses ``symmetry_number`` when it is set. Otherwise the point group is
-        detected by pymatgen (tolerance 0.3 Angstrom), e.g. H2O 2, NH3 3,
-        CH4 12, C2H6 6, C6H6 12.
-        """
+        """Rotational symmetry number sigma, from the molecular point group."""
         if self.symmetry_number is not None:
             return int(self.symmetry_number)
         if self.natoms < 2:
@@ -291,28 +283,57 @@ class Gas(System):
 
     @cached_property
     def total_spin(self) -> float:
-        """Total electronic spin S used by the ideal-gas model.
+        """Total electronic spin ``S`` used by the ideal-gas model.
 
-        Uses ``spin`` when it is set. Otherwise the default is 1.0 for O2
-        (triplet ground state) and 0.0 for everything else, which is wrong
-        for radicals; set ``spin`` explicitly for them (0.5 for a doublet).
+        Uses ``spin`` when explicitly provided. Otherwise defaults to ``1.0``
+        for O2 (triplet ground state), ``0.5`` for odd-electron neutral
+        radicals (e.g. H, OH, NO, CH3), and ``0.0`` for even-electron species.
         """
         if self.spin is not None:
             return float(self.spin)
         if self.natoms == 2 and np.all(self.numbers == 8):
             return 1.0
+        if int(np.sum(self.numbers)) % 2 == 1:
+            return 0.5
         return 0.0
 
+    def _expected_vib_modes(self) -> int:
+        geom = self.geometry_type
+        if geom == "monatomic":
+            return 0
+        if geom == "linear":
+            return max(0, 3 * self.natoms - 5)
+        return max(0, 3 * self.natoms - 6)
+
+    def _clamped_gas_vib_energies(self, fqmin: float) -> np.ndarray:
+        """Select real vibrational modes and apply Truhlar ``fqmin`` floor.
+
+        Rather than deleting low-frequency modes (< ``fqmin``) before passing
+        them to ``IdealGasThermo`` (which crashes when real torsions lie below
+        ``fqmin`` or for gas-phase TS), selects the ``n_vib`` highest positive
+        modes (or all positive modes for a TS with ``n_vib - 1`` real modes)
+        and clamps any mode below ``fqmin`` up to ``fqmin``.
+        """
+        n_vib = self._expected_vib_modes()
+        if n_vib == 0:
+            return np.empty(0, dtype=float)
+        if self.frequencies is None:
+            raise ValueError(
+                "Ideal-gas thermochemistry for polyatomic molecules requires "
+                "`frequencies` (cm^-1)."
+            )
+        freqs = np.asarray(self.frequencies, dtype=float).ravel()
+        pos_freqs = np.sort(freqs[freqs > 0.0])
+        selected = pos_freqs[-n_vib:] if pos_freqs.size >= n_vib else pos_freqs
+        floor = abs(float(fqmin))
+        clamped = np.maximum(selected, floor)
+        return clamped * invcm
+
     @validate_call
-    def _get_thermo(self, fqmin: PositiveFloat = 50.0) -> Any:
+    def _get_thermo(self, fqmin: PositiveFloat = 10.0) -> Any:
         from ase.thermochemistry import IdealGasThermo
 
-        if self.frequencies is None:
-            evib = np.array([])
-        else:
-            cond = self.frequencies >= abs(float(fqmin))
-            freqs = self.frequencies[cond]
-            evib = freqs * invcm
+        evib = self._clamped_gas_vib_energies(float(fqmin))
         return IdealGasThermo(
             atoms=Atoms(self.numbers, self.positions),
             vib_energies=evib,  # type: ignore
@@ -322,6 +343,44 @@ class Gas(System):
             ignore_imag_modes=True,
             natoms=self.natoms,
             spin=self.total_spin,
+            vib_selection="all",
+        )
+
+    @validate_call
+    @override
+    def get_vibrational_energy_contribution(
+        self,
+        *,
+        fqmin: PositiveFloat = 10.0,
+        temp: NonNegativeFloat = 300,
+    ) -> float:
+        """Calculate the vibrational internal energy change ``0 -> T`` (eV)."""
+        evib = self._clamped_gas_vib_energies(float(fqmin))
+        if evib.size == 0 or float(temp) == 0.0:
+            return 0.0
+        thermo: IdealGasThermo = self._get_thermo(fqmin=fqmin)  # type: ignore
+        return float(
+            thermo.get_vib_energy_contribution(temperature=float(temp))
+        )
+
+    @validate_call
+    @override
+    def get_vibrational_entropy_contribution(
+        self,
+        *,
+        fqmin: PositiveFloat = 10.0,
+        temp: NonNegativeFloat = 300,
+    ) -> float:
+        """Calculate the vibrational entropy contribution (eV/K)."""
+        evib = self._clamped_gas_vib_energies(float(fqmin))
+        if evib.size == 0 or float(temp) == 0.0:
+            return 0.0
+        thermo: IdealGasThermo = self._get_thermo(fqmin=fqmin)  # type: ignore
+        return float(
+            thermo.get_vib_entropy_contribution(
+                temperature=float(temp),
+                return_list=False,
+            )  # type: ignore
         )
 
     @pydantic.validate_call
@@ -332,19 +391,22 @@ class Gas(System):
         fqmin: PositiveFloat = 10.0,
         temp: NonNegativeFloat = 300,
     ) -> float:
-        """Calculates the enthalpy in in the ideal gas approximation.
+        """Calculate the enthalpy in the ideal gas approximation (eV).
 
         Args:
-            fqmin (PositiveFloat, optional):
-                a frequency threshold in cm^-1. Defaults to 10.0.
-            temp (NonNegativeFloat, optional):
-                a temperature given in Kelvin. Defaults to 300.
+            fqmin: Low-frequency Truhlar floor in cm^-1. Defaults to 10.0.
+            temp: Temperature in Kelvin. Defaults to 300.
 
         Returns:
-            float: the enthalpy in eV.
+            Ideal-gas enthalpy in eV.
         """
+        if float(temp) == 0.0:
+            evib = self._clamped_gas_vib_energies(float(fqmin))
+            return float(self.E + 0.5 * float(np.sum(evib)))
         thermo: IdealGasThermo = self._get_thermo(fqmin=fqmin)  # type: ignore
-        return thermo.get_enthalpy(temperature=temp, verbose=False)
+        return float(
+            thermo.get_enthalpy(temperature=float(temp), verbose=False)
+        )
 
     @pydantic.validate_call
     @override
@@ -352,27 +414,27 @@ class Gas(System):
         self,
         *,
         fqmin: PositiveFloat = 10.0,
-        temp: NonNegativeFloat = 300.0,
-        pressure: NonNegativeFloat = 101325.0,
+        temp: PositiveFloat = 300.0,
+        pressure: PositiveFloat = 101325.0,
     ) -> float:
-        """Calculates the entropy in in the ideal gas approximation.
+        """Calculate the entropy in the ideal gas approximation (eV/K).
 
         Args:
-            fqmin (PositiveFloat, optional):
-                a frequency threshold in cm^-1. Defaults to 10.0.
-            temp (NonNegativeFloat, optional):
-                a temperature given in Kelvin. Defaults to 300.
-            pressure (pydantic.NonNegativeFloat, optional):
-                a pressure given in Pa. Defaults to 101325.
+            fqmin: Low-frequency Truhlar floor in cm^-1. Defaults to 10.0.
+            temp: Temperature in Kelvin (strictly positive). Defaults to 300.0.
+            pressure: Pressure in Pa (strictly positive; defaults to 101325 Pa
+                = 1 atm; pass ``100000.0`` for IUPAC 1 bar standard state).
 
         Returns:
-            float: the entropy in eV/K.
+            Ideal-gas entropy in eV/K.
         """
         thermo: IdealGasThermo = self._get_thermo(fqmin=fqmin)  # type: ignore
-        return thermo.get_entropy(
-            temperature=float(temp),
-            pressure=pressure,
-            verbose=False,
+        return float(
+            thermo.get_entropy(
+                temperature=float(temp),
+                pressure=float(pressure),
+                verbose=False,
+            )
         )
 
     @pydantic.validate_call
@@ -381,45 +443,31 @@ class Gas(System):
         self,
         *,
         fqmin: PositiveFloat = 10.0,
-        temp: NonNegativeFloat = 300.0,
-        pressure: NonNegativeFloat = 101325.0,
+        temp: PositiveFloat = 300.0,
+        pressure: PositiveFloat = 101325.0,
     ) -> float:
-        """Calculates the free energy in in the ideal gas approximation.
+        """Calculate the Gibbs free energy in the ideal gas approximation (eV).
 
         Args:
-            fqmin (PositiveFloat, optional):
-                a frequency threshold in cm^-1. Defaults to 10.0.
-            temp (NonNegativeFloat, optional):
-                a temperature given in Kelvin. Defaults to 300.
-            pressure (pydantic.NonNegativeFloat, optional):
-                a pressure given in Pa. Defaults to 101325.
+            fqmin: Low-frequency Truhlar floor in cm^-1. Defaults to 10.0.
+            temp: Temperature in Kelvin (strictly positive). Defaults to 300.0.
+            pressure: Pressure in Pa (strictly positive; defaults to 101325 Pa
+                = 1 atm; pass ``100000.0`` for IUPAC 1 bar standard state).
 
         Returns:
-            float: the free energy in eV.
+            Ideal-gas Gibbs free energy in eV.
         """
         thermo: IdealGasThermo = self._get_thermo(fqmin=fqmin)  # type: ignore
-        return thermo.get_gibbs_energy(
-            temperature=float(temp),
-            pressure=pressure,
-            verbose=False,
+        return float(
+            thermo.get_gibbs_energy(
+                temperature=float(temp),
+                pressure=float(pressure),
+                verbose=False,
+            )
         )
 
     @override
-    def get_key_for_metadata(self, *args, **kwargs) -> str:
-        """The `use_positions_uuid` will be set to `False`."""
-        return super().get_key_for_metadata(use_positions_uuid=False)
-
-
-if __name__ == "__main__":
-    from ase.build import molecule
-
-    atoms = molecule("O2")
-
-    sys = Gas.from_ase(atoms)
-    print(sys.smiles)
-    sys = Gas(
-        numbers=np.array([8, 8]),
-        positions=np.array([[0, 0, 0], [1, 0, 0]]),
-        sticking=1.0,
-    )
-    print(sys.smiles)
+    def get_key_for_metadata(self, *args: Any, **kwargs: Any) -> str:
+        """Return metadata key with ``use_positions_uuid`` forced to False."""
+        kwargs.pop("use_positions_uuid", None)
+        return super().get_key_for_metadata(use_positions_uuid=False, **kwargs)

@@ -25,7 +25,7 @@ def get_namespace(
         for x in xs:
             if x is None:
                 continue
-            if isinstance(x, np.ndarray):
+            if type(x) is np.ndarray:
                 has_ndarray = True
             elif not isinstance(x, _NUMPY_SCALAR_OR_NONE):
                 all_numpy_or_scalar = False

@@ -50,7 +50,7 @@
 ::: graphatoms.geometry.itlee
     options:
       members:
-        - ITLIEEResult
+        - ITLEEResult
         - ITLEEReference
         - max_safe_delta
         - delta_from_energy_error
@@ -88,6 +88,7 @@
 ::: graphatoms.geometry.sample
     options:
       members:
+        - antipodal_fibonacci_lattice
         - fibonacci_lattice
         - inverse_3d_sphere_surface_sampling
 

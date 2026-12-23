@@ -32,6 +32,12 @@ WL orbit rank + optional virtual H-bond vertices):
 - **Methods**: `method="bliss"` (exact canonical BLISS digest, ~0.56 ms/frame),
   `method="wl"` (zero `igraph` construction, ~0.52 ms/frame), or
   `method="nauty"`.
+- **Clean-substrate topology context**: `substrate_topology="none"` (default)
+  omits substrate–substrate edges; `"binding"` adds static clean-substrate
+  edges among binding atoms (distinguishing adjacent vs. separated
+  co-adsorbates); `"shell"` adds the 1-hop clean-substrate shell around
+  binding atoms (topologically separating fcc vs. hcp hollow sites while
+  staying immune to substrate relaxation jitter).
 - **Hydrogen-bond discrimination**: `include_hbonds=True` inserts virtual
   `H...X` ($X \in \{\mathrm{N}, \mathrm{O}, \mathrm{F}\}$) vertices with
   optional `hbond_min_angle` ($D\text{–}H\cdots A$ angle filter).

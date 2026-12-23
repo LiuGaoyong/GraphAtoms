@@ -1,12 +1,14 @@
 # ruff: noqa: E501
 import json
 from collections.abc import Mapping, Sequence
-from typing import Any, Self
+from typing import Any, ClassVar, Self
 
 import numpy as np
 import pydantic
 
 from graphatoms.utils import bytestool as bytesutils
+
+__all__ = ["PydanticConvertFactoryMixin", "PydanticIoFactoryMixin"]
 
 
 class PydanticConvertFactoryMixin(pydantic.BaseModel):
@@ -14,6 +16,10 @@ class PydanticConvertFactoryMixin(pydantic.BaseModel):
 
     Supports: dict, str, bytes (with optional compression), json, yaml, toml, npz, pickle.
     """
+
+    _PYARROW_STRINGIFY_LIST_FIELDS: ClassVar[frozenset[str]] = frozenset(
+        {"hashes"}
+    )
 
     def to_dict(
         self,
@@ -25,7 +31,7 @@ class PydanticConvertFactoryMixin(pydantic.BaseModel):
         numpy_ndarray_compatible: bool = True,
         numpy_convert_to_list: bool = False,
         pyarrow_compatible: bool = False,
-        **kwargs,
+        **kwargs: Any,
     ) -> dict[str, Any]:
         """Convert model to dictionary."""
         kwargs.update(
@@ -56,19 +62,22 @@ class PydanticConvertFactoryMixin(pydantic.BaseModel):
                         result[k] = v.tolist()
         else:
             jsonstr: str = self.to_str(**kwargs)
-            result: dict[str, Any] = json.loads(jsonstr)
+            result = json.loads(jsonstr)
             if not isinstance(result, dict):
                 raise TypeError("Only dict is supported.")
             for k, v in result.items():
-                if isinstance(v, str | float | int | bool):
+                if v is None or isinstance(v, str | float | int | bool):
                     pass
                 elif isinstance(v, list | tuple):
-                    if k != "hashes":
-                        raise TypeError(f"Only hashes is supported, got {k}.")
-                    result[k] = str(v)
+                    if k in self._PYARROW_STRINGIFY_LIST_FIELDS:
+                        result[k] = str(v)
+                    else:
+                        raise TypeError(
+                            f"Unsupported list field {k!r} for pyarrow_compatible=True."
+                        )
                 else:
                     raise ValueError(
-                        f"But got unsupported type: `{type(v)}` for {k}."
+                        f"Unsupported type `{type(v)}` for field {k!r}."
                     )
 
         return result
@@ -82,7 +91,7 @@ class PydanticConvertFactoryMixin(pydantic.BaseModel):
         exclude_unset: bool = False,
         exclude_defaults: bool = False,
         exclude_computed_fields: bool = True,
-        **kwargs,
+        **kwargs: Any,
     ) -> str:
         """Convert model to JSON string."""
         kwargs.update(
@@ -108,7 +117,7 @@ class PydanticConvertFactoryMixin(pydantic.BaseModel):
         exclude_unset: bool = False,
         exclude_defaults: bool = False,
         exclude_computed_fields: bool = True,
-        **kwargs,
+        **kwargs: Any,
     ) -> bytes:
         kwargs.update(
             dict(
@@ -125,13 +134,12 @@ class PydanticConvertFactoryMixin(pydantic.BaseModel):
         obj: str = self.to_str(**kwargs)
         if compressformat is None:
             return obj.encode("utf-8")
-        else:
-            return bytesutils.compress(
-                obj,
-                encoding="utf-8",
-                format=compressformat,
-                compresslevel=compresslevel,
-            )
+        return bytesutils.compress(
+            obj,
+            encoding="utf-8",
+            format=compressformat,
+            compresslevel=compresslevel,
+        )
 
     @classmethod
     def SUPPORTED_CONVERT_FORMATS(cls) -> Sequence[str]:
@@ -139,7 +147,7 @@ class PydanticConvertFactoryMixin(pydantic.BaseModel):
         result = tuple(f"bytes-{i}" for i in fmts)
         return (*result, "bytes", "str", "dict")
 
-    def convert_to(self, format: str = "bytes", **kw) -> Any:
+    def convert_to(self, format: str = "bytes", **kw: Any) -> Any:
         if format not in self.SUPPORTED_CONVERT_FORMATS():
             raise ValueError(
                 f"Invalid format: {format}. Only "
@@ -153,7 +161,7 @@ class PydanticConvertFactoryMixin(pydantic.BaseModel):
         return getattr(self, f"to_{format}")(**kw)
 
     @classmethod
-    def convert_from(cls, data: Any, format: str = "bytes", **kw) -> Self:
+    def convert_from(cls, data: Any, format: str = "bytes", **kw: Any) -> Self:
         if format not in cls.SUPPORTED_CONVERT_FORMATS():
             raise ValueError(
                 f"Invalid format: {format}. Only "
@@ -171,7 +179,7 @@ class PydanticConvertFactoryMixin(pydantic.BaseModel):
         cls,
         data: bytes,
         compressformat: str | None = None,
-        **kwargs,
+        **kwargs: Any,
     ) -> Self:
         if not isinstance(data, bytes):
             raise TypeError(f"Expected bytes, got {type(data).__name__}.")
@@ -180,20 +188,24 @@ class PydanticConvertFactoryMixin(pydantic.BaseModel):
         return cls.from_str(data=data.decode("utf-8"), **kwargs)
 
     @classmethod
-    def from_str(cls, data: str, **kw) -> Self:
+    def from_str(cls, data: str, **kw: Any) -> Self:
         if not isinstance(data, str):
             raise TypeError(f"Expected str, got {type(data).__name__}.")
         if not kw:
             return cls.model_validate_json(data)
-        dct = cls.model_validate_json(data).to_dict()
-        return cls.from_dict(dct, **kw)
+        parsed = json.loads(data)
+        if not isinstance(parsed, Mapping):
+            raise TypeError(
+                f"Expected JSON object mapping, got {type(parsed).__name__}."
+            )
+        return cls.from_dict(parsed, **kw)
 
     @classmethod
-    def from_dict(cls, data: Mapping[str, Any], **kw) -> Self:
+    def from_dict(cls, data: Mapping[str, Any], **kw: Any) -> Self:
         if not isinstance(data, Mapping):
             raise TypeError(f"Expected Mapping, got {type(data).__name__}.")
-        kw.update(data)  # Update kwargs with data.
-        return cls.model_validate(kw)
+        merged = {**data, **kw}
+        return cls.model_validate(merged)
 
 
 class __Json(PydanticConvertFactoryMixin):
@@ -206,7 +218,7 @@ class __Json(PydanticConvertFactoryMixin):
         exclude_unset: bool = False,
         exclude_defaults: bool = False,
         exclude_computed_fields: bool = True,
-        **kwargs,
+        **kwargs: Any,
     ) -> pydantic.FilePath:
         kwargs.update(
             dict(
@@ -227,8 +239,8 @@ class __Json(PydanticConvertFactoryMixin):
 
     @classmethod
     @pydantic.validate_call
-    def read_json(cls, filename: pydantic.FilePath, **kwargs) -> Self:
-        return cls.model_validate_json(filename.read_bytes(), **kwargs)
+    def read_json(cls, filename: pydantic.FilePath, **kwargs: Any) -> Self:
+        return cls.from_str(filename.read_text(encoding="utf-8"), **kwargs)
 
 
 class __Toml(PydanticConvertFactoryMixin):
@@ -241,7 +253,7 @@ class __Toml(PydanticConvertFactoryMixin):
         exclude_unset: bool = False,
         exclude_none: bool = True,
         indent: int = 4,
-        **kwargs,
+        **kwargs: Any,
     ) -> pydantic.FilePath:
         import tomli_w as toml_w
 
@@ -268,7 +280,7 @@ class __Toml(PydanticConvertFactoryMixin):
 
     @classmethod
     @pydantic.validate_call
-    def read_toml(cls, filename: pydantic.FilePath, **kwargs) -> Self:
+    def read_toml(cls, filename: pydantic.FilePath, **kwargs: Any) -> Self:
         import tomllib
 
         with filename.open("rb") as f:
@@ -288,8 +300,10 @@ class __Yaml(PydanticConvertFactoryMixin):
         exclude_unset: bool = False,
         exclude_none: bool = True,
         indent: int | None = 2,
-        **kwargs,
+        **kwargs: Any,
     ) -> pydantic.FilePath:
+        import yaml
+
         kwargs.update(
             dict(
                 exclude_computed_fields=exclude_computed_fields,
@@ -301,14 +315,11 @@ class __Yaml(PydanticConvertFactoryMixin):
             )
         )
         dct = self.to_dict(**kwargs)
-        if indent is None or indent == 2:
-            from omegaconf import OmegaConf
-
-            text = OmegaConf.to_yaml(dct)
-        else:
-            import yaml
-
-            text = yaml.safe_dump(dct, indent=indent, sort_keys=False)
+        text = yaml.safe_dump(
+            dct,
+            indent=2 if indent is None else indent,
+            sort_keys=False,
+        )
         bytesutils.atomic_write_text(
             target=filename,
             text=text,
@@ -318,7 +329,7 @@ class __Yaml(PydanticConvertFactoryMixin):
 
     @classmethod
     @pydantic.validate_call
-    def read_yaml(cls, filename: pydantic.FilePath, **kwargs) -> Self:
+    def read_yaml(cls, filename: pydantic.FilePath, **kwargs: Any) -> Self:
         import yaml
 
         with filename.open(encoding="utf-8") as f:
@@ -338,7 +349,7 @@ class __Npz(PydanticConvertFactoryMixin):
         exclude_unset: bool = False,
         exclude_none: bool = True,
         compress: bool = True,
-        **kwargs,
+        **kwargs: Any,
     ) -> pydantic.FilePath:
         kwargs.update(
             dict(
@@ -351,19 +362,20 @@ class __Npz(PydanticConvertFactoryMixin):
             )
         )
         func = np.savez_compressed if compress else np.savez
-        bytesutils.atomic_write(
-            target=filename,
-            writer=lambda p: func(
-                p,
-                allow_pickle=False,
-                **self.to_dict(**kwargs),
-            ),
-        )
+        payload = self.to_dict(**kwargs)
+
+        def _write_handle(path: Any) -> None:
+            # Passing a binary file handle prevents np.savez from appending an
+            # extra ".npz" suffix when the target filename has a custom suffix.
+            with open(path, "wb") as fh:
+                func(fh, allow_pickle=False, **payload)
+
+        bytesutils.atomic_write(target=filename, writer=_write_handle)
         return filename
 
     @classmethod
     @pydantic.validate_call
-    def read_npz(cls, filename: pydantic.FilePath, **kwargs) -> Self:
+    def read_npz(cls, filename: pydantic.FilePath, **kwargs: Any) -> Self:
         with np.load(filename) as data:
             return cls.from_dict(dict(data), **kwargs)
 
@@ -378,7 +390,7 @@ class __Pickle(PydanticConvertFactoryMixin):
         exclude_defaults: bool = False,
         exclude_unset: bool = False,
         exclude_none: bool = True,
-        **kwargs,
+        **kwargs: Any,
     ) -> pydantic.FilePath:
         """Persist the dictionary of this object into one file.
 
@@ -435,7 +447,7 @@ class __Pickle(PydanticConvertFactoryMixin):
 
     @classmethod
     @pydantic.validate_call
-    def read_pickle(cls, filename: pydantic.FilePath, **kwargs) -> Self:
+    def read_pickle(cls, filename: pydantic.FilePath, **kwargs: Any) -> Self:
         """Read a pickle written by :meth:`write_pickle`.
 
         Warning: loading a pickle can execute arbitrary code. Never call this
@@ -456,27 +468,27 @@ class PydanticIoFactoryMixin(__Json, __Toml, __Yaml, __Npz, __Pickle):
     @classmethod
     @pydantic.validate_call
     def __get_format(cls, fname: pydantic.FilePath | pydantic.NewPath) -> str:
-        format: str = fname.name.split(".")[-1].lower()
-        if format not in cls.SUPPORTED_IO_FORMATS():
+        fmt: str = fname.suffix.lstrip(".").lower()
+        if fmt not in cls.SUPPORTED_IO_FORMATS():
             raise ValueError(
-                f"Invalid format: {format}. Only "
+                f"Invalid format: {fmt!r}. Only "
                 f"{cls.SUPPORTED_IO_FORMATS()} are available."
             )
-        if format in ("yml", "yaml"):
-            format = "yaml"
-        elif format in ("pkl", "pickle"):
-            format = "pickle"
-        return format
+        if fmt in ("yml", "yaml"):
+            fmt = "yaml"
+        elif fmt in ("pkl", "pickle"):
+            fmt = "pickle"
+        return fmt
 
     @pydantic.validate_call
     def write(
         self,
         fname: pydantic.FilePath | pydantic.NewPath,
-        **kwargs,
+        **kwargs: Any,
     ) -> pydantic.FilePath:
         """The factory method for writing file of this object.
 
-        Support: json, yml/yaml, toml, pkl(pickle).
+        Support: json, yml/yaml, toml, npz, pkl(pickle).
         """
         f = getattr(self, f"write_{self.__get_format(fname)}")
         return f(fname, **kwargs)
@@ -501,12 +513,12 @@ class PydanticIoFactoryMixin(__Json, __Toml, __Yaml, __Npz, __Pickle):
                 Only enable it for files you created or trust.
             **kwargs: Passed to the format-specific ``read_<format>``.
         """
-        format = cls.__get_format(fname)
-        if format == "pickle" and not allow_pickle:
+        fmt = cls.__get_format(fname)
+        if fmt == "pickle" and not allow_pickle:
             raise ValueError(
                 f"Refusing to load the pickle file {fname}: loading pickles "
                 "can execute arbitrary code. Pass allow_pickle=True if you "
                 "trust it."
             )
-        f = getattr(cls, f"read_{format}")
+        f = getattr(cls, f"read_{fmt}")
         return f(fname, **kwargs)

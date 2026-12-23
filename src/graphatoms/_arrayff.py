@@ -5,10 +5,17 @@ from __future__ import annotations
 import importlib
 import os
 import sys
+import threading
+import warnings
 from types import ModuleType
 from typing import Literal
 
 ENV_VAR = "GRAPHATOMS_USE_ARRAYFF"
+
+_PROBE_LOCK = threading.Lock()
+_VALID_AUTO_VALUES = frozenset({"", "auto", "1", "true", "yes", "on"})
+_VALID_BUILTIN_VALUES = frozenset({"0", "false", "no", "off", "builtin"})
+_VALID_REQUIRE_VALUES = frozenset({"require", "always", "arrayff"})
 
 _REQUIRED_NEIGHBORS: tuple[str, ...] = (
     "MICKDTree",
@@ -46,10 +53,17 @@ __all__ = [
 
 def _mode() -> Literal["auto", "builtin", "require"]:
     raw = os.environ.get(ENV_VAR, "").strip().lower()
-    if raw in ("0", "false", "no", "off", "builtin"):
+    if raw in _VALID_BUILTIN_VALUES:
         return "builtin"
-    if raw in ("require", "always", "arrayff"):
+    if raw in _VALID_REQUIRE_VALUES:
         return "require"
+    if raw not in _VALID_AUTO_VALUES:
+        warnings.warn(
+            f"Unrecognized {ENV_VAR}={raw!r}; expected one of 'auto', "
+            "'builtin'/'0', or 'require'. Falling back to 'auto'.",
+            UserWarning,
+            stacklevel=3,
+        )
     return "auto"
 
 
@@ -73,14 +87,16 @@ def get_arrayff_neighbors() -> ModuleType | None:
     if mode == "builtin":
         return None
     if _NEIGHBORS_MOD is _UNSET:
-        try:
-            mod = importlib.import_module("arrayff.neighbors")
-            if all(hasattr(mod, name) for name in _REQUIRED_NEIGHBORS):
-                _NEIGHBORS_MOD = mod
-            else:
-                _NEIGHBORS_MOD = None
-        except ImportError:
-            _NEIGHBORS_MOD = None
+        with _PROBE_LOCK:
+            if _NEIGHBORS_MOD is _UNSET:
+                try:
+                    mod = importlib.import_module("arrayff.neighbors")
+                    if all(hasattr(mod, name) for name in _REQUIRED_NEIGHBORS):
+                        _NEIGHBORS_MOD = mod
+                    else:
+                        _NEIGHBORS_MOD = None
+                except ImportError:
+                    _NEIGHBORS_MOD = None
     if _NEIGHBORS_MOD is None and mode == "require":
         raise ImportError(_require_message("neighbors"))
     return _NEIGHBORS_MOD  # type: ignore[return-value]
@@ -98,18 +114,20 @@ def get_arrayff_parallel() -> ModuleType | None:
     if mode == "builtin":
         return None
     if _PARALLEL_MOD is _UNSET:
-        try:
-            mod = importlib.import_module("arrayff.parallel")
-            exported = set(getattr(mod, "__all__", ()))
-            if all(
-                name in exported or hasattr(mod, name)
-                for name in _REQUIRED_PARALLEL
-            ):
-                _PARALLEL_MOD = mod
-            else:
-                _PARALLEL_MOD = None
-        except ImportError:
-            _PARALLEL_MOD = None
+        with _PROBE_LOCK:
+            if _PARALLEL_MOD is _UNSET:
+                try:
+                    mod = importlib.import_module("arrayff.parallel")
+                    exported = set(getattr(mod, "__all__", ()))
+                    if all(
+                        name in exported or hasattr(mod, name)
+                        for name in _REQUIRED_PARALLEL
+                    ):
+                        _PARALLEL_MOD = mod
+                    else:
+                        _PARALLEL_MOD = None
+                except ImportError:
+                    _PARALLEL_MOD = None
     if _PARALLEL_MOD is None and mode == "require":
         raise ImportError(_require_message("parallel"))
     return _PARALLEL_MOD  # type: ignore[return-value]
@@ -138,8 +156,9 @@ def active_parallel_backend() -> Literal["arrayff", "builtin"]:
 def _reset_arrayff_cache() -> None:
     """Clear cached backend probes and lazy neighbor re-exports (for tests)."""
     global _NEIGHBORS_MOD, _PARALLEL_MOD
-    _NEIGHBORS_MOD = _UNSET
-    _PARALLEL_MOD = _UNSET
+    with _PROBE_LOCK:
+        _NEIGHBORS_MOD = _UNSET
+        _PARALLEL_MOD = _UNSET
     nbr_mod = sys.modules.get("graphatoms.geometry.neighbors")
     if nbr_mod is not None:
         clear_fn = getattr(nbr_mod, "_clear_delegated_cache", None)

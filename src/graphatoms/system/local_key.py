@@ -8,31 +8,35 @@ in Pydantic, pymatgen, RDKit, pandas, PyArrow or networkx.
 from __future__ import annotations
 
 from collections.abc import Iterable, Mapping, Sequence
-from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any, Literal, Self, overload
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, Any, Literal, overload
 
 import numpy as np
-from ase.data import covalent_radii as COV_R
 
-from graphatoms.geometry.bond_list import (
-    _apply_pair_overrides,
-    _bond_pairs_raw,
-    _normalize_pair_overrides,
-    bond_list,
-)
 from graphatoms.system._canonical import (
-    _hash_text,
-    _iter_edges,
     canonical_key,
     canonical_key_from_arrays,
     canonical_key_nauty,
-    wl_hashes_from_arrays,
 )
+from graphatoms.system._local_bonds import (
+    _bond_pairs_general,
+    _canonical_digest,
+    _count_ads_components,
+    _expand_is_adsorbate_masks,
+    _extract_arrays,
+    _extract_raw_cfg,
+    _fast_ads_and_cross_bonds,
+    _mic_pair_distances,
+    _mic_vectors,
+    _resolve_adsorbate_mask,
+    _strip_to_atoms,
+    _wl_ranks,
+)
+from graphatoms.system._substrate_ref import SubstrateReference
 
 if TYPE_CHECKING:
     from ase import Atoms
 
-    from graphatoms.geometry.neighbors import MICKDTree
     from graphatoms.system.graph import SysGraph
 
 __all__ = [
@@ -77,939 +81,87 @@ class LocalAdsorptionMotif:
     is_desorbed: bool
 
 
-def _extract_arrays(
-    obj: Atoms | SysGraph,
-) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-    """Read ``(numbers, positions, cell_3x3, pbc_3)`` without copying Atoms."""
-    numbers = np.asarray(obj.numbers, dtype=np.int64)
-    positions = np.asarray(obj.positions, dtype=float)
-    raw_pbc = getattr(obj, "pbc", None)
-    raw_cell = getattr(obj, "cell", None)
-    if raw_pbc is None:
-        pbc = np.zeros(3, dtype=bool)
-    else:
-        pbc = np.asarray(raw_pbc, dtype=bool).reshape(3)
-    if raw_cell is None:
-        cell = np.zeros((3, 3), dtype=float)
-    elif hasattr(raw_cell, "array"):
-        cell = np.asarray(raw_cell.array, dtype=float)
-    else:
-        cell = np.asarray(raw_cell, dtype=float)
-    return numbers, positions, cell, pbc
-
-
-def _strip_to_atoms(obj: Atoms | SysGraph) -> Atoms:
-    """Convert an ``Atoms`` or ``SysGraph`` into a plain ``ase.Atoms``."""
-    from ase import Atoms
-
-    numbers, positions, cell, pbc = _extract_arrays(obj)
-    return Atoms(
-        numbers=numbers.astype(int, copy=False),
-        positions=positions,
-        cell=cell,
-        pbc=pbc,
-    )
-
-
-def _extract_raw_cfg(
-    parse_bonds: Mapping[str, Any] | None,
-    pair_overrides: Mapping[tuple[int, int], float] | None = None,
-) -> tuple[bool, float, float, dict[tuple[int, int], float], int]:
-    """Check whether ``parse_bonds`` uses ``method='raw'`` and unpack params."""
-    if parse_bonds is None:
-        return True, 0.3, 1.0, _normalize_pair_overrides(pair_overrides), 1
-    method = str(parse_bonds.get("method", "raw"))
-    if method != "raw" or parse_bonds.get("infer_order", False):
-        return False, 0.3, 1.0, _normalize_pair_overrides(pair_overrides), 1
-    cfg = parse_bonds.get("cfg")
-    plus = 0.3 if cfg is None else float(cfg.get("plus_factor", 0.3))
-    mul = 1.0 if cfg is None else float(cfg.get("multiply_factor", 1.0))
-    cfg_ov = None if cfg is None else cfg.get("pair_overrides")
-    overrides = _normalize_pair_overrides(
-        pair_overrides if pair_overrides is not None else cfg_ov
-    )
-    workers = int(parse_bonds.get("workers", 1))
-    return True, plus, mul, overrides, workers
-
-
-@overload
-def _bond_pairs_general(
+def _compute_color_strides(
     numbers: np.ndarray,
-    positions: np.ndarray,
-    cell: np.ndarray,
-    pbc: np.ndarray,
-    *,
-    parse_bonds: Mapping[str, Any] | None = None,
-    pair_overrides: Mapping[tuple[int, int], float] | None = None,
-    return_distances: Literal[False] = False,
-) -> np.ndarray: ...
+    cn_lookup: np.ndarray,
+    wl_lookup: np.ndarray,
+    deg_loc: np.ndarray,
+) -> tuple[int, int, int, int]:
+    """Return ``(cn_stride, wl_stride, ads_offset, hbond_color)``.
 
-
-@overload
-def _bond_pairs_general(
-    numbers: np.ndarray,
-    positions: np.ndarray,
-    cell: np.ndarray,
-    pbc: np.ndarray,
-    *,
-    parse_bonds: Mapping[str, Any] | None = None,
-    pair_overrides: Mapping[tuple[int, int], float] | None = None,
-    return_distances: Literal[True],
-) -> tuple[np.ndarray, np.ndarray]: ...
-
-
-def _bond_pairs_general(
-    numbers: np.ndarray,
-    positions: np.ndarray,
-    cell: np.ndarray,
-    pbc: np.ndarray,
-    *,
-    parse_bonds: Mapping[str, Any] | None = None,
-    pair_overrides: Mapping[tuple[int, int], float] | None = None,
-    return_distances: bool = False,
-) -> np.ndarray | tuple[np.ndarray, np.ndarray]:
-    """Compute sorted undirected ``(i, j)`` bond pairs and optional dists."""
-    n = len(numbers)
-    if n == 0:
-        empty = np.empty((0, 2), dtype=np.int32)
-        if return_distances:
-            return empty, np.empty(0, dtype=np.float32)
-        return empty
-    is_raw, plus, mul, overrides, workers = _extract_raw_cfg(
-        parse_bonds, pair_overrides=pair_overrides
-    )
-    if is_raw:
-        cfg_raw = {"plus_factor": plus, "multiply_factor": mul}
-        if return_distances:
-            pairs, dists = _bond_pairs_raw(
-                numbers,
-                positions,
-                cell,
-                pbc,
-                cfg=cfg_raw,
-                workers=workers,
-                pair_overrides=overrides,
-                return_distances=True,
-            )
-            if pairs.size and np.any(pairs[:, 0] == pairs[:, 1]):
-                raise RuntimeError(
-                    "The `pair` should not contain self-loop bonds."
-                )
-            return pairs, dists
-        pairs = _bond_pairs_raw(
-            numbers,
-            positions,
-            cell,
-            pbc,
-            cfg=cfg_raw,
-            workers=workers,
-            pair_overrides=overrides,
-            return_distances=False,
-        )
-        if pairs.size and np.any(pairs[:, 0] == pairs[:, 1]):
-            raise RuntimeError("The `pair` should not contain self-loop bonds.")
-        return pairs
-
-    # Non-raw backend (e.g. pymatgen): fall back to bond_list via Atoms.
-    from ase import Atoms
-
-    plain = Atoms(
-        numbers=numbers.astype(int, copy=False),
-        positions=positions,
-        cell=cell,
-        pbc=pbc,
-    )
-    spec = dict(parse_bonds or {})
-    method = str(spec.get("method", "raw"))
-    cfg = spec.get("cfg")
-    if cfg is None:
-        cfg_obj: Any = None
-    else:
-        from omegaconf import DictConfig as _DictConfig
-
-        if isinstance(cfg, _DictConfig) or type(cfg).__name__ == "DictConfig":
-            cfg_obj = cfg
-        elif isinstance(cfg, Mapping):
-            cfg_obj = _DictConfig(dict(cfg))
-        else:
-            raise TypeError(
-                "cfg must be None, Mapping or DictConfig, "
-                f"got {type(cfg).__name__}."
-            )
-    mat = bond_list(atoms=plain, method=method, cfg=cfg_obj).tocoo()
-    if mat.nnz == 0:
-        empty = np.empty((0, 2), dtype=np.int32)
-        if return_distances:
-            return empty, np.empty(0, dtype=np.float32)
-        return empty
-    lo = np.minimum(mat.row, mat.col)
-    hi = np.maximum(mat.row, mat.col)
-    keep = lo != hi
-    if n > 1 and bool(np.any(pbc)) and np.any(mat.row == mat.col):
-        raise RuntimeError("The `pair` should not contain self-loop bonds.")
-    if not np.any(keep):
-        empty = np.empty((0, 2), dtype=np.int32)
-        if return_distances:
-            return empty, np.empty(0, dtype=np.float32)
-        return empty
-    lo_k, hi_k = lo[keep].astype(np.int32), hi[keep].astype(np.int32)
-    key = lo_k.astype(np.int64) * n + hi_k.astype(np.int64)
-    _, first = np.unique(key, return_index=True)
-    pairs = np.column_stack([lo_k[first], hi_k[first]])
-    if not return_distances:
-        return pairs
-    dists = _mic_pair_distances(
-        positions[pairs[:, 0]], positions[pairs[:, 1]], cell, pbc
-    ).astype(np.float32)
-    return pairs, dists
-
-
-def _mic_vectors(
-    vecs: np.ndarray,
-    cell: np.ndarray,
-    pbc: np.ndarray,
-    *,
-    full: np.ndarray | None = None,
-    inv_full: np.ndarray | None = None,
-    is_ortho: bool | None = None,
-    shift_vecs: np.ndarray | None = None,
-    shift_reach: float = 0.0,
-    half_h_min: float = 0.0,
-) -> tuple[np.ndarray, np.ndarray]:
-    """Return exact minimum-image vectors and lengths for ``(M, 3)`` vecs."""
-    v = np.asarray(vecs, dtype=float).reshape(-1, 3)
-    if len(v) == 0:
-        return v, np.empty(0, dtype=float)
-    periodic = np.asarray(pbc, dtype=bool).reshape(3) & np.any(
-        cell != 0.0, axis=1
-    )
-    if not np.any(periodic):
-        return v, np.linalg.norm(v, axis=1)
-    if full is None or inv_full is None:
-        from graphatoms.geometry.neighbors import complete_cell
-
-        try:
-            f_cell = complete_cell(cell, periodic)
-            inv_f = np.linalg.inv(f_cell)
-        except (ValueError, np.linalg.LinAlgError):
-            from ase.geometry import find_mic
-
-            vmin, vlen = find_mic(v, cell, pbc=periodic)  # type: ignore[arg-type]
-            return np.asarray(vmin, dtype=float), np.asarray(vlen, dtype=float)
-    else:
-        f_cell = full
-        inv_f = inv_full
-    frac = v @ inv_f
-    frac = np.where(periodic, frac - np.round(frac), frac)
-    v0 = frac @ f_cell
-    d0 = np.linalg.norm(v0, axis=1)
-    if is_ortho is None:
-        p_axes = f_cell[periodic]
-        gram = p_axes @ p_axes.T
-        off_diag = gram - np.diag(np.diag(gram))
-        is_ortho = bool(np.all(np.abs(off_diag) < 1e-9))
-    if is_ortho:
-        return v0, d0
-    max_d = float(np.max(d0))
-    if max_d <= 1e-12 or (half_h_min > 0.0 and max_d < half_h_min):
-        return v0, d0
-    if shift_vecs is not None and max_d <= shift_reach:
-        s_vecs = shift_vecs
-    else:
-        from graphatoms.geometry.neighbors import lattice_shifts
-
-        shifts = lattice_shifts(f_cell, periodic, max_d + 1e-6)
-        s_vecs = shifts[np.any(shifts != 0.0, axis=1)] @ f_cell
-    if len(s_vecs) == 0:
-        return v0, d0
-    best_v = v0.copy()
-    best_d2 = d0 * d0
-    for sv in s_vecs:
-        cand = v0 + sv
-        d2 = np.einsum("ij,ij->i", cand, cand)
-        better = d2 < best_d2
-        if np.any(better):
-            best_d2[better] = d2[better]
-            best_v[better] = cand[better]
-    return best_v, np.sqrt(best_d2)
-
-
-def _mic_pair_distances(
-    p1: np.ndarray,
-    p2: np.ndarray,
-    cell: np.ndarray,
-    pbc: np.ndarray,
-    *,
-    full: np.ndarray | None = None,
-    inv_full: np.ndarray | None = None,
-    is_ortho: bool | None = None,
-    shift_vecs: np.ndarray | None = None,
-    shift_reach: float = 0.0,
-    half_h_min: float = 0.0,
-) -> np.ndarray:
-    """Exact MIC distances between matched rows of ``p1`` and ``p2``."""
-    _, dists = _mic_vectors(
-        p2 - p1,
-        cell,
-        pbc,
-        full=full,
-        inv_full=inv_full,
-        is_ortho=is_ortho,
-        shift_vecs=shift_vecs,
-        shift_reach=shift_reach,
-        half_h_min=half_h_min,
-    )
-    return dists
-
-
-def _wl_ranks(
-    numbers: np.ndarray,
-    pairs: np.ndarray,
-    depth: int = 3,
-) -> tuple[np.ndarray, np.ndarray]:
-    """Compute coordination numbers and 1-based WL class ranks."""
-    n = len(numbers)
-    if n == 0:
-        empty = np.empty(0, dtype=np.int64)
-        return empty, empty
-    cn = (
-        np.bincount(pairs.ravel(), minlength=n).astype(np.int64)
-        if pairs.size
-        else np.zeros(n, dtype=np.int64)
-    )
-    hashes = wl_hashes_from_arrays(numbers, pairs, hash_depth=depth)
-    uniq = {h: idx + 1 for idx, h in enumerate(sorted(set(hashes)))}
-    ranks = np.fromiter((uniq[h] for h in hashes), dtype=np.int64, count=n)
-    return cn, ranks
-
-
-def _canonical_digest(
-    n_vertices: int,
-    edges: list[tuple[int, int]] | np.ndarray,
-    colors: np.ndarray,
-    method: Literal["bliss", "nauty", "wl"] = "bliss",
-) -> str:
-    """Compute the canonical graph digest using BLISS, Nauty, or WL."""
-    edge_arr = (
-        np.asarray(edges, dtype=np.int64).reshape(-1, 2)
-        if len(edges)
-        else np.empty((0, 2), dtype=np.int64)
-    )
-    if edge_arr.size:
-        lo = np.minimum(edge_arr[:, 0], edge_arr[:, 1])
-        hi = np.maximum(edge_arr[:, 0], edge_arr[:, 1])
-        keep = lo != hi
-        if np.any(keep):
-            lo, hi = lo[keep], hi[keep]
-            key = lo * int(n_vertices) + hi
-            _, first = np.unique(key, return_index=True)
-            simple = np.column_stack([lo[first], hi[first]])
-        else:
-            simple = np.empty((0, 2), dtype=np.int64)
-    else:
-        simple = edge_arr
-
-    if method == "bliss":
-        from igraph import Graph as IGraph
-
-        graph = IGraph(
-            n=n_vertices,
-            edges=_iter_edges(simple),
-            directed=False,
-        )
-        return canonical_key(graph, colors, edges=simple)
-    if method == "nauty":
-        return canonical_key_nauty(n_vertices, simple, colors)
-    if method == "wl":
-        labels = wl_hashes_from_arrays(
-            np.zeros(n_vertices, dtype=np.int64),
-            simple,
-            hash_depth=3,
-            atomcolor=colors,
-        )
-        return _hash_text(",".join(sorted(labels)))
-    raise ValueError(f"Unknown method for canonical key: {method!r}")
-
-
-@dataclass(frozen=True)
-class SubstrateReference:
-    """Precomputed clean-substrate coordination, WL ranks and bond cache.
-
-    Attributes:
-        numbers: Atomic numbers of the clean substrate ``(n_sub,)``.
-        positions: Cartesian coordinates of the clean substrate ``(n_sub, 3)``.
-        cell: ``(3, 3)`` cell matrix or ``None`` if non-periodic.
-        pbc: ``(3,)`` boolean periodicity flags.
-        cn0: Clean-substrate coordination numbers ``q_a^(0)``.
-        wl_rank: 1-based lexicographic rank ``w_a^(0)`` of 3-hop WL hashes.
-        pairs0: Optional clean-substrate bond pairs ``int32 (E_0, 2)``.
-        dist0: Optional clean-substrate bond lengths ``float32 (E_0,)``.
+    Keeps the v4.1.0 constants whenever all values stay within their safe
+    collision-free bounds, and expands strides dynamically for exotic graphs
+    with very high coordination or >50 000 distinct WL classes.
     """
+    max_z = int(np.max(numbers)) if numbers.size else 0
+    max_cn = int(np.max(cn_lookup)) if cn_lookup.size else 0
+    max_wl = int(np.max(wl_lookup)) if wl_lookup.size else 0
+    max_deg = int(np.max(deg_loc)) if deg_loc.size else 0
+    if (
+        max_z < _CN_STRIDE
+        and max_cn * _CN_STRIDE + max_z < _WL_STRIDE
+        and max_wl * _WL_STRIDE + max_cn * _CN_STRIDE + max_z < _ADS_OFFSET
+        and _ADS_OFFSET + max_deg * _CN_STRIDE + max_z < _HBOND_COLOR
+    ):
+        return _CN_STRIDE, _WL_STRIDE, _ADS_OFFSET, _HBOND_COLOR
+    cn_stride = max(_CN_STRIDE, max_z + 1)
+    wl_stride = max(_WL_STRIDE, cn_stride * (max_cn + 1))
+    max_sub_color = wl_stride * (max_wl + 1)
+    ads_offset = max(_ADS_OFFSET, max_sub_color + 1)
+    hbond_color = max(_HBOND_COLOR, ads_offset + cn_stride * (max_deg + 1) + 1)
+    return cn_stride, wl_stride, ads_offset, hbond_color
 
-    numbers: np.ndarray
-    positions: np.ndarray
-    cell: np.ndarray | None
-    pbc: np.ndarray
-    cn0: np.ndarray
-    wl_rank: np.ndarray
-    pairs0: np.ndarray | None = None
-    dist0: np.ndarray | None = None
-    _cache: dict[str, Any] = field(
-        default_factory=dict, repr=False, compare=False, hash=False
-    )
 
-    def __getstate__(self) -> dict[str, Any]:
-        """Drop non-serializable derived KD-tree caches on pickle."""
-        return {
-            "numbers": self.numbers,
-            "positions": self.positions,
-            "cell": self.cell,
-            "pbc": self.pbc,
-            "cn0": self.cn0,
-            "wl_rank": self.wl_rank,
-            "pairs0": self.pairs0,
-            "dist0": self.dist0,
-        }
-
-    def __setstate__(self, state: dict[str, Any]) -> None:
-        for k, v in state.items():
-            object.__setattr__(self, k, v)
-        object.__setattr__(self, "_cache", {})
-
-    @classmethod
-    def from_substrate(
-        cls,
-        substrate: Atoms | SysGraph,
-        *,
-        parse_bonds: Mapping[str, Any] | None = None,
-        pair_overrides: Mapping[tuple[int, int], float] | None = None,
-        wl_depth: int = 3,
-    ) -> Self:
-        """Build a ``SubstrateReference`` from a clean substrate structure."""
-        numbers, positions, cell_arr, pbc = _extract_arrays(substrate)
-        periodic = bool(np.any(pbc & np.any(cell_arr != 0.0, axis=1)))
-        cell = cell_arr.copy() if periodic else None
-        pairs, dists = _bond_pairs_general(
-            numbers,
-            positions,
-            cell_arr,
+def _clean_substrate_global_pairs(
+    *,
+    sub_indices: np.ndarray,
+    numbers: np.ndarray,
+    positions: np.ndarray,
+    cell: np.ndarray,
+    pbc: np.ndarray,
+    ref_obj: SubstrateReference | None,
+    mapped: np.ndarray | None,
+    sub_pairs_local: np.ndarray | None,
+    parse_bonds: Mapping[str, Any] | None,
+    pair_overrides: Mapping[tuple[int, int], float] | None,
+) -> np.ndarray:
+    """Return clean-substrate edges in the current frame's global IDs."""
+    if len(sub_indices) == 0:
+        return np.empty((0, 2), dtype=np.int32)
+    if (
+        ref_obj is not None
+        and mapped is not None
+        and ref_obj.pairs0 is not None
+        and ref_obj.matches_bond_rule(
+            parse_bonds=parse_bonds, pair_overrides=pair_overrides
+        )
+    ):
+        if ref_obj.pairs0.size == 0:
+            return np.empty((0, 2), dtype=np.int32)
+        inv_map = np.empty(len(sub_indices), dtype=np.int32)
+        inv_map[mapped] = sub_indices.astype(np.int32)
+        u = inv_map[ref_obj.pairs0[:, 0]]
+        v = inv_map[ref_obj.pairs0[:, 1]]
+        return np.column_stack([np.minimum(u, v), np.maximum(u, v)]).astype(
+            np.int32
+        )
+    if sub_pairs_local is None:
+        sub_pairs_local = _bond_pairs_general(
+            numbers[sub_indices],
+            positions[sub_indices],
+            cell,
             pbc,
             parse_bonds=parse_bonds,
             pair_overrides=pair_overrides,
-            return_distances=True,
+            return_distances=False,
         )
-        cn0, wl_rank = _wl_ranks(numbers, pairs, depth=wl_depth)
-        return cls(
-            numbers=numbers.copy(),
-            positions=positions.copy(),
-            cell=cell,
-            pbc=pbc.copy(),
-            cn0=cn0,
-            wl_rank=wl_rank,
-            pairs0=pairs,
-            dist0=dists,
-        )
-
-    def _get_cell_info(
-        self,
-    ) -> tuple[
-        np.ndarray | None,
-        np.ndarray | None,
-        bool,
-        np.ndarray | None,
-        float,
-        float,
-    ]:
-        cached = self._cache.get("cell_info")
-        if cached is not None:
-            return cached
-        if self.cell is None or not bool(np.any(self.pbc)):
-            res = (None, None, True, None, 0.0, 0.0)
-        else:
-            from graphatoms.geometry.neighbors import (
-                complete_cell,
-                lattice_shifts,
-            )
-
-            try:
-                full = complete_cell(self.cell, self.pbc)
-                inv_full = np.linalg.inv(full)
-                p_axes = full[self.pbc]
-                gram = p_axes @ p_axes.T
-                off_diag = gram - np.diag(np.diag(gram))
-                is_ortho = bool(np.all(np.abs(off_diag) < 1e-9))
-                recip_norms = np.linalg.norm(inv_full[:, self.pbc], axis=0)
-                half_h_min = float(0.5 / np.max(recip_norms)) - 1e-7
-                if is_ortho:
-                    shift_vecs = None
-                    shift_reach = 0.0
-                else:
-                    shift_reach = 8.0
-                    shifts = lattice_shifts(full, self.pbc, shift_reach + 1e-6)
-                    shift_vecs = shifts[np.any(shifts != 0.0, axis=1)] @ full
-                res = (
-                    full,
-                    inv_full,
-                    is_ortho,
-                    shift_vecs,
-                    shift_reach,
-                    max(0.0, half_h_min),
-                )
-            except (ValueError, np.linalg.LinAlgError):
-                res = (None, None, True, None, 0.0, 0.0)
-        self._cache["cell_info"] = res
-        return res
-
-    def _get_kdtree(self, min_cutoff: float) -> MICKDTree:
-        tree: MICKDTree | None = self._cache.get("tree")
-        if tree is not None and tree.cutoff >= min_cutoff:
-            return tree
-        from graphatoms.geometry.neighbors import MICKDTree
-
-        build_cut = max(float(min_cutoff), 5.0)
-        tree = MICKDTree(
-            self.positions,
-            cell=self.cell,
-            pbc=self.pbc if self.cell is not None else False,
-            cutoff=build_cut,
-        )
-        self._cache["tree"] = tree
-        return tree
-
-    def _map_indices_with_disp(
-        self,
-        numbers: np.ndarray,
-        positions: np.ndarray,
-    ) -> tuple[np.ndarray, float, bool]:
-        """Return ``(mapping, max_disp, is_direct_order)``."""
-        n_sub = len(self.numbers)
-        nums = np.asarray(numbers, dtype=np.int64)
-        pos = np.asarray(positions, dtype=float)
-        if len(nums) != n_sub:
-            raise ValueError(
-                "Substrate composition does not match SubstrateReference."
-            )
-        if n_sub == 0:
-            return np.empty(0, dtype=np.int64), 0.0, True
-
-        periodic = self.cell is not None and bool(np.any(self.pbc))
-        same_order = np.array_equal(nums, self.numbers)
-        if not same_order and not np.array_equal(
-            np.sort(nums), np.sort(self.numbers)
-        ):
-            raise ValueError(
-                "Substrate composition does not match SubstrateReference."
-            )
-
-        if same_order:
-            diff = pos - self.positions
-            # Fast L_inf check avoids find_mic for rigid/relaxed frames.
-            max_abs = float(np.max(np.abs(diff)))
-            if max_abs < 0.35:
-                max_d = float(
-                    np.sqrt(np.max(np.einsum("ij,ij->i", diff, diff)))
-                )
-                return np.arange(n_sub, dtype=np.int64), max_d, True
-            if periodic:
-                full, inv_full, is_ortho, s_vecs, s_reach, hh_min = (
-                    self._get_cell_info()
-                )
-                assert self.cell is not None  # noqa: S101
-                _, diag0 = _mic_vectors(
-                    diff,
-                    self.cell,
-                    self.pbc,
-                    full=full,
-                    inv_full=inv_full,
-                    is_ortho=is_ortho,
-                    shift_vecs=s_vecs,
-                    shift_reach=s_reach,
-                    half_h_min=hh_min,
-                )
-            else:
-                diag0 = np.linalg.norm(diff, axis=1)
-            max_d0 = float(np.max(diag0))
-            if max_d0 < 1.8:
-                return np.arange(n_sub, dtype=np.int64), max_d0, True
-
-            # Fast path 2: same atom ordering shifted by a global translation.
-            shift_direct = (self.positions - pos).mean(axis=0)
-            diff1 = (pos + shift_direct) - self.positions
-            if periodic:
-                full, inv_full, is_ortho, s_vecs, s_reach, hh_min = (
-                    self._get_cell_info()
-                )
-                assert self.cell is not None  # noqa: S101
-                _, diag1 = _mic_vectors(
-                    diff1,
-                    self.cell,
-                    self.pbc,
-                    full=full,
-                    inv_full=inv_full,
-                    is_ortho=is_ortho,
-                    shift_vecs=s_vecs,
-                    shift_reach=s_reach,
-                    half_h_min=hh_min,
-                )
-            else:
-                diag1 = np.linalg.norm(diff1, axis=1)
-            max_d1 = float(np.max(diag1))
-            if max_d1 < 1.8:
-                return np.arange(n_sub, dtype=np.int64), float("inf"), False
-
-        # Fallback: arbitrary numbering and/or supercell shifts.
-        from ase.geometry import get_distances
-        from scipy.optimize import linear_sum_assignment
-
-        aligned = pos.copy()
-        non_pbc = ~self.pbc
-        if np.any(non_pbc):
-            aligned[:, non_pbc] += self.positions[:, non_pbc].mean(
-                axis=0
-            ) - aligned[:, non_pbc].mean(axis=0)
-        if periodic:
-            z_axis = int(np.flatnonzero(non_pbc)[0]) if np.any(non_pbc) else 2
-            anchor = int(np.argmax(aligned[:, z_axis]))
-            z_anc = aligned[anchor, z_axis]
-            cand_ref = np.flatnonzero(
-                (self.numbers == nums[anchor])
-                & (
-                    np.abs(self.positions[:, z_axis] - z_anc) < 1.5
-                    if np.any(non_pbc)
-                    else np.ones(n_sub, dtype=bool)
-                )
-            )
-            if len(cand_ref) > 0:
-                best_shift = np.zeros(3, dtype=float)
-                best_score = float("inf")
-                for r_idx in cand_ref:
-                    trial_shift = self.positions[r_idx] - aligned[anchor]
-                    if np.any(non_pbc):
-                        trial_shift = np.where(self.pbc, trial_shift, 0.0)
-                    _, d_trial = get_distances(
-                        aligned + trial_shift,
-                        self.positions,
-                        cell=self.cell,
-                        pbc=self.pbc,
-                    )
-                    score = 0.0
-                    for z_el in np.unique(nums):
-                        s_m = nums == z_el
-                        r_m = self.numbers == z_el
-                        d_sub = d_trial[np.ix_(s_m, r_m)]
-                        min_sq = np.min(d_sub, axis=1) ** 2
-                        score += float(np.mean(min_sq))
-                    if score < best_score:
-                        best_score = score
-                        best_shift = trial_shift
-                aligned = aligned + best_shift
-
-        mapping = np.empty(n_sub, dtype=np.int64)
-        for z in np.unique(nums):
-            sub_idx = np.flatnonzero(nums == z)
-            ref_idx = np.flatnonzero(self.numbers == z)
-            _, dist_mat = get_distances(
-                aligned[sub_idx],
-                self.positions[ref_idx],
-                cell=self.cell if periodic else None,
-                pbc=self.pbc if periodic else None,
-            )
-            row_ind, col_ind = linear_sum_assignment(dist_mat * dist_mat)
-            mapping[sub_idx[row_ind]] = ref_idx[col_ind]
-        return mapping, float("inf"), False
-
-    def map_indices(
-        self,
-        numbers: np.ndarray,
-        positions: np.ndarray,
-    ) -> np.ndarray:
-        """Map each substrate atom onto its matching clean-substrate index."""
-        mapping, _, _ = self._map_indices_with_disp(numbers, positions)
-        return mapping
-
-
-def _resolve_adsorbate_mask(
-    atoms: Atoms | SysGraph,
-    is_adsorbate: np.ndarray | Sequence[bool] | Sequence[int] | int | None,
-) -> np.ndarray:
-    """Resolve ``is_adsorbate`` from mask, indices, ``n_substrate``, or info."""
-    n = len(atoms)
-    if isinstance(is_adsorbate, (int, np.integer)) and not isinstance(
-        is_adsorbate, (bool, np.bool_)
-    ):
-        n_sub = int(is_adsorbate)
-        if not 0 <= n_sub <= n:
-            raise ValueError(f"n_substrate must be in [0, {n}], got {n_sub}.")
-        mask = np.zeros(n, dtype=bool)
-        mask[n_sub:] = True
-        return mask
-    if is_adsorbate is not None:
-        arr = np.asarray(is_adsorbate)
-        if arr.dtype == np.bool_:
-            if arr.shape != (n,):
-                raise ValueError(
-                    f"is_adsorbate has shape {arr.shape}, expected ({n},)."
-                )
-            return arr.astype(bool, copy=False)
-        if np.issubdtype(arr.dtype, np.integer):
-            idx = arr.ravel()
-            if idx.size and (int(idx.min()) < 0 or int(idx.max()) >= n):
-                raise ValueError(
-                    f"is_adsorbate indices out of bounds for size {n}."
-                )
-            mask = np.zeros(n, dtype=bool)
-            mask[idx] = True
-            return mask
-        # Empty list/tuple -> no adsorbate atoms.
-        if arr.size == 0:
-            return np.zeros(n, dtype=bool)
-        raise ValueError(
-            "is_adsorbate must be an integer n_substrate, a boolean mask of "
-            f"length {n}, or integer atom indices; got dtype {arr.dtype}."
-        )
-    ads_attr = getattr(atoms, "is_adsorbate", None)
-    if ads_attr is not None:
-        return np.asarray(ads_attr, dtype=bool)
-    info = getattr(atoms, "info", None)
-    if isinstance(info, Mapping) and "n_substrate" in info:
-        return _resolve_adsorbate_mask(atoms, int(info["n_substrate"]))
-    raise ValueError(
-        "Adsorbate atoms must be specified via `is_adsorbate`, integer "
-        "`n_substrate`, `SysGraph.is_adsorbate`, or "
-        "`atoms.info['n_substrate']`."
+    if sub_pairs_local.size == 0:
+        return np.empty((0, 2), dtype=np.int32)
+    u = sub_indices[sub_pairs_local[:, 0]].astype(np.int32)
+    v = sub_indices[sub_pairs_local[:, 1]].astype(np.int32)
+    return np.column_stack([np.minimum(u, v), np.maximum(u, v)]).astype(
+        np.int32
     )
-
-
-def _fast_ads_and_cross_bonds(
-    numbers: np.ndarray,
-    positions: np.ndarray,
-    cell: np.ndarray,
-    pbc: np.ndarray,
-    ads_indices: np.ndarray,
-    sub_indices: np.ndarray,
-    *,
-    plus: float,
-    mul: float,
-    overrides: dict[tuple[int, int], float],
-    ref_obj: SubstrateReference | None,
-    ref_direct: bool,
-    ref_max_disp: float,
-    return_distances: bool = False,
-) -> tuple[np.ndarray, np.ndarray, np.ndarray | None, np.ndarray | None]:
-    """Compute adsorbate-adsorbate and adsorbate-substrate bonds directly.
-
-    Skips substrate-substrate bond perception completely.
-    Returns ``(ads_pairs, cross_pairs, ads_dists, cross_dists)`` in global
-    atom indices, with ``lo < hi``.
-    """
-    n_ads = len(ads_indices)
-    n_sub = len(sub_indices)
-    periodic = bool(np.any(pbc & np.any(cell != 0.0, axis=1)))
-    full_cell: np.ndarray | None = None
-    inv_full: np.ndarray | None = None
-    is_ortho: bool | None = None
-    s_vecs: np.ndarray | None = None
-    s_reach = 0.0
-    hh_min = 0.0
-    if ref_obj is not None and ref_direct:
-        full_cell, inv_full, is_ortho, s_vecs, s_reach, hh_min = (
-            ref_obj._get_cell_info()
-        )
-    elif periodic:
-        from graphatoms.geometry.neighbors import complete_cell
-
-        try:
-            full_cell = complete_cell(cell, pbc)
-            inv_full = np.linalg.inv(full_cell)
-        except (ValueError, np.linalg.LinAlgError):
-            full_cell, inv_full = None, None
-
-    # 1. Adsorbate-adsorbate internal bonds.
-    ads_pos = positions[ads_indices]
-    ads_num = numbers[ads_indices]
-    ads_dists: np.ndarray | None = None
-    if n_ads <= 1:
-        ads_pairs = np.empty((0, 2), dtype=np.int32)
-        if return_distances:
-            ads_dists = np.empty(0, dtype=np.float32)
-    elif n_ads <= 64:
-        ii, jj = np.triu_indices(n_ads, k=1)
-        d = _mic_pair_distances(
-            ads_pos[ii],
-            ads_pos[jj],
-            cell,
-            pbc,
-            full=full_cell,
-            inv_full=inv_full,
-            is_ortho=is_ortho,
-            shift_vecs=s_vecs,
-            shift_reach=s_reach,
-            half_h_min=hh_min,
-        )
-        z_i = ads_num[ii]
-        z_j = ads_num[jj]
-        deq = (COV_R[z_i] + COV_R[z_j]) * mul + plus
-        if overrides:
-            deq = _apply_pair_overrides(deq, z_i, z_j, overrides)
-        keep = (d > 1e-3) & (d < deq)
-        if np.any(keep):
-            ga = ads_indices[ii[keep]]
-            gb = ads_indices[jj[keep]]
-            lo = np.minimum(ga, gb).astype(np.int32)
-            hi = np.maximum(ga, gb).astype(np.int32)
-            ads_pairs = np.column_stack([lo, hi])
-            if return_distances:
-                ads_dists = d[keep].astype(np.float32)
-        else:
-            ads_pairs = np.empty((0, 2), dtype=np.int32)
-            if return_distances:
-                ads_dists = np.empty(0, dtype=np.float32)
-    else:
-        cfg_raw = {"plus_factor": plus, "multiply_factor": mul}
-        if return_distances:
-            ap_loc, ads_dists = _bond_pairs_raw(
-                ads_num,
-                ads_pos,
-                cell,
-                pbc,
-                cfg=cfg_raw,
-                pair_overrides=overrides,
-                return_distances=True,
-            )
-        else:
-            ap_loc = _bond_pairs_raw(
-                ads_num,
-                ads_pos,
-                cell,
-                pbc,
-                cfg=cfg_raw,
-                pair_overrides=overrides,
-                return_distances=False,
-            )
-        if ap_loc.size:
-            ga = ads_indices[ap_loc[:, 0]]
-            gb = ads_indices[ap_loc[:, 1]]
-            ads_pairs = np.column_stack(
-                [np.minimum(ga, gb), np.maximum(ga, gb)]
-            ).astype(np.int32)
-        else:
-            ads_pairs = np.empty((0, 2), dtype=np.int32)
-
-    # 2. Adsorbate-substrate cross bonds.
-    cross_dists: np.ndarray | None = None
-    if n_ads == 0 or n_sub == 0:
-        cross_pairs = np.empty((0, 2), dtype=np.int32)
-        if return_distances:
-            cross_dists = np.empty(0, dtype=np.float32)
-        return ads_pairs, cross_pairs, ads_dists, cross_dists
-
-    sub_pos = positions[sub_indices]
-    sub_num = numbers[sub_indices]
-    max_ads_r = float(np.max(COV_R[ads_num]))
-    max_sub_r = float(np.max(COV_R[sub_num]))
-    max_cross = (max_ads_r + max_sub_r) * mul + plus + 1e-6
-    if overrides:
-        max_cross = max(max_cross, max(overrides.values()) + 1e-6)
-
-    can_use_tree = (
-        ref_obj is not None
-        and ref_direct
-        and ref_max_disp < 0.5
-        and (
-            (ref_obj.cell is None and not periodic)
-            or (
-                ref_obj.cell is not None
-                and periodic
-                and np.allclose(ref_obj.cell, cell, atol=1e-6)
-                and np.array_equal(ref_obj.pbc, pbc)
-            )
-        )
-    )
-    if can_use_tree and ref_obj is not None:
-        search_r = max_cross + ref_max_disp + 1e-5
-        tree = ref_obj._get_kdtree(search_r)
-        ia, js, d_tree = tree.query_points(ads_pos, cutoff=search_r)
-        if ia.size and ref_max_disp > 1e-9:
-            d_cross = _mic_pair_distances(
-                ads_pos[ia],
-                sub_pos[js],
-                cell,
-                pbc,
-                full=full_cell,
-                inv_full=inv_full,
-                is_ortho=is_ortho,
-                shift_vecs=s_vecs,
-                shift_reach=s_reach,
-                half_h_min=hh_min,
-            )
-        else:
-            d_cross = d_tree
-    else:
-        from graphatoms.geometry.neighbors import mic_pairs_within
-
-        ia, js, d_cross = mic_pairs_within(
-            ads_pos,
-            sub_pos,
-            cell=cell if periodic else None,
-            pbc=pbc if periodic else False,
-            cutoff=max_cross,
-        )
-
-    if ia.size == 0:
-        cross_pairs = np.empty((0, 2), dtype=np.int32)
-        if return_distances:
-            cross_dists = np.empty(0, dtype=np.float32)
-        return ads_pairs, cross_pairs, ads_dists, cross_dists
-
-    z_a = ads_num[ia]
-    z_s = sub_num[js]
-    deq_c = (COV_R[z_a] + COV_R[z_s]) * mul + plus
-    if overrides:
-        deq_c = _apply_pair_overrides(deq_c, z_a, z_s, overrides)
-    keep_c = (d_cross > 1e-3) & (d_cross < deq_c)
-    if not np.any(keep_c):
-        cross_pairs = np.empty((0, 2), dtype=np.int32)
-        if return_distances:
-            cross_dists = np.empty(0, dtype=np.float32)
-        return ads_pairs, cross_pairs, ads_dists, cross_dists
-
-    ga = ads_indices[ia[keep_c]]
-    gs = sub_indices[js[keep_c]]
-    lo_c = np.minimum(ga, gs).astype(np.int32)
-    hi_c = np.maximum(ga, gs).astype(np.int32)
-    cross_pairs = np.column_stack([lo_c, hi_c])
-    if return_distances:
-        cross_dists = d_cross[keep_c].astype(np.float32)
-    return ads_pairs, cross_pairs, ads_dists, cross_dists
-
-
-def _count_ads_components(
-    ads_indices: np.ndarray, ads_pairs: np.ndarray
-) -> int:
-    """Count connected components among adsorbate atoms."""
-    n_ads = len(ads_indices)
-    if n_ads == 0:
-        return 0
-    if ads_pairs.size == 0:
-        return n_ads
-    idx_map = {int(a): i for i, a in enumerate(ads_indices.tolist())}
-    parent = list(range(n_ads))
-
-    def find(x: int) -> int:
-        while parent[x] != x:
-            parent[x] = parent[parent[x]]
-            x = parent[x]
-        return x
-
-    for u, v in ads_pairs.tolist():
-        iu = idx_map.get(int(u))
-        iv = idx_map.get(int(v))
-        if iu is None or iv is None:
-            continue
-        ru, rv = find(iu), find(iv)
-        if ru != rv:
-            parent[rv] = ru
-    return len({find(i) for i in range(n_ads)})
 
 
 @overload
@@ -1023,6 +175,7 @@ def local_adsorption_key(
     | None = None,
     reference: SubstrateReference | Atoms | SysGraph | None = None,
     substrate_color: Literal["wl", "cn", "element"] = "wl",
+    substrate_topology: Literal["none", "binding", "shell"] = "none",
     include_hbonds: bool = True,
     hbond_range: tuple[float, float] = (1.25, 2.20),
     hbond_min_angle: float | None = None,
@@ -1044,6 +197,7 @@ def local_adsorption_key(
     | None = None,
     reference: SubstrateReference | Atoms | SysGraph | None = None,
     substrate_color: Literal["wl", "cn", "element"] = "wl",
+    substrate_topology: Literal["none", "binding", "shell"] = "none",
     include_hbonds: bool = True,
     hbond_range: tuple[float, float] = (1.25, 2.20),
     hbond_min_angle: float | None = None,
@@ -1064,6 +218,7 @@ def local_adsorption_key(
     | None = None,
     reference: SubstrateReference | Atoms | SysGraph | None = None,
     substrate_color: Literal["wl", "cn", "element"] = "wl",
+    substrate_topology: Literal["none", "binding", "shell"] = "none",
     include_hbonds: bool = True,
     hbond_range: tuple[float, float] = (1.25, 2.20),
     hbond_min_angle: float | None = None,
@@ -1074,11 +229,18 @@ def local_adsorption_key(
 ) -> str | LocalAdsorptionMotif:
     """Compute the canonical key or motif of the local adsorption graph.
 
-    The local graph keeps all adsorbate atoms together with the substrate atoms
-    directly interacting with them, and omits all substrate-substrate edges so
-    that bond-length fluctuations inside the substrate cannot alter the graph.
-    When ``reference`` is provided with ``method='raw'`` bond perception,
-    substrate-substrate bond perception is skipped entirely.
+    By default (``substrate_topology="none"``), the local graph keeps all
+    adsorbate atoms together with the substrate atoms directly interacting
+    with them and omits substrate-substrate edges so substrate bond-length
+    fluctuations cannot alter the key.
+
+    Setting ``substrate_topology="binding"`` adds the clean-substrate edges
+    among binding substrate atoms (distinguishing adjacent vs separated
+    co-adsorbates), and ``substrate_topology="shell"`` additionally includes
+    the 1-hop clean-substrate neighbourhood of the binding atoms (topologically
+    distinguishing fcc vs hcp hollow sites on close-packed surfaces while
+    remaining immune to substrate relaxation jitter when ``reference`` is
+    supplied).
 
     Args:
         atoms: Relaxed adsorption structure (``ase.Atoms`` or ``SysGraph``).
@@ -1087,6 +249,9 @@ def local_adsorption_key(
         reference: Clean substrate (``SubstrateReference``, ``Atoms``, or
             ``SysGraph``).
         substrate_color: ``"wl"`` (default), ``"cn"``, or ``"element"``.
+        substrate_topology: Clean-substrate edge context added to the local
+            motif: ``"none"`` (default, v4.1.0 compatible), ``"binding"``, or
+            ``"shell"``.
         include_hbonds: Include typed H-bond edges for polar adsorbate H atoms.
         hbond_range: ``(r_min, r_max)`` H-bond distance window in Angstrom.
         hbond_min_angle: Optional minimum ``D-H...A`` angle in degrees
@@ -1106,6 +271,11 @@ def local_adsorption_key(
             "substrate_color must be 'wl', 'cn', or 'element', "
             f"got {substrate_color!r}."
         )
+    if substrate_topology not in ("none", "binding", "shell"):
+        raise ValueError(
+            "substrate_topology must be 'none', 'binding', or 'shell', "
+            f"got {substrate_topology!r}."
+        )
     if hbond_min_angle is not None and not (
         0.0 <= float(hbond_min_angle) <= 180.0
     ):
@@ -1121,6 +291,8 @@ def local_adsorption_key(
     ref_obj: SubstrateReference | None = None
     ref_direct = False
     ref_max_disp = float("inf")
+    mapped: np.ndarray | None = None
+    sub_pairs_local: np.ndarray | None = None
     if len(sub_indices) == 0:
         cn_sub = np.empty(0, dtype=np.int64)
         wl_sub = np.empty(0, dtype=np.int64)
@@ -1140,7 +312,7 @@ def local_adsorption_key(
         cn_sub = ref_obj.cn0[mapped]
         wl_sub = ref_obj.wl_rank[mapped]
     else:
-        sub_pairs = _bond_pairs_general(
+        sub_pairs_local = _bond_pairs_general(
             numbers[sub_indices],
             positions[sub_indices],
             cell,
@@ -1149,7 +321,7 @@ def local_adsorption_key(
             pair_overrides=pair_overrides,
             return_distances=False,
         )
-        cn_sub, wl_sub = _wl_ranks(numbers[sub_indices], sub_pairs)
+        cn_sub, wl_sub = _wl_ranks(numbers[sub_indices], sub_pairs_local)
 
     cn_lookup = np.zeros(n, dtype=np.int64)
     wl_lookup = np.zeros(n, dtype=np.int64)
@@ -1225,24 +397,27 @@ def local_adsorption_key(
         if loc_pairs.size
         else np.zeros(n, dtype=np.int64)
     )
+    cn_stride, wl_stride, ads_offset, hbond_color = _compute_color_strides(
+        numbers, cn_lookup, wl_lookup, deg_loc
+    )
 
     def _sub_color(atom_idx: int) -> int:
         z = int(numbers[atom_idx])
         if substrate_color == "element":
             return z
         if substrate_color == "cn":
-            return _CN_STRIDE * int(cn_lookup[atom_idx]) + z
+            return cn_stride * int(cn_lookup[atom_idx]) + z
         return (
-            _WL_STRIDE * int(wl_lookup[atom_idx])
-            + _CN_STRIDE * int(cn_lookup[atom_idx])
+            wl_stride * int(wl_lookup[atom_idx])
+            + cn_stride * int(cn_lookup[atom_idx])
             + z
         )
 
     def _atom_color(atom_idx: int) -> int:
         if ads_mask[atom_idx]:
             return (
-                _ADS_OFFSET
-                + _CN_STRIDE * int(deg_loc[atom_idx])
+                ads_offset
+                + cn_stride * int(deg_loc[atom_idx])
                 + int(numbers[atom_idx])
             )
         return _sub_color(atom_idx)
@@ -1264,6 +439,39 @@ def local_adsorption_key(
     edges: list[tuple[int, int]] = [
         (v_map[int(u)], v_map[int(v)]) for u, v in loc_pairs.tolist()
     ]
+
+    if substrate_topology != "none" and partners:
+        sub_global_pairs = _clean_substrate_global_pairs(
+            sub_indices=sub_indices,
+            numbers=numbers,
+            positions=positions,
+            cell=cell,
+            pbc=pbc,
+            ref_obj=ref_obj,
+            mapped=mapped,
+            sub_pairs_local=sub_pairs_local,
+            parse_bonds=parse_bonds,
+            pair_overrides=pair_overrides,
+        )
+        if sub_global_pairs.size:
+            if substrate_topology == "binding":
+                for u, v in sub_global_pairs.tolist():
+                    if u in partners_set and v in partners_set:
+                        edges.append((v_map[u], v_map[v]))
+            else:
+                shell_set: set[int] = set(partners_set)
+                for u, v in sub_global_pairs.tolist():
+                    if u in partners_set:
+                        shell_set.add(v)
+                    elif v in partners_set:
+                        shell_set.add(u)
+                for atom in sorted(shell_set - partners_set):
+                    if atom not in v_map:
+                        v_map[atom] = len(colors)
+                        colors.append(_atom_color(atom))
+                for u, v in sub_global_pairs.tolist():
+                    if u in shell_set and v in shell_set:
+                        edges.append((v_map[u], v_map[v]))
 
     hb_sorted: list[tuple[int, int]] = []
     if include_hbonds and len(ads_indices) > 0:
@@ -1294,9 +502,14 @@ def local_adsorption_key(
                 acc_indices = np.flatnonzero(acc_mask)
                 if acc_indices.size:
                     periodic = bool(np.any(pbc & np.any(cell != 0.0, axis=1)))
+                    ref_cell_ok = (
+                        ref_obj is not None
+                        and ref_direct
+                        and ref_obj.matches_cell(cell, pbc)
+                    )
                     full_c, inv_c, ortho_c, svec_c, sreach_c, hh_c = (
                         ref_obj._get_cell_info()
-                        if ref_obj is not None and ref_direct
+                        if ref_cell_ok and ref_obj is not None
                         else (None, None, None, None, 0.0, 0.0)
                     )
                     if len(h_list) * len(acc_indices) <= 256:
@@ -1398,7 +611,7 @@ def local_adsorption_key(
                             v_map[acc_atom] = len(colors)
                             colors.append(_atom_color(acc_atom))
                         hb_node = len(colors)
-                        colors.append(_HBOND_COLOR)
+                        colors.append(hbond_color)
                         edges.append((v_map[h_atom], hb_node))
                         edges.append((hb_node, v_map[acc_atom]))
 
@@ -1421,6 +634,20 @@ def local_adsorption_key(
     )
 
 
+def _local_key_batch_worker(
+    item: tuple[Any, Any],
+    state: tuple[SubstrateReference | None, dict[str, Any]],
+) -> Any:
+    structure, mask = item
+    ref_obj, kwargs = state
+    return local_adsorption_key(
+        structure,
+        is_adsorbate=mask,
+        reference=ref_obj,
+        **kwargs,
+    )
+
+
 @overload
 def local_adsorption_keys(
     structures: Iterable[Atoms | SysGraph],
@@ -1428,10 +655,12 @@ def local_adsorption_keys(
     is_adsorbate: np.ndarray
     | Sequence[bool]
     | Sequence[int]
+    | Sequence[Any]
     | int
     | None = None,
     reference: SubstrateReference | Atoms | SysGraph | None = None,
     substrate_color: Literal["wl", "cn", "element"] = "wl",
+    substrate_topology: Literal["none", "binding", "shell"] = "none",
     include_hbonds: bool = True,
     hbond_range: tuple[float, float] = (1.25, 2.20),
     hbond_min_angle: float | None = None,
@@ -1439,7 +668,7 @@ def local_adsorption_keys(
     pair_overrides: Mapping[tuple[int, int], float] | None = None,
     method: Literal["bliss", "nauty", "wl"] = "bliss",
     return_details: Literal[False] = False,
-    workers: int = 1,
+    workers: int | None = 1,
     backend: str = "auto",
 ) -> list[str]: ...
 
@@ -1451,10 +680,12 @@ def local_adsorption_keys(
     is_adsorbate: np.ndarray
     | Sequence[bool]
     | Sequence[int]
+    | Sequence[Any]
     | int
     | None = None,
     reference: SubstrateReference | Atoms | SysGraph | None = None,
     substrate_color: Literal["wl", "cn", "element"] = "wl",
+    substrate_topology: Literal["none", "binding", "shell"] = "none",
     include_hbonds: bool = True,
     hbond_range: tuple[float, float] = (1.25, 2.20),
     hbond_min_angle: float | None = None,
@@ -1462,7 +693,7 @@ def local_adsorption_keys(
     pair_overrides: Mapping[tuple[int, int], float] | None = None,
     method: Literal["bliss", "nauty", "wl"] = "bliss",
     return_details: Literal[True],
-    workers: int = 1,
+    workers: int | None = 1,
     backend: str = "auto",
 ) -> list[LocalAdsorptionMotif]: ...
 
@@ -1473,10 +704,12 @@ def local_adsorption_keys(
     is_adsorbate: np.ndarray
     | Sequence[bool]
     | Sequence[int]
+    | Sequence[Any]
     | int
     | None = None,
     reference: SubstrateReference | Atoms | SysGraph | None = None,
     substrate_color: Literal["wl", "cn", "element"] = "wl",
+    substrate_topology: Literal["none", "binding", "shell"] = "none",
     include_hbonds: bool = True,
     hbond_range: tuple[float, float] = (1.25, 2.20),
     hbond_min_angle: float | None = None,
@@ -1484,14 +717,15 @@ def local_adsorption_keys(
     pair_overrides: Mapping[tuple[int, int], float] | None = None,
     method: Literal["bliss", "nauty", "wl"] = "bliss",
     return_details: bool = False,
-    workers: int = 1,
+    workers: int | None = 1,
     backend: str = "auto",
 ) -> list[str] | list[LocalAdsorptionMotif]:
     """Compute local adsorption keys (or motifs) for many structures.
 
     Precomputes ``SubstrateReference`` once and reuses its cached ``MICKDTree``
     across all frames when ``workers=1`` (zero process startup overhead).
-    With ``workers != 1``, delegates to :mod:`graphatoms.parallel`.
+    With ``workers != 1``, executes via :mod:`graphatoms._exec` so the clean
+    substrate reference is broadcast once per worker.
     """
     seq = list(structures)
     if not seq:
@@ -1505,39 +739,45 @@ def local_adsorption_keys(
             pair_overrides=pair_overrides,
         )
     )
-    if workers == 1 or len(seq) <= 1:
+    masks = _expand_is_adsorbate_masks(is_adsorbate, len(seq))
+    worker_kwargs: dict[str, Any] = {
+        "substrate_color": substrate_color,
+        "substrate_topology": substrate_topology,
+        "include_hbonds": include_hbonds,
+        "hbond_range": hbond_range,
+        "hbond_min_angle": hbond_min_angle,
+        "parse_bonds": parse_bonds,
+        "pair_overrides": pair_overrides,
+        "method": method,
+        "return_details": return_details,
+    }
+    if (workers == 1 or len(seq) <= 1) and backend in (
+        "auto",
+        "serial",
+        "thread",
+        "threads",
+        "process",
+        "multiprocessing",
+        "joblib",
+    ):
         return [
             local_adsorption_key(
                 item,
-                is_adsorbate=is_adsorbate,
+                is_adsorbate=mask,
                 reference=ref_obj,
-                substrate_color=substrate_color,
-                include_hbonds=include_hbonds,
-                hbond_range=hbond_range,
-                hbond_min_angle=hbond_min_angle,
-                parse_bonds=parse_bonds,
-                pair_overrides=pair_overrides,
-                method=method,
-                return_details=return_details,  # type: ignore[call-overload]
+                **worker_kwargs,
             )
-            for item in seq
+            for item, mask in zip(seq, masks, strict=True)
         ]
-    from graphatoms.parallel import local_adsorption_keys as _par_local_keys
+    from graphatoms._exec import _run_map
 
-    return _par_local_keys(
-        seq,
-        is_adsorbate=is_adsorbate,
-        reference=ref_obj,
-        substrate_color=substrate_color,
-        include_hbonds=include_hbonds,
-        hbond_range=hbond_range,
-        hbond_min_angle=hbond_min_angle,
-        parse_bonds=parse_bonds,
-        pair_overrides=pair_overrides,
-        method=method,
-        return_details=return_details,
+    return _run_map(
+        _local_key_batch_worker,
+        list(zip(seq, masks, strict=True)),
         workers=workers,
         backend=backend,
+        default_auto="multiprocessing",
+        shared_state=(ref_obj, worker_kwargs),
     )
 
 
@@ -1551,15 +791,18 @@ def rigid_substrate_bliss_key(
     | int
     | None = None,
     distance_digits: int | None = None,
+    distance_mode: Literal["star", "edge"] = "star",
     parse_bonds: Mapping[str, Any] | None = None,
     pair_overrides: Mapping[tuple[int, int], float] | None = None,
     method: Literal["bliss", "bliss_sparse", "nauty"] = "bliss",
 ) -> str:
     """Compute a full-system canonical key reusing clean-substrate bonds.
 
-    When the substrate is rigid (or nearly rigid), reuses ``reference.pairs0``
-    and ``reference.dist0`` and computes only adsorbate-adsorbate and
-    adsorbate-substrate bonds/distances, producing a key byte-identical to
+    When the substrate is rigid (or nearly rigid) and both the bond rule and
+    periodic cell match ``reference``, reuses ``reference.pairs0`` (and
+    ``reference.dist0`` when displacements are ``< 1e-12 A``) and computes
+    only adsorbate-adsorbate and adsorbate-substrate bonds/distances,
+    producing a key byte-identical to
     ``SysGraph.from_ase(...).get_canonical_key(method, distance_digits=...)``
     with zero Pydantic model construction.
     """
@@ -1582,6 +825,10 @@ def rigid_substrate_bliss_key(
         and (not need_dist or reference.dist0 is not None)
         and max_disp < 1e-4
         and is_direct
+        and reference.matches_bond_rule(
+            parse_bonds=parse_bonds, pair_overrides=pair_overrides
+        )
+        and reference.matches_cell(cell, pbc)
     )
     if can_reuse_sub:
         assert reference.pairs0 is not None  # noqa: S101
@@ -1592,11 +839,29 @@ def rigid_substrate_bliss_key(
                     sub_indices[reference.pairs0[:, 1]],
                 ]
             ).astype(np.int32)
-            sub_dists = (
-                reference.dist0.astype(np.float32, copy=False)
-                if need_dist and reference.dist0 is not None
-                else None
-            )
+            if need_dist:
+                if max_disp < 1e-12 and reference.dist0 is not None:
+                    sub_dists: np.ndarray | None = reference.dist0.astype(
+                        np.float32, copy=False
+                    )
+                else:
+                    fc, inv_c, ortho_c, svec_c, sreach_c, hh_c = (
+                        reference._get_cell_info()
+                    )
+                    sub_dists = _mic_pair_distances(
+                        positions[sub_pairs[:, 0]],
+                        positions[sub_pairs[:, 1]],
+                        cell,
+                        pbc,
+                        full=fc,
+                        inv_full=inv_c,
+                        is_ortho=ortho_c,
+                        shift_vecs=svec_c,
+                        shift_reach=sreach_c,
+                        half_h_min=hh_c,
+                    ).astype(np.float32)
+            else:
+                sub_dists = None
         else:
             sub_pairs = np.empty((0, 2), dtype=np.int32)
             sub_dists = np.empty(0, dtype=np.float32) if need_dist else None
@@ -1669,6 +934,7 @@ def rigid_substrate_bliss_key(
         method=method,
         distances=all_dists,
         distance_digits=distance_digits,
+        distance_mode=distance_mode,
     )
 
 
@@ -1727,3 +993,6 @@ def marked_core_key(
     if core.size:
         colors[np.unique(core)] += _CORE_OFFSET
     return _canonical_digest(n, pairs, colors, method=method)
+
+
+__all_internal__ = (_strip_to_atoms,)

@@ -17,16 +17,15 @@ _ENCODING = "latin1"
 def __convert2str(x: Any) -> str:
     if isinstance(x, np.ndarray):
         return x.tobytes().decode(_ENCODING)
-    else:
-        return str(x)
+    return str(x)
 
 
 NDArray = Annotated[
     _NDArray,
     PlainSerializer(__convert2str, return_type=str, when_used="json"),
-    # # for pyarrow compatibility, we need to convert bytes to str
-    # #                   for numpy.ndarray before serialization.
-    WithJsonSchema({"type": str}, mode="serialization"),
+    # Valid JSON Schema string type; arrow_schema maps serialization "string"
+    # directly to pa.string().
+    WithJsonSchema({"type": "string"}, mode="serialization"),
 ]
 if TYPE_CHECKING:
     from numpy.typing import NDArray
@@ -37,18 +36,19 @@ def __convert2numpy(
     dtype: Any = "float",
     shape: Sequence[int] = (-1,),
 ) -> _NDArray:
-    """Convert a string or bytes or array-like object to a numpy array.
+    """Convert a string, bytes, or array-like object to a read-only ndarray.
 
     Raises:
-        KeyError: If the input value is a scalar number.
+        ValueError: If the input value is a scalar number or cannot be
+            reshaped/decoded cleanly.
     """
     if isinstance(x, bytes | str):
-        x = x.encode(_ENCODING) if isinstance(x, str) else x
-        arr = np.frombuffer(x, np.dtype(dtype)).reshape(shape).copy()
+        raw = x.encode(_ENCODING) if isinstance(x, str) else x
+        arr = np.frombuffer(raw, np.dtype(dtype)).reshape(shape).copy()
     elif np.isscalar(x):
-        raise KeyError(
+        raise ValueError(
             f"Invalid input value: {x}({type(x)})."
-            " The scalar value is not supported."
+            " Scalar values are not supported for array fields."
         )
     else:
         # Always copy: the models are frozen, so they must not share memory

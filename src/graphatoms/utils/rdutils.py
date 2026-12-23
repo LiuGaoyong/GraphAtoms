@@ -1,22 +1,50 @@
+from contextlib import suppress
 from functools import lru_cache, reduce
 
 import numpy as np
 from ase import Atoms
 from ase.data import chemical_symbols as AN2ELEM
+from ase.data import vdw_radii as ASE_VDW_R
 from rdkit import Chem
 from rdkit.Chem import AllChem, rdDetermineBonds, rdFreeSASA  # type: ignore
 from rdkit.Chem import Mol as RDMol  # type: ignore
 from scipy import sparse as sp
 
+__all__ = [
+    "get_adjacency_by_rdkit",
+    "get_atomic_sasa",
+    "get_rdmol",
+    "get_sasa_radii",
+    "get_sdf_str",
+    "get_smiles",
+    "get_xyz_str",
+    "rdmol2ase",
+    "rdmol2smiles",
+    "smiles2rdmol",
+]
 
-def _handle_with_bond_order(value) -> int:
-    if abs(value - int(value)) < 1e-3:
-        value = int(value)
-    elif abs(value - 1.5) < 1e-3:  # aromatic
-        value = 4
-    else:
+
+def _handle_with_bond_order(value: float | int) -> int:
+    val = float(value)
+    if not np.isfinite(val):
         raise ValueError(f"Invalid bond order {value} for bond.")
-    return value
+    rounded = round(val)
+    if abs(val - rounded) < 1e-3 and rounded in (0, 1, 2, 3, 4):
+        return int(rounded)
+    if abs(val - 1.5) < 1e-3:  # aromatic
+        return 4
+    raise ValueError(f"Invalid bond order {value} for bond.")
+
+
+def _parse_bond_orders(order: np.ndarray | list[float]) -> np.ndarray:
+    arr = np.asarray(order, dtype=float).ravel()
+    if arr.size == 0:
+        return np.empty(0, dtype=int)
+    return np.fromiter(
+        (_handle_with_bond_order(v) for v in arr.tolist()),
+        dtype=int,
+        count=arr.size,
+    )
 
 
 #############################################################################
@@ -39,28 +67,46 @@ def get_sdf_str(
         raise ValueError("numbers, source and target must be 1D arrays.")
     if source.shape[0] != target.shape[0]:
         raise ValueError("source and target must have the same length.")
-    if order is None:
-        order = np.zeros_like(source)
-    else:
-        order = np.vectorize(_handle_with_bond_order)(order)
-    assert isinstance(order, np.ndarray), (type(order), order)  # noqa: S101 - type narrowing
     n_atoms = numbers.shape[0]
-    _bonds = np.sort(np.column_stack([source, target]), axis=1)
-    _idx = _bonds[:, 0] * n_atoms + _bonds[:, 1]
-    _, i = np.unique(_idx, return_index=True)
-    source = source[i]
-    target = target[i]
-    order = order[i]
-    n_bonds = source.shape[0]
-    if n_atoms == 0 or n_bonds == 0:
+    if source.shape[0] and (
+        int(source.min()) < 0
+        or int(target.min()) < 0
+        or int(source.max()) >= n_atoms
+        or int(target.max()) >= n_atoms
+    ):
+        raise ValueError("bond indices out of range.")
+    if np.any(source == target):
+        raise ValueError("Self-loop bond is not allowed.")
+    if order is None:
+        # MDL V3000 requires valid bond type codes (1=single, not 0).
+        order_arr = np.ones_like(source, dtype=int)
+    else:
+        order_arr = _parse_bond_orders(order)
+        if order_arr.shape[0] != source.shape[0]:
+            raise ValueError("order must have the same length as source.")
+    if n_atoms == 0 or source.shape[0] == 0:
         raise ValueError(
             f"Need at least one atom and one bond, got {n_atoms} atoms "
-            f"and {n_bonds} bonds."
+            f"and {source.shape[0]} bonds."
         )
+    _bonds = np.sort(np.column_stack([source, target]), axis=1)
+    _idx = _bonds[:, 0] * n_atoms + _bonds[:, 1]
+    _, uniq_i = np.unique(_idx, return_index=True)
+    source = source[uniq_i]
+    target = target[uniq_i]
+    order_arr = order_arr[uniq_i]
+    n_bonds = source.shape[0]
     na, nb = np.array(np.log10([n_atoms, n_bonds]) + 1, dtype=int)
     if geometry is None:
         rng = np.random.default_rng()
         geometry = rng.random((n_atoms, 3))
+    else:
+        geometry = np.asarray(geometry, dtype=float)
+        if geometry.shape != (n_atoms, 3):
+            raise ValueError(
+                f"geometry must have shape ({n_atoms}, 3), "
+                f"got {geometry.shape}."
+            )
 
     # Header
     content = ""
@@ -70,15 +116,17 @@ def get_sdf_str(
 
     # Counts
     content += "  0  0  0     0  0            999 V3000\n"
-    content += "M  V30 BEGIN CTAB\n"
+    content += "M  V3000 BEGIN CTAB\n" if False else "M  V30 BEGIN CTAB\n"
     content += f"M  V30 COUNTS {n_atoms} {n_bonds} 0 0 0\n"
 
     # Atom block
     content += "M  V30 BEGIN ATOM\n"
-    elem = np.vectorize(lambda z: AN2ELEM[z].ljust(2))(numbers)
-    x = np.char.rjust(np.char.mod("%.4f", geometry[:, 0]), 10)
-    y = np.char.rjust(np.char.mod("%.4f", geometry[:, 1]), 10)
-    z = np.char.rjust(np.char.mod("%.4f", geometry[:, 2]), 10)
+    elem = np.array(
+        [AN2ELEM[int(z)].ljust(2) for z in numbers.tolist()], dtype=str
+    )
+    x = np.char.mod(" %10.4f", geometry[:, 0])
+    y = np.char.mod(" %10.4f", geometry[:, 1])
+    z = np.char.mod(" %10.4f", geometry[:, 2])
     idxs = np.char.mod(f"%{na}d ", np.arange(1, n_atoms + 1))
     _data = ["M  V30 ", idxs, elem, x, y, z, " 0\n"]
     content += "".join(reduce(np.char.add, _data))
@@ -89,7 +137,7 @@ def get_sdf_str(
     idxs = np.char.mod(f"%{nb}d ", np.arange(1, n_bonds + 1))
     i = np.char.mod(f"%{na}d ", source + 1)
     j = np.char.mod(f"%{na}d ", target + 1)
-    o = np.char.mod("%d ", order)
+    o = np.char.mod("%d ", order_arr)
     _data = ["M  V30 ", idxs, o, i, j, " \n"]
     content += "".join(reduce(np.char.add, _data))
     content += "M  V30 END BOND\n"
@@ -107,19 +155,24 @@ def get_xyz_str(
     geometry: np.ndarray,
 ) -> str:
     """Convert XYZ file string from the given data."""
-    content = ""
-    content += f"{numbers.shape[0]}\n"
-    content += "\n"  # title
+    nums = np.asarray(numbers, dtype=int).ravel()
+    geom = np.asarray(geometry, dtype=float).reshape(-1, 3)
+    if len(nums) != len(geom):
+        raise ValueError(
+            f"numbers length ({len(nums)}) does not match "
+            f"geometry ({len(geom)})."
+        )
+    content = f"{len(nums)}\n\n"
+    if len(nums) == 0:
+        return content
 
-    # Atom block
-    elem = np.vectorize(lambda z: AN2ELEM[z].ljust(2))(numbers)
-    x = np.char.rjust(np.char.mod("%.4f", geometry[:, 0]), 10)
-    y = np.char.rjust(np.char.mod("%.4f", geometry[:, 1]), 10)
-    z = np.char.rjust(np.char.mod("%.4f", geometry[:, 2]), 10)
-    content += "".join(
-        reduce(np.char.add, [" ", elem, "   ", x, y, z, "\n"])
-    )  # + '\n'
-
+    elem = np.array(
+        [AN2ELEM[int(z)].ljust(2) for z in nums.tolist()], dtype=str
+    )
+    x = np.char.mod(" %10.4f", geom[:, 0])
+    y = np.char.mod(" %10.4f", geom[:, 1])
+    z = np.char.mod(" %10.4f", geom[:, 2])
+    content += "".join(reduce(np.char.add, [" ", elem, "  ", x, y, z, "\n"]))
     return content
 
 
@@ -153,17 +206,18 @@ def _get_rdmol_without_bonds(
     rwmol.AddConformer(conf, assignId=True)
     rdmol = rwmol.GetMol()
 
-    if infer_order:
-        rdDetermineBonds.DetermineBonds(
-            rdmol,
-            covFactor=cov_factor,
-            charge=charge,
-        )
-    elif infer_bond:
-        rdDetermineBonds.DetermineConnectivity(
-            rdmol,
-            covFactor=cov_factor,
-        )
+    if n > 0:
+        if infer_order:
+            rdDetermineBonds.DetermineBonds(
+                rdmol,
+                covFactor=cov_factor,
+                charge=charge,
+            )
+        elif infer_bond:
+            rdDetermineBonds.DetermineConnectivity(
+                rdmol,
+                covFactor=cov_factor,
+            )
 
     return rdmol
 
@@ -192,7 +246,7 @@ def _get_rdmol_with_bonds(
         raise ValueError("bond indices out of range.")
     rwmol = Chem.RWMol()
     for z in numbers.tolist():
-        atom = Chem.Atom(z)
+        atom = Chem.Atom(int(z))
         rwmol.AddAtom(atom)
     if geometry is None:
         geom = np.zeros((len(numbers), 3), dtype=float)
@@ -210,7 +264,9 @@ def _get_rdmol_with_bonds(
     if order is None:
         orders = np.zeros(source.shape[0], dtype=int)
     else:
-        orders = np.vectorize(_handle_with_bond_order)(order)
+        orders = _parse_bond_orders(order)
+        if orders.shape[0] != source.shape[0]:
+            raise ValueError("order must have the same length as source.")
     bond_types = {
         0: Chem.BondType.UNSPECIFIED,
         1: Chem.BondType.SINGLE,
@@ -233,7 +289,7 @@ def _get_rdmol_with_bonds(
         bt = bond_types.get(int(o), Chem.BondType.UNSPECIFIED)
         rwmol.AddBond(int(i), int(j), bt)
     rdmol = rwmol.GetMol()
-    if infer_order:
+    if infer_order and len(numbers) > 0:
         rdDetermineBonds.DetermineBondOrders(rdmol, charge=charge)
     return rdmol
 
@@ -260,45 +316,54 @@ def get_rdmol(
                 infer_order=infer_order,
                 charge=charge,
             )
-        else:
-            return _get_rdmol_with_bonds(
-                numbers=numbers,
-                geometry=geometry,
-                source=source,
-                target=target,
-                order=order,
-            )
-    else:
-        if not isinstance(geometry, np.ndarray):
-            raise ValueError(
-                "geometry must be given when source or target is None."
-            )
-        return _get_rdmol_without_bonds(
+        return _get_rdmol_with_bonds(
             numbers=numbers,
             geometry=geometry,
-            infer_bond=infer_bond,
-            infer_order=infer_order,
-            cov_factor=cov_factor,
-            charge=charge,
+            source=source,
+            target=target,
+            order=order,
         )
+    if geometry is None:
+        raise ValueError(
+            "geometry must be given when source or target is None."
+        )
+    return _get_rdmol_without_bonds(
+        numbers=numbers,
+        geometry=np.asarray(geometry, dtype=float),
+        infer_bond=infer_bond,
+        infer_order=infer_order,
+        cov_factor=cov_factor,
+        charge=charge,
+    )
 
 
 def rdmol2smiles(rdmol: RDMol, canonical: bool = True) -> str:
-    """Convert RDKit Mol object as SMILES string."""
-    result = Chem.MolToSmiles(rdmol)  # type: ignore
+    """Convert RDKit Mol object to a SMILES string."""
+    result = str(Chem.MolToSmiles(rdmol, canonical=bool(canonical)))  # type: ignore
     if canonical:
-        result = Chem.CanonSmiles(result)  # type: ignore
+        with suppress(Exception):
+            result = str(Chem.CanonSmiles(result))  # type: ignore
     return result
 
 
-def smiles2rdmol(smi: str) -> RDMol:
-    """Convert SMILES string as RDKit Mol object."""
+def smiles2rdmol(smi: str, *, random_seed: int = 0xF00D) -> RDMol:
+    """Convert SMILES string to a deterministic 3D RDKit Mol object."""
     mol = Chem.MolFromSmiles(str(smi))  # type: ignore
     if mol is None:
         raise ValueError(f"Invalid SMILES string: {smi!r}.")
     rdmol = Chem.AddHs(mol)  # type: ignore
-    AllChem.EmbedMolecule(rdmol, useRandomCoords=True)  # type: ignore
-    AllChem.MMFFOptimizeMolecule(rdmol)  # type: ignore
+    status = AllChem.EmbedMolecule(  # type: ignore
+        rdmol,
+        useRandomCoords=True,
+        randomSeed=int(random_seed),
+    )
+    if status != 0:
+        raise ValueError(f"Failed to embed 3D coordinates for SMILES {smi!r}.")
+    opt_status = AllChem.MMFFOptimizeMolecule(rdmol)  # type: ignore
+    if opt_status == -1:
+        # MMFF94 is undefined for metals/noble gases; fall back to UFF.
+        with suppress(Exception):
+            AllChem.UFFOptimizeMolecule(rdmol)  # type: ignore
     return rdmol
 
 
@@ -314,14 +379,28 @@ def get_smiles(
     """Convert SMILES string from the given data."""
     if (source is not None) and (target is not None):
         if order is None:
-            rdmol = _get_rdmol_with_bonds(
-                numbers=numbers,
-                geometry=geometry,
-                source=source,
-                target=target,
-                infer_order=True,
-                charge=charge,
-            )
+            try:
+                rdmol = _get_rdmol_with_bonds(
+                    numbers=numbers,
+                    geometry=geometry,
+                    source=source,
+                    target=target,
+                    infer_order=True,
+                    charge=charge,
+                )
+            except ValueError:
+                # Open-shell radicals (NO, OH, CH3) and transition metals
+                # (Pd2, Pt) lack closed-shell RDKit valences; fall back to
+                # single-bond connectivity instead of failing.
+                src_arr = np.asarray(source, dtype=int).reshape(-1)
+                rdmol = _get_rdmol_with_bonds(
+                    numbers=numbers,
+                    geometry=geometry,
+                    source=src_arr,
+                    target=target,
+                    order=np.ones(len(src_arr), dtype=int),
+                    infer_order=False,
+                )
         else:
             rdmol = _get_rdmol_with_bonds(
                 numbers=numbers,
@@ -335,13 +414,22 @@ def get_smiles(
             raise ValueError(
                 "geometry must be given when source or target is None."
             )
-        rdmol = _get_rdmol_without_bonds(
-            numbers=numbers,
-            geometry=geometry,
-            infer_bond=True,
-            infer_order=True,
-            charge=charge,
-        )
+        try:
+            rdmol = _get_rdmol_without_bonds(
+                numbers=numbers,
+                geometry=geometry,
+                infer_bond=True,
+                infer_order=True,
+                charge=charge,
+            )
+        except ValueError:
+            rdmol = _get_rdmol_without_bonds(
+                numbers=numbers,
+                geometry=geometry,
+                infer_bond=True,
+                infer_order=False,
+                charge=charge,
+            )
 
     return rdmol2smiles(rdmol=rdmol, canonical=canonical)
 
@@ -396,16 +484,32 @@ def get_adjacency_by_rdkit(
 
 @lru_cache(maxsize=256)
 def _default_sasa_radius(z: int) -> float:
-    """Return rdFreeSASA's default atomic radius for an unbonded element Z."""
-    rw = Chem.RWMol()
-    rw.AddAtom(Chem.Atom(int(z)))
-    mol = rw.GetMol()
-    radii = rdFreeSASA.classifyAtoms(mol)
-    return float(radii[0])
+    """Return the van der Waals radius (in A) for atomic number ``z``.
+
+    Uses RDKit's periodic-table van der Waals radius (which covers all standard
+    elements including transition metals, unlike protein-only
+    ``rdFreeSASA.classifyAtoms`` which returns ``0.0`` without PDB residue
+    metadata), falling back to ASE's tabulated vdW radius and finally ``1.7`` A.
+    """
+    zi = int(z)
+    if zi <= 0:
+        raise ValueError(f"Atomic number must be positive, got {z}.")
+    pt = Chem.GetPeriodicTable()
+    try:
+        r = float(pt.GetRvdw(zi))
+        if np.isfinite(r) and r > 0.0:
+            return r
+    except RuntimeError:
+        pass
+    if zi < len(ASE_VDW_R):
+        r_ase = float(ASE_VDW_R[zi])
+        if np.isfinite(r_ase) and r_ase > 0.0:
+            return r_ase
+    return 1.7
 
 
 def get_sasa_radii(numbers: np.ndarray) -> list[float]:
-    """Return rdFreeSASA atomic radii for unbonded atomic numbers."""
+    """Return element van der Waals radii (in A) for SASA calculations."""
     return [_default_sasa_radius(int(z)) for z in np.asarray(numbers).tolist()]
 
 
@@ -417,10 +521,15 @@ def get_atomic_sasa(
     copy: bool = True,
 ) -> list[float]:
     """Return the atomic SASA (in A^2) of the given ``rdmol``."""
+    if rdmol.GetNumAtoms() == 0:
+        return []
     work = rdmol.__copy__() if copy else rdmol
-    atom_radii = (
-        rdFreeSASA.classifyAtoms(work) if radii is None else list(radii)
-    )
+    if radii is None:
+        atom_radii = [
+            _default_sasa_radius(a.GetAtomicNum()) for a in work.GetAtoms()
+        ]
+    else:
+        atom_radii = [float(r) for r in radii]
     if probe_radius == 1.4:
         rdFreeSASA.CalcSASA(work, atom_radii)
     else:

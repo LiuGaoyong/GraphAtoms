@@ -18,6 +18,8 @@ if TYPE_CHECKING:
 
 T_Graph = TypeVar("T_Graph", bound=SysGraph)
 
+__all__ = ["AseH5DB"]
+
 
 def _h5py():
     try:
@@ -27,6 +29,14 @@ def _h5py():
             "The HDF5 database needs h5py: pip install graphatoms[hdf5]"
         ) from err
     return h5py
+
+
+def _validate_h5_key(key: str) -> None:
+    if not isinstance(key, str) or not key or "/" in key or "\x00" in key:
+        raise ValueError(
+            f"Invalid HDF5 record key {key!r}: must be a non-empty string "
+            "without '/' or NUL characters."
+        )
 
 
 class AseH5DB(DatabaseABC):
@@ -62,6 +72,7 @@ class AseH5DB(DatabaseABC):
             raise FileExistsError(
                 f"{path} already exists; pass append=True to add to it."
             )
+        path.parent.mkdir(parents=True, exist_ok=True)
         if not path.exists():
             with h5py.File(path, "w", libver="latest"):
                 pass
@@ -75,11 +86,20 @@ class AseH5DB(DatabaseABC):
 
     def __open(self, mode: str = "r") -> "h5py.File":
         h5py = _h5py()
-        if mode == "r":
-            return h5py.File(
-                self.__path, "r", libver="latest", swmr=True, locking=False
-            )
-        return h5py.File(self.__path, mode, libver="latest", locking=False)
+        return h5py.File(self.__path, mode, libver="latest")
+
+    @override
+    def close(self) -> None:
+        """Close any active persistent session handle."""
+        with self.__lock:
+            if self.__session_file is not None:
+                if self.__session_mode == "a":
+                    with contextlib.suppress(Exception):
+                        self.__session_file.flush()
+                self.__session_file.close()
+                self.__session_file = None
+                self.__session_mode = None
+                self.__session_depth = 0
 
     @contextlib.contextmanager
     def session(self, mode: Literal["r", "a"] = "r") -> Iterator["AseH5DB"]:
@@ -87,11 +107,9 @@ class AseH5DB(DatabaseABC):
         if mode not in ("r", "a"):
             raise ValueError(f"mode must be 'r' or 'a', got {mode!r}.")
         with self.__lock:
-            opened_here = False
             if self.__session_depth == 0:
                 self.__session_file = self.__open(mode)
                 self.__session_mode = mode
-                opened_here = True
             elif mode == "a" and self.__session_mode == "r":
                 raise ValueError(
                     "Cannot open a write session inside a read-only session."
@@ -101,8 +119,11 @@ class AseH5DB(DatabaseABC):
             yield self
         finally:
             with self.__lock:
-                self.__session_depth -= 1
-                if opened_here and self.__session_file is not None:
+                self.__session_depth = max(0, self.__session_depth - 1)
+                if (
+                    self.__session_depth == 0
+                    and self.__session_file is not None
+                ):
                     if self.__session_mode == "a":
                         self.__session_file.flush()
                     self.__session_file.close()
@@ -128,6 +149,21 @@ class AseH5DB(DatabaseABC):
             raise TypeError(f"Expected an HDF5 group, got {type(group)}.")
         dct = {k: group[k][()] for k in group.keys()}  # type: ignore[index]  # noqa: SIM118
         return cls.from_dict(dct, parse_bonds=None)
+
+    @staticmethod
+    def __read_group_atoms(group: Any) -> Atoms:
+        if not isinstance(group, _h5py().Group):
+            raise TypeError(f"Expected an HDF5 group, got {type(group)}.")
+        dct: dict[str, Any] = {
+            k: group[k][()]  # type: ignore[index]
+            for k in group.keys()  # noqa: SIM118
+        }
+        atoms = SysGraph.from_dict(dct, parse_bonds=None).to_ase()
+        if "symmetry_number" in dct:
+            atoms.info["symmetry_number"] = int(dct["symmetry_number"])
+        if "spin" in dct:
+            atoms.info["spin"] = float(dct["spin"])
+        return atoms
 
     @override
     def __len__(self) -> int:
@@ -181,7 +217,13 @@ class AseH5DB(DatabaseABC):
 
     @override
     def __getitem__(self, key: str) -> Atoms:
-        return self.get_graph(key).to_ase()
+        with self.__lock:
+            if key not in self.__keys:
+                raise KeyError(key)
+            with self._file_handle("r") as f:
+                if key not in f:
+                    raise KeyError(key)
+                return self.__read_group_atoms(f[key])
 
     @override
     def _check_same(
@@ -202,7 +244,7 @@ class AseH5DB(DatabaseABC):
     def allthing(self) -> Mapping[str, Atoms]:
         with self.__lock, self._file_handle("r") as f:
             return {
-                key: self.__read_group_graph(f[key], SysGraph).to_ase()
+                key: self.__read_group_atoms(f[key])
                 for key in f.keys()  # noqa: SIM118 - typed as str
             }
 
@@ -214,10 +256,21 @@ class AseH5DB(DatabaseABC):
     def _save_many(
         self, items: list[tuple[str, SysGraph]], *, workers: int = 1
     ) -> None:
+        for key, _ in items:
+            _validate_h5_key(key)
         with self.__lock, self._file_handle("a") as f:
             for key, value in items:
+                payload = value.to_dict()
+                if key in f:
+                    del f[key]
+                    self.__keys.discard(key)
                 group = f.create_group(key)
-                for k, v in value.to_dict().items():
-                    group.create_dataset(k, data=v)
+                try:
+                    for k, v in payload.items():
+                        group.create_dataset(k, data=v)
+                except BaseException:
+                    with contextlib.suppress(Exception):
+                        del f[key]
+                    raise
+                self.__keys.add(key)
             f.flush()
-            self.__keys.update(key for key, _ in items)

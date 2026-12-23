@@ -24,7 +24,7 @@ from pydantic.fields import FieldInfo
 
 BaseModelType = TypeVar("BaseModelType", bound=BaseModel)
 EnumType = TypeVar("EnumType", bound=EnumMeta)
-__all__ = ["get_pyarrow_schema"]
+__all__ = ["SchemaCreationError", "Settings", "get_pyarrow_schema"]
 
 
 class SchemaCreationError(Exception):
@@ -32,6 +32,8 @@ class SchemaCreationError(Exception):
 
 
 class Settings(NamedTuple):
+    """Options controlling Pydantic-to-PyArrow schema conversion."""
+
     allow_losing_tz: bool
     by_alias: bool
     exclude_fields: bool
@@ -47,6 +49,13 @@ FIELD_MAP = {
     datetime.time: pa.time64("us"),
 }
 
+_JSON_SCHEMA_TYPE_MAP: dict[str, pa.DataType] = {
+    "string": pa.string(),
+    "boolean": pa.bool_(),
+    "integer": pa.int64(),
+    "number": pa.float64(),
+}
+
 # Timezone aware datetimes will lose their timezone information
 # (but be correctly converted to UTC) when converted to pyarrow.
 # Pyarrow does support having an entire column in a single timezone,
@@ -60,14 +69,14 @@ LOSING_TZ_TYPES = {
 def _get_int_type(metadata: list[Any]) -> pa.DataType:
     min_value: int | None = None
     for el in metadata:
-        if isinstance(el, Gt):
-            if el.gt is not None and not isinstance(el.gt, int):
+        if isinstance(el, Gt) and el.gt is not None:
+            if not isinstance(el.gt, int) or isinstance(el.gt, bool):
                 raise SchemaCreationError("Gt metadata must be int")
-            min_value = el.gt
-        elif isinstance(el, Ge):
-            if el.ge is not None and not isinstance(el.ge, int):
+            min_value = el.gt if min_value is None else max(min_value, el.gt)
+        elif isinstance(el, Ge) and el.ge is not None:
+            if not isinstance(el.ge, int) or isinstance(el.ge, bool):
                 raise SchemaCreationError("Ge metadata must be int")
-            min_value = el.ge
+            min_value = el.ge if min_value is None else max(min_value, el.ge)
 
     if min_value is not None and min_value >= 0:
         return pa.uint64()
@@ -101,15 +110,21 @@ def _get_literal_type(
     _settings: Settings,
 ) -> pa.DataType:
     values = get_args(field_type)
+    if not values:
+        raise SchemaCreationError("Literal type must have at least one value.")
+    if all(isinstance(value, bool) for value in values):
+        return pa.bool_()
     if all(isinstance(value, str) for value in values):
         return pa.dictionary(pa.int32(), pa.string())
-    elif all(isinstance(value, int) for value in values):
+    if all(
+        isinstance(value, int) and not isinstance(value, bool)
+        for value in values
+    ):
         # Dictionary of (int, int) is converted to just int when
         # written into parquet.
         return pa.int64()
-    else:
-        msg = "Literal type is only supported with all int or string values. "
-        raise SchemaCreationError(msg)
+    msg = "Literal type is only supported with all bool, int, or string values."
+    raise SchemaCreationError(msg)
 
 
 def _get_list_type(
@@ -117,10 +132,20 @@ def _get_list_type(
     metadata: list[Any],
     settings: Settings,
 ) -> pa.DataType:
-    sub_type = get_args(field_type)[0]
+    args = get_args(field_type)
+    if len(args) != 1:
+        raise SchemaCreationError(
+            f"List type must be parameterized: {field_type}"
+        )
+    sub_type = args[0]
     if _is_optional(sub_type):
         # pyarrow lists can have null elements in them
-        sub_type = next(iter(set(get_args(sub_type)) - {type(None)}))
+        non_none = [t for t in get_args(sub_type) if t is not type(None)]
+        if len(non_none) != 1:
+            raise SchemaCreationError(
+                f"Multi-type Union inside list is not supported: {sub_type}"
+            )
+        sub_type = non_none[0]
     return pa.list_(_get_pyarrow_type(sub_type, metadata, settings))
 
 
@@ -129,14 +154,16 @@ def _get_annotated_type(
     metadata: list[Any],
     settings: Settings,
 ) -> pa.DataType:
-    # ???: fix / clean up / understand why / if this works in all cases
     args = get_args(field_type)[1:]
     metadatas = [
         item.metadata if hasattr(item, "metadata") else [item] for item in args
     ]
-    metadata = [item for sublist in metadatas for item in sublist]
-    field_type = cast(type[Any], get_args(field_type)[0])
-    return _get_pyarrow_type(field_type, metadata, settings)
+    flat_meta = [item for sublist in metadatas for item in sublist]
+    schema_override = _resolve_serialization_json_schema(flat_meta, settings)
+    if schema_override is not None:
+        return schema_override
+    inner_type = cast(type[Any], get_args(field_type)[0])
+    return _get_pyarrow_type(inner_type, flat_meta, settings)
 
 
 def _get_dict_type(
@@ -144,7 +171,12 @@ def _get_dict_type(
     metadata: list[Any],
     settings: Settings,
 ) -> pa.DataType:
-    key_type, value_type = get_args(field_type)
+    args = get_args(field_type)
+    if len(args) != 2:
+        raise SchemaCreationError(
+            f"Dict type must be parameterized: {field_type}"
+        )
+    key_type, value_type = args
     return pa.map_(
         _get_pyarrow_type(key_type, metadata, settings),
         _get_pyarrow_type(value_type, metadata, settings),
@@ -160,34 +192,26 @@ FIELD_TYPES = {
 
 
 def _get_enum_type(field_type: type[Any]) -> pa.DataType:
-    is_str = [
-        isinstance(enum_value.value, str)  #
-        for enum_value in field_type  # type: ignore
-    ]
-    if all(is_str):
+    values = [enum_value.value for enum_value in field_type]  # type: ignore
+    if not values:
+        raise SchemaCreationError("Empty Enum is not supported.")
+    if all(isinstance(v, bool) for v in values):
+        return pa.bool_()
+    if all(isinstance(v, str) for v in values):
         return pa.dictionary(pa.int32(), pa.string())
-
-    is_int = [
-        isinstance(enum_value.value, int)  #
-        for enum_value in field_type  # type: ignore
-    ]
-    if all(is_int):
+    if all(isinstance(v, int) and not isinstance(v, bool) for v in values):
         return pa.int64()
 
-    msg = "Enums only allowed if all str or all int"
+    msg = "Enums only allowed if all bool, all str, or all int"
     raise SchemaCreationError(msg)
 
 
 def _get_uuid_type() -> pa.DataType:
-    # Different branches will execute depending on the pyarrow version
-    # This is tested through nox and python versions, but each one
-    # won't cover both branches. Hence, excluding from coverage.
     if hasattr(pa, "uuid"):  # pragma: no cover
         return pa.uuid()
-    else:  # pragma: no cover
-        msg = f"pyarrow version {pa.__version__} does not support pa.uuid() type, "
-        msg += "needs version 18.0 or higher"
-        raise SchemaCreationError(msg)
+    msg = f"pyarrow version {pa.__version__} does not support pa.uuid() type, "
+    msg += "needs version 18.0 or higher"
+    raise SchemaCreationError(msg)
 
 
 def _is_optional(field_type: type[Any]) -> bool:
@@ -203,12 +227,37 @@ def _is_optional(field_type: type[Any]) -> bool:
     return type(None) in get_args(field_type)
 
 
-# return statements.
+def _resolve_serialization_json_schema(
+    metadata: list[Any],
+    settings: Settings,
+) -> pa.DataType | None:
+    """Resolve explicit serialization ``WithJsonSchema`` overrides."""
+    for metadata_item in metadata:
+        if (
+            isinstance(metadata_item, WithJsonSchema)
+            and metadata_item.mode == "serialization"
+            and metadata_item.json_schema is not None
+        ):
+            fdtp = metadata_item.json_schema.get("type", None)
+            if isinstance(fdtp, str) and fdtp in _JSON_SCHEMA_TYPE_MAP:
+                return _JSON_SCHEMA_TYPE_MAP[fdtp]
+            if fdtp is not None and type(fdtp) is type:
+                try:
+                    return _get_pyarrow_type(fdtp, [], settings)
+                except Exception:  # noqa: BLE001 - fall back to generic path
+                    pass
+    return None
+
+
 def _get_pyarrow_type(
     field_type: type[Any],
     metadata: list[Any],
     settings: Settings,
 ) -> pa.DataType:
+    override = _resolve_serialization_json_schema(metadata, settings)
+    if override is not None:
+        return override
+
     if field_type in FIELD_MAP:
         return FIELD_MAP[field_type]
 
@@ -236,88 +285,70 @@ def _get_pyarrow_type(
             settings,
         )
 
-    # isinstance(filed_type, type) checks whether it's a class
-    # otherwise eg Deque[int] would casue an exception on issubclass
     if isinstance(field_type, type) and issubclass(field_type, BaseModel):
         return _get_pyarrow_schema(field_type, settings, as_schema=False)
 
     raise SchemaCreationError(f"Unknown type: {field_type}")
 
 
+def _unwrap_optional_field(
+    field_type: Any,
+    metadata: list[Any],
+) -> tuple[Any, list[Any], bool]:
+    """Unwrap ``T | None`` (including ``Annotated``) and reject multi-unions."""
+    nullable = False
+    if _is_optional(field_type):
+        nullable = True
+        non_none = [t for t in get_args(field_type) if t is not type(None)]
+        if len(non_none) != 1:
+            raise SchemaCreationError(
+                f"Multi-type Union is not supported in PyArrow schema: {field_type}"
+            )
+        field_type = non_none[0]
+        if get_origin(field_type) is Annotated:
+            f = FieldInfo.from_annotation(field_type)
+            field_type, metadata = f.annotation, list(f.metadata)
+    return field_type, list(metadata), nullable
+
+
 def _get_pyarrow_schema[BaseModelType: BaseModel](
     pydantic_class: type[BaseModelType],
     settings: Settings,
     as_schema: bool = True,
-) -> pa.Schema:
+) -> Any:
     fields = []
     for name, field_info in pydantic_class.model_fields.items():
         if field_info.exclude and settings.exclude_fields:
             continue
         field_type = field_info.annotation
-        metadata = field_info.metadata
+        metadata = list(field_info.metadata)
 
         if field_type is None:
-            # Not sure how to get here through pydantic, hence nocover
             raise SchemaCreationError(
                 f"Missing type for field {name}"
             )  # pragma: no cover
 
-        try:
-            nullable = False
-            if _is_optional(field_type):
-                nullable = True
-                types_under_union = list(
-                    set(get_args(field_type)) - {type(None)}
-                )
-                # mypy infers field_type as Type[Any] | None here, hence casting
-                field_type = cast(type[Any], types_under_union[0])
+        serialized_name = name
+        if settings.by_alias and field_info.serialization_alias is not None:
+            serialized_name = field_info.serialization_alias
 
-            pa_field = _get_pyarrow_type(field_type, metadata, settings)
+        try:
+            unwrapped_type, unwrapped_meta, nullable = _unwrap_optional_field(
+                field_type, metadata
+            )
+            pa_field = _get_pyarrow_type(
+                unwrapped_type, unwrapped_meta, settings
+            )
         except Exception as err:
             raise SchemaCreationError(
                 f"Error processing field {name}: {field_type}, {err}"
             ) from err
 
-        serialized_name = name
-        if settings.by_alias and field_info.serialization_alias is not None:
-            serialized_name = field_info.serialization_alias
-        fields.append(pa.field(serialized_name, pa_field, nullable=nullable))
+        fields.append(field(serialized_name, pa_field, nullable=nullable))
 
     if as_schema:
-        return pa.schema(fields)
+        return schema(fields)
     return pa.struct(fields)
-
-
-# def get_pyarrow_schema(
-#     pydantic_class: Type[BaseModelType],
-#     allow_losing_tz: bool = False,
-#     exclude_fields: bool = False,
-#     by_alias: bool = False,
-# ) -> pa.Schema:
-#     """
-#     Converts a Pydantic model into a PyArrow schema.
-#
-#     Args:
-#         pydantic_class (Type[BaseModelType]): The Pydantic model class to convert.
-#         allow_losing_tz (bool, optional): Whether to allow losing timezone information
-#             when converting datetime fields. Defaults to False.
-#         exclude_fields (bool, optional): If True, will exclude fields in the pydantic
-#             model that have `Field(exclude=True)`. Defaults to False.
-#         by_alias (bool, optional): If True, will create the pyarrow schema using the
-#             (serialization) alias in the pydantic model. Defaults to False.
-#
-#     Returns:
-#         pa.Schema: The PyArrow schema representing the Pydantic model.
-#     """
-#     settings = Settings(
-#         allow_losing_tz=allow_losing_tz,
-#         by_alias=by_alias,
-#         exclude_fields=exclude_fields,
-#     )
-#     return _get_pyarrow_schema(pydantic_class, settings)
-############################################################################
-# The code above is copied from https://github.com/simw/pydantic-to-pyarrow.
-############################################################################
 
 
 def get_pyarrow_schema(
@@ -337,65 +368,9 @@ def get_pyarrow_schema(
     Returns:
         PyArrow schema representing the Pydantic model.
     """
-    fields = []
     settings = Settings(
         allow_losing_tz=allow_losing_tz,
         by_alias=by_alias,
         exclude_fields=exclude_fields,
     )
-    for name, field_info in pydantic_class.model_fields.items():
-        if field_info.exclude and settings.exclude_fields:
-            continue
-        field_type = field_info.annotation
-        metadata = field_info.metadata
-        if field_type is None:
-            # Not sure how to get here through pydantic, hence nocover
-            raise SchemaCreationError(
-                f"Missing type for field {name}"
-            )  # pragma: no cover
-        serialized_name = name
-        if settings.by_alias and field_info.serialization_alias is not None:
-            serialized_name = field_info.serialization_alias
-
-        nullable = False
-        if _is_optional(field_type):
-            nullable = True
-            types_under_union = list(set(get_args(field_type)) - {type(None)})
-            # mypy infers field_type as Type[Any] | None here, hence casting
-            field_type = cast(type[Any], types_under_union[0])
-            if get_origin(field_type) is Annotated:
-                f = FieldInfo.from_annotation(field_type)
-                field_type, metadata = f.annotation, f.metadata
-
-        for metadata_item in metadata:
-            if isinstance(metadata_item, WithJsonSchema):
-                break
-        else:
-            metadata_item = None
-        if (
-            metadata_item is not None
-            and metadata_item.mode == "serialization"
-            and metadata_item.json_schema is not None
-        ):
-            fdtp = metadata_item.json_schema.get("type", None)
-            if fdtp is not None and type(fdtp) is type:
-                try:
-                    tp = _get_pyarrow_type(fdtp, [], settings)
-                    f = field(serialized_name, tp, nullable=nullable)
-                    fields.append(f)
-                    continue
-                except Exception:  # noqa: BLE001 - fall back to the generic path
-                    pass
-        try:
-            pa_field = _get_pyarrow_type(
-                field_type=field_type,  # type: ignore
-                settings=settings,
-                metadata=metadata,
-            )
-            f = field(serialized_name, pa_field, nullable=nullable)
-            fields.append(f)
-        except Exception as err:
-            raise SchemaCreationError(
-                f"Error processing field {name}: {field_type}, {err}"
-            ) from err
-    return schema(fields)
+    return cast(Schema, _get_pyarrow_schema(pydantic_class, settings, True))

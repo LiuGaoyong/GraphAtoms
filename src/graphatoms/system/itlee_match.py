@@ -136,7 +136,8 @@ def _bond_tree(pattern: BondGraph) -> list[tuple[int, int]]:
             seen[v] = True
             if v != 0:
                 p = parents[v]
-                tree.append((0 if p == v else int(p), int(v)))
+                # igraph.bfs sets parent == -1 at the root of each component.
+                tree.append((0 if (p < 0 or p == v) else int(p), int(v)))
     return tree
 
 
@@ -257,12 +258,9 @@ def match_itlee(
             ``pattern4match.node_colors`` for the CN-coloured pass (used by
             local subset matching so boundary atoms keep their full-system
             coordination colour).
-        unique_sites: Keep one representative row per distinct unordered
-            target-atom set (deduplicating pattern symmetries).
-        unique_sites: Keep one representative row per distinct unordered
-            target-atom set (deduplicating pattern symmetries).
-        unique_sites: If True, keep one representative row per distinct
-            unordered target-atom set (deduplicating pattern symmetries).
+        unique_sites: If True, keep the lowest-RMSD representative row per
+            distinct unordered target-atom set (deduplicating pattern
+            symmetries).
 
     Returns:
         int | None | np.ndarray | list[tuple[np.ndarray, float]]:
@@ -379,13 +377,17 @@ def match_itlee(
     if len(metrics) == 0:
         return None
     if unique_sites:
-        rows_all = np.asarray(
-            [mapping for mapping, _ in metrics], dtype=int
-        ).reshape(-1, n_pattern)
-        canonical = np.sort(rows_all, axis=1)
-        _, first = np.unique(canonical, axis=0, return_index=True)
-        first.sort()
-        metrics = [metrics[int(i)] for i in first.tolist()]
+        best_by_site: dict[tuple[int, ...], tuple[int, float]] = {}
+        for idx, (mapping, rmsd_val) in enumerate(metrics):
+            site_key = tuple(sorted(int(x) for x in mapping.tolist()))
+            prev = best_by_site.get(site_key)
+            if prev is None or (
+                np.isfinite(rmsd_val)
+                and (not np.isfinite(prev[1]) or rmsd_val < prev[1] - 1e-12)
+            ):
+                best_by_site[site_key] = (idx, float(rmsd_val))
+        keep_indices = sorted(v[0] for v in best_by_site.values())
+        metrics = [metrics[i] for i in keep_indices]
     if return_metrics:
         return metrics
     matches_arr = np.asarray(

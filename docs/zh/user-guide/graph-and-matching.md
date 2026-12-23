@@ -40,7 +40,7 @@ $$
 | `"nauty"` | 严格图同构 | nauty/Traces 精确解 | 需安装 `pip install "graphatoms[nauty]"` |
 | `"weisfeiler_lehman"` | 快速不变量哈希 | $O(E)$ | 零 `igraph` 构建开销；极少数非同构图可能存在碰撞 |
 
-- 传入 `distance_digits=2` 可附加带元素对标签的键长签名（`get_distance_signature`）以区分几何异构体。
+- 传入 `distance_digits=2` 可将量化键长纳入规范键：默认 `distance_mode="star"` 附加置换不变的星形键长多重集签名（`get_distance_signature`），传入 `distance_mode="edge"` 则通过着色边中点细分执行严格边权图规范化（可区分具有相同顶点星形多重集的边长异构体）。
 - `SysGraph.get_key_for_metadata(use_positions_uuid=False, method="auto", wl_threshold=2000)` 在原子数超过 `wl_threshold` 时自动从 `"bliss"` 切换至 `"wl"`，兼顾超大体系 KMC 索引速度。
 
 !!! warning "请勿在同一数据库内混用不同规范键方法"

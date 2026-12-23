@@ -11,10 +11,11 @@ from __future__ import annotations
 import contextlib
 import multiprocessing
 import os
+import threading
 import uuid
 from collections import OrderedDict
 from collections.abc import Callable, Iterable
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
 from typing import Any, cast
 
 BUILTIN_BACKENDS: tuple[str, ...] = (
@@ -38,6 +39,9 @@ _BACKEND_ALIASES: dict[str, str] = {
     "threads": "thread",
     "loky": "joblib",
     "dask_mpi": "dask-mpi",
+    "distributed": "dask",
+    "dask.distributed": "dask",
+    "mpi4py": "mpi",
 }
 
 _BLAS_ENV_VARS: tuple[str, ...] = (
@@ -49,8 +53,20 @@ _BLAS_ENV_VARS: tuple[str, ...] = (
 )
 
 _WORKER_STATE: dict[str, Any] = {}
+_JOBLIB_LOCK = threading.Lock()
 _JOBLIB_STATE_CACHE: OrderedDict[str, Any] = OrderedDict()
+_JOBLIB_PINNED_THREADS: int | None = None
 _JOBLIB_CACHE_LIMIT = 8
+
+
+def _clear_forked_caches() -> None:
+    global _JOBLIB_PINNED_THREADS
+    _JOBLIB_STATE_CACHE.clear()
+    _JOBLIB_PINNED_THREADS = None
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_clear_forked_caches)
 
 __all__ = [
     "ALL_KNOWN_BACKENDS",
@@ -68,9 +84,31 @@ def normalize_backend(name: str) -> str:
     return _BACKEND_ALIASES.get(key, key)
 
 
+def _detect_available_cpus() -> int:
+    """Detect available CPU cores respecting cgroup affinity and Slurm."""
+    candidates: list[int] = []
+    if hasattr(os, "sched_getaffinity"):
+        with contextlib.suppress(OSError, AttributeError):
+            aff = len(os.sched_getaffinity(0))  # type: ignore[attr-defined]
+            if aff > 0:
+                candidates.append(aff)
+    for env_key in ("SLURM_CPUS_PER_TASK", "SLURM_CPUS_ON_NODE"):
+        raw = os.environ.get(env_key, "").strip()
+        if not raw:
+            continue
+        # Slurm values can be plain ints or expressions like "32(x2)".
+        head = raw.split("(")[0].split(",")[0].strip()
+        if head.isdigit() and int(head) > 0:
+            candidates.append(int(head))
+            break
+    if candidates:
+        return max(1, min(candidates))
+    return max(1, os.cpu_count() or 1)
+
+
 def _resolve_nworkers(workers: int | None, n_items: int | None = None) -> int:
     n = (
-        os.cpu_count() or 1
+        _detect_available_cpus()
         if workers is None or int(workers) <= 0
         else int(workers)
     )
@@ -119,9 +157,14 @@ class BuiltInThreadExecutor:
         self._pool: ThreadPoolExecutor | None = None
 
     def __enter__(self) -> BuiltInThreadExecutor:
-        self._limit_cm = _thread_limit_context(self._thread_limit)
-        self._limit_cm.__enter__()
-        self._pool = ThreadPoolExecutor(max_workers=self._nworkers)
+        cm = _thread_limit_context(self._thread_limit)
+        cm.__enter__()
+        try:
+            self._pool = ThreadPoolExecutor(max_workers=self._nworkers)
+        except BaseException:
+            cm.__exit__(None, None, None)
+            raise
+        self._limit_cm = cm
         return self
 
     def map[T, R](
@@ -175,32 +218,42 @@ def _run_mp_item(item: Any) -> Any:
     return fn(item)
 
 
-def _run_joblib_item(
+def _run_joblib_chunk(
     fn: Callable[..., Any],
-    item: Any,
+    chunk: list[Any],
     has_state: bool,
     token: str | None,
     shared_state: Any,
     state_factory: Callable[[Any], Any] | None,
     worker_threads: int | None,
-) -> Any:
-    _pin_worker_blas_threads(worker_threads)
+) -> list[Any]:
+    global _JOBLIB_PINNED_THREADS
+    with _JOBLIB_LOCK:
+        if (
+            worker_threads is not None
+            and worker_threads != _JOBLIB_PINNED_THREADS
+        ):
+            _pin_worker_blas_threads(worker_threads)
+            _JOBLIB_PINNED_THREADS = worker_threads
     if not has_state:
-        return fn(item)
-    assert token is not None  # noqa: S101 - internal invariant
-    if token not in _JOBLIB_STATE_CACHE:
-        state = (
-            state_factory(shared_state)
-            if state_factory is not None
-            else shared_state
-        )
-        _JOBLIB_STATE_CACHE[token] = state
-        _JOBLIB_STATE_CACHE.move_to_end(token)
-        while len(_JOBLIB_STATE_CACHE) > _JOBLIB_CACHE_LIMIT:
-            _JOBLIB_STATE_CACHE.popitem(last=False)
-    else:
-        _JOBLIB_STATE_CACHE.move_to_end(token)
-    return fn(item, _JOBLIB_STATE_CACHE[token])
+        return [fn(item) for item in chunk]
+    if token is None:
+        raise RuntimeError("Internal error: missing joblib state token.")
+    with _JOBLIB_LOCK:
+        if token not in _JOBLIB_STATE_CACHE:
+            state = (
+                state_factory(shared_state)
+                if state_factory is not None
+                else shared_state
+            )
+            _JOBLIB_STATE_CACHE[token] = state
+            _JOBLIB_STATE_CACHE.move_to_end(token)
+            while len(_JOBLIB_STATE_CACHE) > _JOBLIB_CACHE_LIMIT:
+                _JOBLIB_STATE_CACHE.popitem(last=False)
+        else:
+            _JOBLIB_STATE_CACHE.move_to_end(token)
+            state = _JOBLIB_STATE_CACHE[token]
+    return [fn(item, state) for item in chunk]
 
 
 def builtin_parallel_map[T, R](
@@ -208,7 +261,7 @@ def builtin_parallel_map[T, R](
     items: Iterable[T],
     *,
     backend: str = "multiprocessing",
-    workers: int = 1,
+    workers: int | None = 1,
     shared_state: Any = None,
     state_factory: Callable[[Any], Any] | None = None,
     chunksize: int | None = None,
@@ -240,7 +293,8 @@ def builtin_parallel_map[T, R](
         return []
 
     has_state = shared_state is not None or state_factory is not None
-    if resolved == "serial" or workers == 1 or len(seq) <= 1:
+    n_workers = _resolve_nworkers(workers, len(seq))
+    if resolved == "serial" or n_workers == 1 or len(seq) <= 1:
         if not has_state:
             return [fn(item) for item in seq]
         state = (
@@ -249,8 +303,6 @@ def builtin_parallel_map[T, R](
             else shared_state
         )
         return [fn(item, state) for item in seq]
-
-    n_workers = _resolve_nworkers(workers, len(seq))
 
     if resolved == "thread":
         if not has_state:
@@ -268,15 +320,17 @@ def builtin_parallel_map[T, R](
         ) as executor:
             return executor.map(lambda item: fn(item, state), seq)
 
+    chunk = (
+        max(1, min(64, len(seq) // (n_workers * 4)))
+        if chunksize is None
+        else max(1, int(chunksize))
+    )
+
     if resolved == "multiprocessing":
         ctx = multiprocessing.get_context(mp_context or "spawn")
-        chunk = (
-            max(1, len(seq) // (n_workers * 4))
-            if chunksize is None
-            else max(1, int(chunksize))
-        )
-        with ctx.Pool(
-            processes=n_workers,
+        with ProcessPoolExecutor(
+            max_workers=n_workers,
+            mp_context=ctx,
             initializer=_init_mp_worker,
             initargs=(
                 worker_threads,
@@ -288,25 +342,29 @@ def builtin_parallel_map[T, R](
         ) as pool:
             return list(pool.map(_run_mp_item, seq, chunksize=chunk))
 
-    # joblib backend
+    # joblib backend: chunk items so shared_state is pickled once per chunk
+    # rather than once per item.
     from joblib import Parallel, delayed
 
     token = uuid.uuid4().hex if has_state else None
-    batch_size: Any = "auto" if chunksize is None else max(1, int(chunksize))
-    results = Parallel(
+    chunks = [seq[i : i + chunk] for i in range(0, len(seq), chunk)]
+    chunk_results = Parallel(
         n_jobs=n_workers,
         prefer="processes",
-        batch_size=batch_size,
+        batch_size=1,  # type: ignore[arg-type]
     )(
-        delayed(_run_joblib_item)(
+        delayed(_run_joblib_chunk)(
             fn,
-            item,
+            part,
             has_state,
             token,
             shared_state,
             state_factory,
             worker_threads,
         )
-        for item in seq
+        for part in chunks
     )
-    return cast(list[R], list(results))
+    out: list[R] = []
+    for part_out in cast(list[list[R]], chunk_results):
+        out.extend(part_out)
+    return out

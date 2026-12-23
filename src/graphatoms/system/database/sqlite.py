@@ -19,6 +19,8 @@ from .abc import DatabaseABC
 
 T_Graph = TypeVar("T_Graph", bound=SysGraph)
 
+__all__ = ["AseSqliteDB"]
+
 _DATA_ARRAY_FIELDS = (
     "frequencies",
     "pair",
@@ -36,9 +38,9 @@ class AseSqliteDB(DatabaseABC):
 
     The record key is stored as the row's ``unique_id``. Energetics, bond
     attributes, atom tags (``is_outer``, ``is_core``, ``is_adsorbate``,
-    ``is_fix``), ``coordination`` and ``sticking`` are stored in
-    ``key_value_pairs`` / ``data`` for lossless round trips across all
-    backends.
+    ``is_fix``), ``coordination``, ``sticking``, ``symmetry_number``, and
+    ``spin`` are stored in ``key_value_pairs`` / ``data`` for lossless round
+    trips across all backends.
     """
 
     @override
@@ -63,6 +65,7 @@ class AseSqliteDB(DatabaseABC):
             raise FileExistsError(
                 f"{path} already exists; pass append=True to add to it."
             )
+        path.parent.mkdir(parents=True, exist_ok=True)
         self.__path = path
         self.__lock = threading.RLock()
         self.__session_db: SQLite3Database | None = None
@@ -76,25 +79,33 @@ class AseSqliteDB(DatabaseABC):
     def __connect(self) -> SQLite3Database:
         return SQLite3Database(self.__path.as_posix())
 
+    @override
+    def close(self) -> None:
+        """Close any active persistent SQLite session connection."""
+        with self.__lock:
+            if self.__session_db is not None:
+                db_close = self.__session_db
+                self.__session_db = None
+                self.__session_depth = 0
+                db_close.__exit__(None, None, None)
+
     @contextlib.contextmanager
     def session(self) -> Iterator["AseSqliteDB"]:
         """Keep one SQLite connection open across multiple operations."""
         with self.__lock:
-            opened_here = False
             if self.__session_depth == 0:
                 db = self.__connect()
                 db.__enter__()
                 if db.connection is not None:
                     db.connection.execute("PRAGMA busy_timeout=30000")
                 self.__session_db = db
-                opened_here = True
             self.__session_depth += 1
         try:
             yield self
         finally:
             with self.__lock:
-                self.__session_depth -= 1
-                if opened_here and self.__session_db is not None:
+                self.__session_depth = max(0, self.__session_depth - 1)
+                if self.__session_depth == 0 and self.__session_db is not None:
                     db_close = self.__session_db
                     self.__session_db = None
                     db_close.__exit__(None, None, None)
@@ -125,6 +136,12 @@ class AseSqliteDB(DatabaseABC):
         sticking = kv.get("sticking")
         if sticking is not None:
             atoms.info["sticking"] = float(sticking)
+        symmetry_number = kv.get("symmetry_number")
+        if symmetry_number is not None:
+            atoms.info["symmetry_number"] = int(symmetry_number)
+        spin = kv.get("spin")
+        if spin is not None:
+            atoms.info["spin"] = float(spin)
         for k in _DATA_ARRAY_FIELDS:
             if data.get(k) is not None:
                 atoms.info[k] = np.asarray(data[k])
@@ -162,7 +179,7 @@ class AseSqliteDB(DatabaseABC):
         cls: type[T_Graph] = SysGraph,  # type: ignore[assignment]
     ) -> T_Graph:
         atoms = self[key]
-        return cls.from_dict(cls._ase2dct(atoms), parse_bonds=None)
+        return cls.from_ase(atoms, parse_bonds=None)
 
     @override
     def get_many_graphs(
@@ -181,7 +198,7 @@ class AseSqliteDB(DatabaseABC):
                 if key not in self.__keys:
                     raise KeyError(key)
                 atoms = self.__row2atoms(db.get(unique_id=key))
-                out[key] = cls.from_dict(cls._ase2dct(atoms), parse_bonds=None)
+                out[key] = cls.from_ase(atoms, parse_bonds=None)
             return out
 
     @property
@@ -203,24 +220,41 @@ class AseSqliteDB(DatabaseABC):
     ) -> None:
         user = os.getenv("USER")
         with self.__lock, self.__session() as db:
-            for key, value in items:
-                row = AtomsRow(value.to_ase(exclude_bond_attributes=True))
-                row["user"] = user
-                row["unique_id"] = key
-                row["ctime"] = now()
-                if value.energy is not None:
-                    row["energy"] = value.energy
-                kv: dict[str, float] = {}
-                if value.fmax is not None:
-                    kv["fmax0"] = float(value.fmax)
-                if value.sticking is not None:
-                    kv["sticking"] = float(value.sticking)
-                data = {
-                    k: getattr(value, k)
-                    for k in _DATA_ARRAY_FIELDS
-                    if getattr(value, k) is not None
-                }
-                db.write(row, data=data, key_value_pairs=kv)
             assert db.connection is not None  # noqa: S101 - type narrowing
-            db.connection.commit()
+            try:
+                for key, value in items:
+                    cur = db.connection.execute(
+                        "SELECT id FROM systems WHERE unique_id = ?", (key,)
+                    )
+                    existing_ids = [int(r[0]) for r in cur.fetchall()]
+                    if existing_ids:
+                        db.delete(existing_ids)
+                    row = AtomsRow(value.to_ase(exclude_bond_attributes=True))
+                    row["user"] = user
+                    row["unique_id"] = key
+                    row["ctime"] = now()
+                    if value.energy is not None:
+                        row["energy"] = value.energy
+                    kv: dict[str, float | int] = {}
+                    if value.fmax is not None:
+                        kv["fmax0"] = float(value.fmax)
+                    if value.sticking is not None:
+                        kv["sticking"] = float(value.sticking)
+                    sym_num = getattr(value, "symmetry_number", None)
+                    if sym_num is not None:
+                        kv["symmetry_number"] = int(sym_num)
+                    spin_val = getattr(value, "spin", None)
+                    if spin_val is not None:
+                        kv["spin"] = float(spin_val)
+                    data = {
+                        k: getattr(value, k)
+                        for k in _DATA_ARRAY_FIELDS
+                        if getattr(value, k) is not None
+                    }
+                    db.write(row, data=data, key_value_pairs=kv)
+                db.connection.commit()
+            except BaseException:
+                with contextlib.suppress(Exception):
+                    db.connection.rollback()
+                raise
             self.__keys.update(key for key, _ in items)

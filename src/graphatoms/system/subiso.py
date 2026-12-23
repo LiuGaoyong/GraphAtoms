@@ -7,22 +7,19 @@ edge between two mapped vertices must also exist in the pattern (induced
 subgraph isomorphism); with ``induced=False`` extra target edges are allowed
 (monomorphism).
 
-The colours are plain integers.  For atomic systems :func:`node_colors`
-combines the atomic number and the coordination number, so two atoms share
-a colour only when both agree.
-
 Supported backends:
 
 * ``"igraph"`` (default, always installed): LAD or VF2.
 * ``"rustworkx"`` (extra ``rustworkx``): VF2 in Rust.
 * ``"networkx"`` (extra ``networkx``): pure-Python VF2, for reference.
-* ``"rdkit"`` (always installed): RDKit ``GetSubstructMatches``.  Colours
-  are stored as isotope labels on dummy atoms, so it works for every
-  element, metals included, without sanitization.
+* ``"rdkit"`` (always installed): RDKit ``GetSubstructMatches``.
 
 All backends return the same rows in the same (lexicographic) order.
 """
 
+from __future__ import annotations
+
+import threading
 from collections import Counter, deque
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -31,18 +28,23 @@ from typing import TYPE_CHECKING, Any, Literal, get_args
 import numpy as np
 from numpy.typing import ArrayLike
 
+from graphatoms.system._subiso_backends import (
+    build_igraph,
+    build_igraph_lad_groups,
+    build_networkx,
+    build_rdkit_target,
+    build_rustworkx,
+    iter_edges as _iter_edges,
+    query_igraph,
+    query_networkx,
+    query_rdkit,
+    query_rustworkx,
+)
+
 if TYPE_CHECKING:
     from igraph import Graph as IGraph
 
 _INDUCED_CHUNK = 8192
-
-
-def _iter_edges(pair: np.ndarray, step: int = 8192):
-    """Yield ``(u, v)`` integer pairs in small chunks for igraph."""
-    for s in range(0, len(pair), step):
-        sl = pair[s : s + step]
-        yield from zip(sl[:, 0].tolist(), sl[:, 1].tolist(), strict=True)
-
 
 __all__ = [
     "Algorithm",
@@ -66,13 +68,7 @@ def select_subgraph_algorithm(
     high_multiplicity_threshold: int = 256,
     has_anchor_constraint: bool = False,
 ) -> Literal["lad", "vf2"]:
-    """Choose ``"vf2"`` or ``"lad"`` for igraph based on colour multiplicity.
-
-    On large homogeneous slabs where every pattern colour has hundreds of
-    target candidates, igraph VF2 avoids LAD's O(N^2) domain-pruning overhead.
-    When an anchor constraint (e.g. ``must_intersect``) or rare colour limits
-    the search domain, LAD remains preferable.
-    """
+    """Choose ``"vf2"`` or ``"lad"`` for igraph based on colour multiplicity."""
     if has_anchor_constraint:
         return "lad"
     tc = np.asarray(target_colors, dtype=np.int64).ravel()
@@ -104,7 +100,7 @@ class MatchSignature:
         graph: Any,
         *,
         only_number_color: bool = False,
-    ) -> "MatchSignature":
+    ) -> MatchSignature:
         """Build a signature from any ``BondGraph`` / ``SysGraph``."""
         nums = np.asarray(graph.numbers, dtype=np.int64).ravel()
         cols = (
@@ -120,7 +116,7 @@ class MatchSignature:
             only_number_color=bool(only_number_color),
         )
 
-    def can_match(self, pattern: "MatchSignature") -> bool:
+    def can_match(self, pattern: MatchSignature) -> bool:
         """Return False only when ``pattern`` is provably unmatchable."""
         if pattern.natoms > self.natoms or pattern.nbonds > self.nbonds:
             return False
@@ -144,16 +140,7 @@ _CN_BASE = 256
 def node_colors(
     numbers: np.ndarray, cn: np.ndarray | None = None
 ) -> np.ndarray:
-    """Return integer vertex colours from atomic numbers and CN.
-
-    Args:
-        numbers: Atomic numbers, shape ``(n,)``.
-        cn: Coordination numbers, shape ``(n,)``.  ``None`` colours by the
-            atomic number only.
-
-    Returns:
-        np.ndarray: ``Z * 256 + CN`` (or ``Z``) as int64.
-    """
+    """Return integer vertex colours from atomic numbers and CN."""
     z = np.asarray(numbers, dtype=np.int64)
     if cn is None:
         return z
@@ -201,18 +188,74 @@ def _import_backend(name: str):
         ) from e
 
 
-def _as_pair(pair, n: int, name: str) -> np.ndarray:
+def _as_pair(pair: Any, n: int, name: str) -> np.ndarray:
+    """Validate and canonicalize an undirected simple-graph edge array.
+
+    Rejects out-of-range indices and self-loops, and deduplicates parallel
+    undirected edges ``(u, v)`` / ``(v, u)`` so every backend operates on the
+    exact same simple undirected graph.
+    """
     p = np.asarray(pair if pair is not None else [], dtype=np.int64)
     p = p.reshape(-1, 2)
-    if p.size and (p.min() < 0 or p.max() >= n):
+    if p.size == 0:
+        return p
+    if p.min() < 0 or p.max() >= n:
         raise ValueError(f"{name} has vertex indices outside [0, {n}).")
-    return p
+    if np.any(p[:, 0] == p[:, 1]):
+        raise ValueError(
+            f"{name} contains self-loop edges, which are not supported in "
+            "simple-graph matching."
+        )
+    lo = np.minimum(p[:, 0], p[:, 1])
+    hi = np.maximum(p[:, 0], p[:, 1])
+    if n < (1 << 31):
+        packed = np.unique((lo << 32) | hi)
+        if len(packed) == len(p) and np.array_equal(p[:, 0], lo):
+            return p
+        return np.column_stack([packed >> 32, packed & 0xFFFFFFFF])
+    return np.unique(np.column_stack([lo, hi]), axis=0)
 
 
 def _edge_keys(pair: np.ndarray, n: int) -> np.ndarray:
+    if pair.size == 0:
+        return np.empty(0, dtype=np.int64)
     lo = np.minimum(pair[:, 0], pair[:, 1])
     hi = np.maximum(pair[:, 0], pair[:, 1])
     return np.unique(lo * n + hi)
+
+
+def _induced_filter_with_keys(
+    rows: np.ndarray,
+    keys: np.ndarray,
+    n_target: int,
+    pattern_pair: np.ndarray,
+    k: int,
+) -> np.ndarray:
+    if len(rows) == 0 or k < 2:
+        return rows
+    n_pattern_edges = len(_edge_keys(pattern_pair, k))
+    n_keys = len(keys)
+    if n_keys == 0:
+        return rows if n_pattern_edges == 0 else rows[:0]
+    ii, jj = np.triu_indices(k, 1)
+    max_pos = n_keys - 1
+    m = len(rows)
+    if m <= _INDUCED_CHUNK:
+        a, b = rows[:, ii], rows[:, jj]
+        q = np.minimum(a, b) * n_target + np.maximum(a, b)
+        pos = np.searchsorted(keys, q)
+        hit = (pos < n_keys) & (keys[np.minimum(pos, max_pos)] == q)
+        return rows[hit.sum(axis=1) == n_pattern_edges]
+    keep_mask = np.zeros(m, dtype=bool)
+    for s in range(0, m, _INDUCED_CHUNK):
+        e = min(s + _INDUCED_CHUNK, m)
+        blk = rows[s:e]
+        a, b = blk[:, ii], blk[:, jj]
+        q = np.minimum(a, b) * n_target + np.maximum(a, b)
+        pos = np.searchsorted(keys, q)
+        hit = (pos < n_keys) & (keys[np.minimum(pos, max_pos)] == q)
+        keep_mask[s:e] = hit.sum(axis=1) == n_pattern_edges
+    return rows[keep_mask]
 
 
 def _induced_filter(
@@ -221,13 +264,6 @@ def _induced_filter(
     n_target: int,
     pattern_pair: np.ndarray,
 ) -> np.ndarray:
-    """Keep the monomorphisms whose image has no extra target edge.
-
-    Every pattern edge already maps onto a target edge, so a row is induced
-    exactly when the number of target edges among its image equals the
-    number of pattern edges.  Processed in row chunks so large match counts
-    (e.g. 60k+ rows on 30k-atom slabs) stay in bounded memory.
-    """
     k = rows.shape[1]
     if len(rows) == 0 or k < 2:
         return rows
@@ -241,24 +277,7 @@ def _prune_target_for_pattern(
     pp: np.ndarray,
     pc: np.ndarray,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray | None]:
-    """Exactly prune target vertices that cannot belong to any embedding.
-
-    Two 100%-exact reductions (valid for both induced and non-induced
-    coloured subgraph isomorphism):
-
-    1. **Colour + min-degree pruning**: drop any target vertex whose colour
-       is absent from ``pc``, then drop vertices whose degree inside the
-       colour-eligible subgraph is below the minimum pattern degree for that
-       colour.
-    2. **Rarest-colour D-hop BFS pruning**: when the pattern is connected and
-       its rarest colour hits very few target vertices, every matched vertex
-       must lie within ``ecc = max_{p} dist_P(p, rarest_color_vertices)``
-       hops of those seeds inside the colour-eligible subgraph.
-
-    Returns:
-        ``(pruned_pair, pruned_colors, orig_indices)`` where ``orig_indices``
-        is ``None`` when no pruning was worth doing (small/dense targets).
-    """
+    """Exactly prune target vertices that cannot belong to any embedding."""
     n = len(tc)
     k = len(pc)
     if n < 64 or k == 0:
@@ -273,8 +292,6 @@ def _prune_target_for_pattern(
             np.empty(0, dtype=np.int64),
             np.empty(0, dtype=np.int64),
         )
-    # Skip remapping overhead if almost all target vertices are eligible and
-    # no rare colour can trigger BFS pruning.
     c_counts = np.array([int(np.sum(tc == c)) for c in u_pc], dtype=np.int64)
     min_seed_count = int(c_counts.min())
     want_bfs = (
@@ -299,7 +316,6 @@ def _prune_target_for_pattern(
         sub_tp = np.empty((0, 2), dtype=np.int64)
     sub_tc = tc[elig]
 
-    # Degree filter inside the colour-eligible subgraph.
     if pp.size and sub_tp.size:
         pat_deg = np.bincount(pp.ravel(), minlength=k)
         sub_deg = np.bincount(sub_tp.ravel(), minlength=n_elig)
@@ -328,13 +344,11 @@ def _prune_target_for_pattern(
             sub_tc = sub_tc[keep_v]
             n_elig = len(elig)
 
-    # Rarest-colour D-hop BFS pruning for connected patterns.
     if want_bfs and sub_tp.size and n_elig >= 128:
         pat_adj: list[list[int]] = [[] for _ in range(k)]
         for a, b in pp.tolist():
             pat_adj[a].append(b)
             pat_adj[b].append(a)
-        # Check pattern connectivity and compute eccentricity from rarest color.
         rarest_col = u_pc[int(np.argmin(c_counts))]
         pat_seeds = np.flatnonzero(pc == rarest_col).tolist()
         dist_p = [-1] * k
@@ -358,7 +372,6 @@ def _prune_target_for_pattern(
                     np.empty(0, dtype=np.int64),
                     np.empty(0, dtype=np.int64),
                 )
-            # Build CSR adjacency on sub_tp for fast bounded-hop BFS.
             from scipy import sparse as sp
 
             rows_s = np.concatenate([sub_tp[:, 0], sub_tp[:, 1]])
@@ -419,131 +432,6 @@ def _colors_fit(target_colors: np.ndarray, pattern_colors: np.ndarray) -> bool:
     return bool(np.all(tc[pos] == pc) and np.all(tn[pos] >= pn))
 
 
-def _run_igraph(
-    tp, tc, pp, pc, algorithm, induced, target_graph, pattern_graph
-) -> tuple[list, bool]:
-    from igraph import Graph as IGraph
-
-    g = (
-        target_graph
-        if target_graph is not None
-        else IGraph(len(tc), _iter_edges(tp), directed=False)
-    )
-    gs = (
-        pattern_graph
-        if pattern_graph is not None
-        else IGraph(len(pc), _iter_edges(pp), directed=False)
-    )
-    if algorithm == "lad":
-        uniq, inv = np.unique(tc, return_inverse=True)
-        order = np.argsort(inv, kind="stable")
-        bounds = np.searchsorted(inv[order], np.arange(len(uniq) + 1))
-        groups = [order[bounds[i] : bounds[i + 1]] for i in range(len(uniq))]
-        where = np.searchsorted(uniq, pc)
-        domains = [groups[w].tolist() for w in where]
-        out = g.get_subisomorphisms_lad(
-            pattern=gs, domains=domains, induced=induced
-        )
-        return out, True
-    out = g.get_subisomorphisms_vf2(
-        other=gs, color1=tc.tolist(), color2=pc.tolist()
-    )
-    return out, False
-
-
-def _run_rustworkx(tp, tc, pp, pc, induced) -> tuple[list, bool]:
-    import operator
-
-    import rustworkx as rx
-
-    def build(colors, pair):
-        g = rx.PyGraph(multigraph=False)
-        g.add_nodes_from(colors.tolist())
-        g.add_edges_from_no_data([tuple(e) for e in pair.tolist()])
-        return g
-
-    g, gs = build(tc, tp), build(pc, pp)
-    k = len(pc)
-    rows = []
-    for mapping in rx.vf2_mapping(
-        g,
-        gs,
-        subgraph=True,
-        induced=induced,
-        node_matcher=operator.eq,
-        id_order=False,
-    ):
-        row = [0] * k
-        for t, p in mapping.items():
-            row[p] = t
-        rows.append(row)
-    return rows, True
-
-
-def _run_networkx(tp, tc, pp, pc, induced) -> tuple[list, bool]:
-    import networkx as nx
-    from networkx.algorithms import isomorphism as iso
-
-    def build(colors, pair):
-        g = nx.Graph()
-        g.add_nodes_from((i, {"c": int(c)}) for i, c in enumerate(colors))
-        g.add_edges_from(pair.tolist())
-        return g
-
-    gm = iso.GraphMatcher(
-        build(tc, tp),
-        build(pc, pp),
-        node_match=iso.categorical_node_match("c", None),
-    )
-    it = (
-        gm.subgraph_isomorphisms_iter()
-        if induced
-        else gm.subgraph_monomorphisms_iter()
-    )
-    k = len(pc)
-    rows = []
-    for mapping in it:
-        row = [0] * k
-        for t, p in mapping.items():
-            row[p] = t
-        rows.append(row)
-    return rows, True
-
-
-def _run_rdkit(tp, tc, pp, pc) -> tuple[list, bool]:
-    from rdkit import Chem
-    from rdkit.Chem import rdqueries
-
-    # RDKit isotopes are small unsigned ints; relabel colours densely.
-    uniq = np.unique(np.concatenate([tc, pc]))
-    t_lab = np.searchsorted(uniq, tc) + 1
-    p_lab = np.searchsorted(uniq, pc) + 1
-
-    target = Chem.RWMol()
-    for lab in t_lab.tolist():
-        atom = Chem.Atom(0)
-        atom.SetIsotope(lab)
-        atom.SetNoImplicit(True)
-        target.AddAtom(atom)
-    for i, j in tp.tolist():
-        target.AddBond(i, j, Chem.BondType.SINGLE)
-    tmol = target.GetMol()
-    tmol.UpdatePropertyCache(strict=False)
-
-    query = Chem.RWMol()
-    for lab in p_lab.tolist():
-        query.AddAtom(rdqueries.IsotopeEqualsQueryAtom(lab))
-    for i, j in pp.tolist():
-        query.AddBond(i, j, Chem.BondType.SINGLE)
-    qmol = query.GetMol()
-
-    params = Chem.SubstructMatchParameters()
-    params.uniquify = False
-    params.useChirality = False
-    params.maxMatches = 2**31 - 1
-    return list(tmol.GetSubstructMatches(qmol, params)), False
-
-
 def subgraph_isomorphisms(
     target_pair: ArrayLike,
     target_colors: ArrayLike,
@@ -553,30 +441,10 @@ def subgraph_isomorphisms(
     backend: Backend = "igraph",
     algorithm: Algorithm | None = None,
     induced: bool = True,
-    target_graph: "IGraph | None" = None,
-    pattern_graph: "IGraph | None" = None,
+    target_graph: IGraph | None = None,
+    pattern_graph: IGraph | None = None,
 ) -> np.ndarray:
-    """Return every coloured subgraph isomorphism of a pattern in a target.
-
-    Args:
-        target_pair: Target edges, shape ``(E, 2)``.
-        target_colors: Integer vertex colours of the target, shape ``(n,)``.
-            The number of target vertices is ``len(target_colors)``.
-        pattern_pair: Pattern edges, shape ``(e, 2)``.
-        pattern_colors: Integer vertex colours of the pattern, ``(k,)``.
-        backend: Graph library used for the search.
-        algorithm: ``"lad"`` or ``"vf2"``.  Only igraph offers LAD; the
-            default is ``"lad"`` for igraph and ``"vf2"`` otherwise.
-        induced: Require an induced subgraph (no extra target edges among
-            the mapped vertices).  ``False`` returns monomorphisms.
-        target_graph: Optional prebuilt igraph target (igraph backend only).
-        pattern_graph: Optional prebuilt igraph pattern (igraph backend only).
-
-    Returns:
-        np.ndarray: ``(n_match, k)`` int64 array; row ``r`` maps pattern
-        vertex ``i`` to target vertex ``out[r, i]``.  Rows are sorted
-        lexicographically.
-    """
+    """Return every coloured subgraph isomorphism of a pattern in a target."""
     tc = np.asarray(target_colors, dtype=np.int64).ravel()
     pc = np.asarray(pattern_colors, dtype=np.int64).ravel()
     n, k = len(tc), len(pc)
@@ -621,20 +489,54 @@ def subgraph_isomorphisms(
         run_target_graph = target_graph
         run_n = n
 
-    runners: dict[str, Callable[[], tuple[list, bool]]] = {
-        "igraph": lambda: _run_igraph(
-            run_tp,
-            run_tc,
-            pp,
+    def _run_ig() -> tuple[list[Any], bool]:
+        g = (
+            run_target_graph
+            if run_target_graph is not None
+            else build_igraph(run_n, run_tp)
+        )
+        gs = pattern_graph if pattern_graph is not None else build_igraph(k, pp)
+        uniq, groups = (
+            build_igraph_lad_groups(run_tc)
+            if resolved_algo == "lad"
+            else (None, None)
+        )
+        return query_igraph(
+            g,
+            run_tc.tolist(),
+            gs,
             pc,
-            resolved_algo,
-            induced,
-            run_target_graph,
-            pattern_graph,
-        ),
-        "rustworkx": lambda: _run_rustworkx(run_tp, run_tc, pp, pc, induced),
-        "networkx": lambda: _run_networkx(run_tp, run_tc, pp, pc, induced),
-        "rdkit": lambda: _run_rdkit(run_tp, run_tc, pp, pc),
+            algorithm=resolved_algo,
+            induced=induced,
+            lad_uniq=uniq,
+            lad_groups=groups,
+        )
+
+    def _run_rx() -> tuple[list[Any], bool]:
+        return query_rustworkx(
+            build_rustworkx(run_tc, run_tp),
+            build_rustworkx(pc, pp),
+            k,
+            induced=induced,
+        )
+
+    def _run_nx() -> tuple[list[Any], bool]:
+        return query_networkx(
+            build_networkx(run_tc, run_tp),
+            build_networkx(pc, pp),
+            k,
+            induced=induced,
+        )
+
+    def _run_rd() -> tuple[list[Any], bool]:
+        tmol, uniq = build_rdkit_target(run_tc, run_tp)
+        return query_rdkit(tmol, uniq, pc, pp)
+
+    runners: dict[str, Callable[[], tuple[list[Any], bool]]] = {
+        "igraph": _run_ig,
+        "rustworkx": _run_rx,
+        "networkx": _run_nx,
+        "rdkit": _run_rd,
     }
     out, honours_induced = runners[backend]()
     if len(out) == 0:
@@ -652,20 +554,12 @@ def subgraph_isomorphisms(
 
 
 class SubgraphMatcher:
-    """Reusable target graph representation for repeated pattern matching.
-
-    Building the target-side graph (especially an unsanitised RDKit ``RWMol``
-    with isotope colour labels, or an igraph ``Graph`` with LAD colour
-    domains) on every query is expensive for high-throughput workflows that
-    match many reaction patterns against one large system.  This class caches
-    the target-side state once per backend and exposes :meth:`match` with
-    the same return layout as :func:`subgraph_isomorphisms`.
-    """
+    """Reusable target graph representation for repeated pattern matching."""
 
     def __init__(
         self,
-        target_pair,
-        target_colors,
+        target_pair: ArrayLike,
+        target_colors: ArrayLike,
         *,
         backend: Backend = "igraph",
         algorithm: Algorithm | None = None,
@@ -676,83 +570,55 @@ class SubgraphMatcher:
                 f"Unknown backend {backend!r}; "
                 f"choose one of {get_args(Backend)}."
             )
-        if algorithm is None or algorithm == "auto":
-            resolved: Literal["lad", "vf2"] = (
-                "lad" if backend == "igraph" else "vf2"
-            )
-        elif algorithm in ("lad", "vf2"):
-            resolved = algorithm
+        if algorithm is None:
+            resolved_mode: Algorithm = "lad" if backend == "igraph" else "vf2"
+        elif algorithm in ("lad", "vf2", "auto"):
+            resolved_mode = algorithm
         else:
             raise ValueError(
                 f"algorithm must be 'lad', 'vf2' or 'auto', got {algorithm!r}."
             )
-        if resolved == "lad" and backend != "igraph":
+        if resolved_mode == "lad" and backend != "igraph":
             raise ValueError("Only the igraph backend implements LAD.")
         _import_backend(backend)
         self.backend: Backend = backend
-        self.algorithm: Literal["lad", "vf2"] = resolved
+        self._algorithm_mode: Algorithm = resolved_mode
+        self.algorithm: Literal["lad", "vf2"] = (
+            "lad"
+            if (backend == "igraph" and resolved_mode in ("lad", "auto"))
+            else "vf2"
+        )
         self.induced = bool(induced)
         self.tc = np.asarray(target_colors, dtype=np.int64).ravel()
         self.n = len(self.tc)
         self.tp = _as_pair(target_pair, self.n, "target_pair")
         self._tc_list = self.tc.tolist()
-        self._target_edge_keys: np.ndarray | None = None
+        self._lock = threading.Lock()
+        self._target_edge_keys: np.ndarray | None = (
+            _edge_keys(self.tp, self.n)
+            if (backend == "rdkit" or resolved_mode in ("vf2", "auto"))
+            else None
+        )
         self._igraph_g = None
-        self._igraph_groups: list[np.ndarray] = []
+        self._igraph_groups: list[np.ndarray] | None = None
         self._igraph_uniq: np.ndarray | None = None
-        self._igraph_tc_inv_order: np.ndarray | None = None
         self._rx_g = None
         self._nx_g = None
         self._rdmol = None
+        self._rdkit_uniq: np.ndarray | None = None
 
         if backend == "igraph":
-            from igraph import Graph as IGraph
-
-            self._igraph_g = IGraph(
-                self.n, _iter_edges(self.tp), directed=False
-            )
-            if self.algorithm == "lad":
-                uniq, inv = np.unique(self.tc, return_inverse=True)
-                order = np.argsort(inv, kind="stable")
-                bounds = np.searchsorted(inv[order], np.arange(len(uniq) + 1))
-                self._igraph_uniq = uniq
-                self._igraph_tc_inv_order = order
-                self._igraph_groups = [
-                    order[bounds[i] : bounds[i + 1]] for i in range(len(uniq))
-                ]
+            self._igraph_g = build_igraph(self.n, self.tp)
+            if resolved_mode in ("lad", "auto"):
+                self._igraph_uniq, self._igraph_groups = (
+                    build_igraph_lad_groups(self.tc)
+                )
         elif backend == "rustworkx":
-            import rustworkx as rx
-
-            g = rx.PyGraph(multigraph=False)
-            g.add_nodes_from(self._tc_list)
-            g.add_edges_from_no_data([tuple(e) for e in self.tp.tolist()])
-            self._rx_g = g
+            self._rx_g = build_rustworkx(self.tc, self.tp)
         elif backend == "networkx":
-            import networkx as nx
-
-            g = nx.Graph()
-            g.add_nodes_from(
-                (i, {"c": int(c)}) for i, c in enumerate(self._tc_list)
-            )
-            g.add_edges_from(self.tp.tolist())
-            self._nx_g = g
+            self._nx_g = build_networkx(self.tc, self.tp)
         else:  # rdkit
-            from rdkit import Chem
-
-            uniq = np.unique(self.tc)
-            self._rdkit_uniq = uniq
-            t_lab = np.searchsorted(uniq, self.tc) + 1
-            target = Chem.RWMol()
-            for lab in t_lab.tolist():
-                atom = Chem.Atom(0)
-                atom.SetIsotope(lab)
-                atom.SetNoImplicit(True)
-                target.AddAtom(atom)
-            for i, j in self.tp.tolist():
-                target.AddBond(i, j, Chem.BondType.SINGLE)
-            tmol = target.GetMol()
-            tmol.UpdatePropertyCache(strict=False)
-            self._rdmol = tmol
+            self._rdmol, self._rdkit_uniq = build_rdkit_target(self.tc, self.tp)
 
     def _pattern_edge_keys(self, pp: np.ndarray, k: int) -> np.ndarray:
         return _edge_keys(pp, k)
@@ -764,16 +630,7 @@ class SubgraphMatcher:
         *,
         induced: bool | None = None,
     ) -> np.ndarray:
-        """Return every coloured embedding of the pattern in the target.
-
-        Args:
-            pattern_pair: ``(e, 2)`` pattern edges.
-            pattern_colors: ``(k,)`` integer vertex colours.
-            induced: Override for whether induced subgraphs are required.
-
-        Returns:
-            ``(n_match, k)`` int64 array sorted lexicographically.
-        """
+        """Return every coloured embedding of the pattern in the target."""
         use_induced = self.induced if induced is None else bool(induced)
         pc = np.asarray(pattern_colors, dtype=np.int64).ravel()
         k = len(pc)
@@ -784,141 +641,51 @@ class SubgraphMatcher:
             return empty
 
         if self.backend == "igraph":
-            from igraph import Graph as IGraph
-
             assert self._igraph_g is not None  # noqa: S101
-            if self.algorithm == "lad":
-                assert self._igraph_uniq is not None  # noqa: S101
-                where = np.searchsorted(self._igraph_uniq, pc)
-                domains = [self._igraph_groups[w].tolist() for w in where]
-                gs = IGraph(k, pp)
-                out = self._igraph_g.get_subisomorphisms_lad(
-                    pattern=gs, domains=domains, induced=use_induced
-                )
-                honours = True
-            else:
-                gs = IGraph(k, pp)
-                out = self._igraph_g.get_subisomorphisms_vf2(
-                    other=gs, color1=self._tc_list, color2=pc.tolist()
-                )
-                honours = False
-        elif self.backend == "rustworkx":
-            import operator
-
-            import rustworkx as rx
-
-            assert self._rx_g is not None  # noqa: S101
-            gs = rx.PyGraph(multigraph=False)
-            gs.add_nodes_from(pc.tolist())
-            gs.add_edges_from_no_data([tuple(e) for e in pp.tolist()])
-            out = []
-            for mapping in rx.vf2_mapping(
-                self._rx_g,
-                gs,
-                subgraph=True,
+            algo: Literal["lad", "vf2"] = (
+                select_subgraph_algorithm(self.tc, pc)
+                if self._algorithm_mode == "auto"
+                else self.algorithm
+            )
+            out, honours = query_igraph(
+                self._igraph_g,
+                self._tc_list,
+                build_igraph(k, pp),
+                pc,
+                algorithm=algo,
                 induced=use_induced,
-                node_matcher=operator.eq,
-                id_order=False,
-            ):
-                row = [0] * k
-                for t, p in mapping.items():
-                    row[p] = t
-                out.append(row)
-            honours = True
+                lad_uniq=self._igraph_uniq,
+                lad_groups=self._igraph_groups,
+            )
+        elif self.backend == "rustworkx":
+            assert self._rx_g is not None  # noqa: S101
+            out, honours = query_rustworkx(
+                self._rx_g, build_rustworkx(pc, pp), k, induced=use_induced
+            )
         elif self.backend == "networkx":
-            from networkx.algorithms import isomorphism as iso
-
-            gs = _nx_pattern(pc, pp)
-            gm = iso.GraphMatcher(
-                self._nx_g,
-                gs,
-                node_match=iso.categorical_node_match("c", None),
+            out, honours = query_networkx(
+                self._nx_g, build_networkx(pc, pp), k, induced=use_induced
             )
-            it = (
-                gm.subgraph_isomorphisms_iter()
-                if use_induced
-                else gm.subgraph_monomorphisms_iter()
-            )
-            out = []
-            for mapping in it:
-                row = [0] * k
-                for t, p in mapping.items():
-                    row[p] = t
-                out.append(row)
-            honours = True
         else:  # rdkit
-            from rdkit import Chem
-            from rdkit.Chem import rdqueries
-
-            p_lab = np.searchsorted(self._rdkit_uniq, pc) + 1
-            query = Chem.RWMol()
-            for lab in p_lab.tolist():
-                query.AddAtom(rdqueries.IsotopeEqualsQueryAtom(lab))
-            for i, j in pp.tolist():
-                query.AddBond(i, j, Chem.BondType.SINGLE)
-            qmol = query.GetMol()
-            params = Chem.SubstructMatchParameters()
-            params.uniquify = False
-            params.useChirality = False
-            params.maxMatches = 2**31 - 1
-            assert self._rdmol is not None  # noqa: S101
-            out = list(self._rdmol.GetSubstructMatches(qmol, params))
-            honours = False
+            assert self._rdmol is not None and self._rdkit_uniq is not None  # noqa: S101
+            out, honours = query_rdkit(self._rdmol, self._rdkit_uniq, pc, pp)
 
         if len(out) == 0:
             return empty
         rows = np.asarray(out, dtype=np.int64).reshape(-1, k)
         if use_induced and not honours:
-            if self._target_edge_keys is None:
-                self._target_edge_keys = _edge_keys(self.tp, self.n)
-            rows = _induced_filter_with_keys(
-                rows,
-                self._target_edge_keys,
-                self.n,
-                pp,
-                k,
-            )
+            keys = self._target_edge_keys
+            if keys is None:
+                with self._lock:
+                    if self._target_edge_keys is None:
+                        self._target_edge_keys = _edge_keys(self.tp, self.n)
+                    keys = self._target_edge_keys
+            rows = _induced_filter_with_keys(rows, keys, self.n, pp, k)
+        if len(rows) == 0:
+            return empty
         if len(rows) > 1:
             rows = rows[np.lexsort(rows.T[::-1])]
         return rows.astype(row_dtype, copy=False)
 
 
-def _induced_filter_with_keys(
-    rows: np.ndarray,
-    keys: np.ndarray,
-    n_target: int,
-    pattern_pair: np.ndarray,
-    k: int,
-) -> np.ndarray:
-    if len(rows) == 0 or k < 2:
-        return rows
-    n_pattern_edges = len(_edge_keys(pattern_pair, k))
-    ii, jj = np.triu_indices(k, 1)
-    n_keys = len(keys)
-    max_pos = max(n_keys - 1, 0)
-    m = len(rows)
-    if m <= _INDUCED_CHUNK:
-        a, b = rows[:, ii], rows[:, jj]
-        q = np.minimum(a, b) * n_target + np.maximum(a, b)
-        pos = np.searchsorted(keys, q)
-        hit = (pos < n_keys) & (keys[np.minimum(pos, max_pos)] == q)
-        return rows[hit.sum(axis=1) == n_pattern_edges]
-    keep_mask = np.zeros(m, dtype=bool)
-    for s in range(0, m, _INDUCED_CHUNK):
-        e = min(s + _INDUCED_CHUNK, m)
-        blk = rows[s:e]
-        a, b = blk[:, ii], blk[:, jj]
-        q = np.minimum(a, b) * n_target + np.maximum(a, b)
-        pos = np.searchsorted(keys, q)
-        hit = (pos < n_keys) & (keys[np.minimum(pos, max_pos)] == q)
-        keep_mask[s:e] = hit.sum(axis=1) == n_pattern_edges
-    return rows[keep_mask]
-
-
-def _nx_pattern(pattern_colors: np.ndarray, pattern_pair: np.ndarray):
-    import networkx as nx
-
-    g = nx.Graph()
-    g.add_nodes_from((i, {"c": int(c)}) for i, c in enumerate(pattern_colors))
-    g.add_edges_from(pattern_pair.tolist())
-    return g
+__all_internal__ = (_iter_edges,)

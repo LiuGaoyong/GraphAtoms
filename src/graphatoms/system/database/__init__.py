@@ -1,15 +1,27 @@
-"""Storage backends for ``SysGraph`` records."""
+"""Storage backends for ``SysGraph`` records (lazily imported)."""
 
+from __future__ import annotations
+
+import importlib
 from pathlib import Path
+from typing import TYPE_CHECKING, Any, Literal
 
-from typing import Literal
+if TYPE_CHECKING:
+    from .abc import DatabaseABC
+    from .folder import DirDB
+    from .hdf5 import AseH5DB
+    from .memory import DictDB
+    from .migrate import migrate_keys
+    from .sqlite import AseSqliteDB
 
-from .abc import DatabaseABC
-from .folder import DirDB
-from .hdf5 import AseH5DB
-from .memory import DictDB
-from .migrate import migrate_keys
-from .sqlite import AseSqliteDB
+_LAZY_EXPORTS: dict[str, tuple[str, str]] = {
+    "AseH5DB": ("graphatoms.system.database.hdf5", "AseH5DB"),
+    "AseSqliteDB": ("graphatoms.system.database.sqlite", "AseSqliteDB"),
+    "DatabaseABC": ("graphatoms.system.database.abc", "DatabaseABC"),
+    "DictDB": ("graphatoms.system.database.memory", "DictDB"),
+    "DirDB": ("graphatoms.system.database.folder", "DirDB"),
+    "migrate_keys": ("graphatoms.system.database.migrate", "migrate_keys"),
+}
 
 __all__ = [
     "AseH5DB",
@@ -22,6 +34,20 @@ __all__ = [
 ]
 
 FORMATS = ("dict", "folder", "dir", "directory", "hdf5", "h5", "sqlite")
+
+
+def __getattr__(name: str) -> Any:
+    target = _LAZY_EXPORTS.get(name)
+    if target is None:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    mod_name, attr_name = target
+    value = getattr(importlib.import_module(mod_name), attr_name)
+    globals()[name] = value
+    return value
+
+
+def __dir__() -> list[str]:
+    return sorted(set(globals()) | set(__all__))
 
 
 def get_db(
@@ -60,6 +86,8 @@ def get_db(
             f"Unknown database format {format!r}; expected one of {FORMATS}."
         )
     if fmt == "dict":
+        from .memory import DictDB
+
         return DictDB(
             append=append,
             use_positions_uuid=use_positions_uuid,
@@ -69,6 +97,8 @@ def get_db(
         raise ValueError(f"A path is required for format {format!r}.")
     path = Path(path)
     if fmt == "sqlite":
+        from .sqlite import AseSqliteDB
+
         if prefix is not None:
             path = path / f"{prefix}.db"
         return AseSqliteDB(
@@ -78,6 +108,8 @@ def get_db(
             key_method=key_method,
         )
     if fmt in ("hdf5", "h5"):
+        from .hdf5 import AseH5DB
+
         if prefix is not None:
             path = path / f"{prefix}.h5"
         return AseH5DB(
@@ -86,6 +118,8 @@ def get_db(
             use_positions_uuid=use_positions_uuid,
             key_method=key_method,
         )
+    from .folder import DirDB
+
     if prefix is not None:
         path = path / prefix
     return DirDB(

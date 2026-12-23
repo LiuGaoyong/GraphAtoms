@@ -1,10 +1,11 @@
 """The database class based on a folder of ``.npz`` files."""
 
+import contextlib
 import os
 import threading
 from collections.abc import Iterable, Iterator, Mapping
 from pathlib import Path
-from typing import Literal, TypeVar, override
+from typing import Any, Literal, TypeVar, override
 
 import numpy as np
 from ase import Atoms
@@ -14,6 +15,8 @@ from graphatoms.system.database.abc import DatabaseABC
 
 T_Graph = TypeVar("T_Graph", bound=SysGraph)
 
+__all__ = ["DirDB"]
+
 
 def _shard_bucket(token: str) -> str:
     """Return a filesystem-safe 2-character bucket name."""
@@ -21,6 +24,20 @@ def _shard_bucket(token: str) -> str:
     if len(cleaned) >= 2:
         return cleaned[:2]
     return (cleaned + "__")[:2]
+
+
+def _is_safe_key(key: object) -> bool:
+    """Return True when ``key`` is a single safe filename stem."""
+    if not isinstance(key, str) or not key:
+        return False
+    return not (
+        "/" in key
+        or "\\" in key
+        or "\x00" in key
+        or key.startswith(".")
+        or ".." in key
+        or len(key.encode("utf-8")) > 240
+    )
 
 
 class DirDB(DatabaseABC):
@@ -67,40 +84,71 @@ class DirDB(DatabaseABC):
         self.__shard_depth = int(shard_depth)
         self.__path = Path(path)
         self.__lock = threading.RLock()
-        if not append and self.__path.exists() and any(self.__path.iterdir()):
-            raise FileExistsError(
-                f"The directory {self.__path} already exists and is not "
-                "empty; pass append=True to add to it."
-            )
+        if self.__path.exists():
+            if self.__path.is_file():
+                raise FileExistsError(
+                    f"{self.__path} already exists as a regular file."
+                )
+            if not append and any(self.__path.iterdir()):
+                raise FileExistsError(
+                    f"The directory {self.__path} already exists and is not "
+                    "empty; pass append=True to add to it."
+                )
         self.__path.mkdir(parents=True, exist_ok=True)
+        self.__root_resolved = self.__path.resolve()
         self.__key_paths: dict[str, Path] = {}
         self._scan_existing()
+
+    def _validate_key(self, key: str) -> None:
+        if not _is_safe_key(key):
+            raise ValueError(
+                f"Invalid DirDB key {key!r}: keys must be non-empty single "
+                "filename tokens without '/', '\\\\', '..', leading '.', or "
+                "NUL characters (<= 240 UTF-8 bytes)."
+            )
 
     def _scan_existing(self) -> None:
         """Index both legacy flat ``*.npz`` and sharded ``*/*.npz`` files."""
         with self.__lock:
             self.__key_paths.clear()
             for p in self.__path.rglob("*.npz"):
+                # Skip hidden or in-flight atomic_write temp files.
+                if p.name.startswith(".") or ".tmp." in p.name:
+                    continue
                 self.__key_paths[p.stem] = p
 
     def _target_path(self, key: str) -> Path:
+        self._validate_key(key)
         if self.__shard_depth == 0:
-            return self.__path / f"{key}.npz"
-        # Prefer the hex canonical digest part after the first '-' for even
-        # distribution across 256 buckets even when formulas share a prefix.
-        _, _, rest = key.partition("-")
-        seed = rest if len(rest) >= 4 else key
-        b0 = _shard_bucket(seed[:2])
-        if self.__shard_depth == 1:
-            return self.__path / b0 / f"{key}.npz"
-        b1 = _shard_bucket(seed[2:4])
-        return self.__path / b0 / b1 / f"{key}.npz"
+            target = self.__path / f"{key}.npz"
+        else:
+            # Prefer the hex canonical digest part after the first '-' for even
+            # distribution across 256 buckets even when formulas share prefix.
+            _, _, rest = key.partition("-")
+            seed = rest if len(rest) >= 4 else key
+            b0 = _shard_bucket(seed[:2])
+            if self.__shard_depth == 1:
+                target = self.__path / b0 / f"{key}.npz"
+            else:
+                b1 = _shard_bucket(seed[2:4])
+                target = self.__path / b0 / b1 / f"{key}.npz"
+        if not target.resolve().is_relative_to(self.__root_resolved):
+            raise ValueError(
+                f"Key {key!r} resolves outside database directory "
+                f"{self.__path}."
+            )
+        return target
 
     def _resolve_path(self, key: str) -> Path | None:
+        if not _is_safe_key(key):
+            return None
         with self.__lock:
             p = self.__key_paths.get(key)
-        if p is not None and p.exists():
-            return p
+        if p is not None:
+            if p.exists():
+                return p
+            with self.__lock:
+                self.__key_paths.pop(key, None)
         # Fallback probe in case another process added the record.
         for cand in (self._target_path(key), self.__path / f"{key}.npz"):
             if cand.exists():
@@ -116,9 +164,6 @@ class DirDB(DatabaseABC):
 
     @override
     def _contains(self, key: str) -> bool:
-        with self.__lock:
-            if key in self.__key_paths:
-                return True
         return self._resolve_path(key) is not None
 
     @override
@@ -152,7 +197,7 @@ class DirDB(DatabaseABC):
             return {}
         if workers == 1 or len(key_list) <= 4:
             return {k: self.get_graph(k, cls=cls) for k in key_list}
-        from graphatoms.parallel import _dispatch_parallel_map
+        from graphatoms._exec import _dispatch_parallel_map
 
         n_workers = (
             min(32, (os.cpu_count() or 1) * 2)
@@ -170,7 +215,20 @@ class DirDB(DatabaseABC):
 
     @override
     def __getitem__(self, key: str) -> Atoms:
-        return self.get_graph(key).to_ase()
+        p = self._resolve_path(key)
+        if p is None:
+            raise KeyError(key)
+        with np.load(p, allow_pickle=False) as raw:
+            dct: dict[str, Any] = {
+                k: raw[k].item() if raw[k].ndim == 0 else raw[k]
+                for k in raw.files
+            }
+        atoms = SysGraph.from_dict(dct, parse_bonds=None).to_ase()
+        if "symmetry_number" in dct:
+            atoms.info["symmetry_number"] = int(dct["symmetry_number"])
+        if "spin" in dct:
+            atoms.info["spin"] = float(dct["spin"])
+        return atoms
 
     @override
     def _check_same(
@@ -193,7 +251,7 @@ class DirDB(DatabaseABC):
             keys = sorted(self.__key_paths)
         if len(keys) <= 8:
             return {key: self[key] for key in keys}
-        from graphatoms.parallel import _dispatch_parallel_map
+        from graphatoms._exec import _dispatch_parallel_map
 
         n_workers = min(32, (os.cpu_count() or 1) * 2)
         vals = _dispatch_parallel_map(
@@ -209,7 +267,12 @@ class DirDB(DatabaseABC):
     def _save(self, key: str, value: SysGraph) -> None:
         target = self._target_path(key)
         target.parent.mkdir(parents=True, exist_ok=True)
+        with self.__lock:
+            old_path = self.__key_paths.get(key)
         value.write_npz(target)
+        if old_path is not None and old_path != target:
+            with contextlib.suppress(FileNotFoundError):
+                old_path.unlink()
         with self.__lock:
             self.__key_paths[key] = target
 
@@ -217,11 +280,13 @@ class DirDB(DatabaseABC):
     def _save_many(
         self, items: list[tuple[str, SysGraph]], *, workers: int = 1
     ) -> None:
+        for key, _ in items:
+            self._validate_key(key)
         if workers == 1 or len(items) <= 1:
             for key, value in items:
                 self._save(key, value)
             return
-        from graphatoms.parallel import _dispatch_parallel_map
+        from graphatoms._exec import _dispatch_parallel_map
 
         n_workers = os.cpu_count() or 1 if int(workers) <= 0 else int(workers)
         _dispatch_parallel_map(

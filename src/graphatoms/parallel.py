@@ -1,26 +1,23 @@
-"""Domain parallel helpers with optional ``arrayff.parallel`` acceleration.
+"""Domain parallel batch facades with optional ``arrayff.parallel`` support.
 
-Preferentially delegates parallel execution to optional :mod:`arrayff.parallel`
-(``arrayff>=0.4.0``, unlocking distributed ``ray``, ``dask``, ``dask-mpi``, and
-``mpi`` backends in addition to local executors) when installed, and seamlessly
-falls back to :mod:`graphatoms._parallel_builtin` (``serial``, ``thread``,
-``multiprocessing``, ``joblib`` with BLAS thread pinning) otherwise.
+Low-level execution primitives live in :mod:`graphatoms._exec` so lower layers
+(``geometry/``, ``system/``, ``system/database/``) never import this facade.
 """
 
 from __future__ import annotations
 
-import os
 import warnings
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Iterable, Mapping
+from types import MappingProxyType
 from typing import Any
 
-from graphatoms._arrayff import get_arrayff_parallel
-from graphatoms._parallel_builtin import (
-    ALL_KNOWN_BACKENDS,
-    BuiltInThreadExecutor,
-    builtin_parallel_map,
-    normalize_backend as _builtin_normalize_backend,
+from graphatoms._exec import (
+    _normalize_and_validate_backend,
+    _run_map,
+    _thread_executor,
+    parallel_map,
 )
+from graphatoms._parallel_builtin import _resolve_nworkers
 
 __all__ = [
     "canonical_keys",
@@ -32,165 +29,14 @@ __all__ = [
     "select_clusters_many",
 ]
 
+_DEFAULT_PARSE_BONDS: Mapping[str, Any] = MappingProxyType({"method": "raw"})
+
 
 def _warn_deprecated(name: str, replacement: str) -> None:
     warnings.warn(
         f"graphatoms.parallel.{name} is deprecated; use {replacement} instead.",
         DeprecationWarning,
         stacklevel=3,
-    )
-
-
-def _thread_executor(
-    nworkers: int | None = None,
-    *,
-    thread_limit: int | None = 1,
-) -> Any:
-    """Return ``arrayff.parallel.ThreadExecutor`` or built-in fallback."""
-    aff_par = get_arrayff_parallel()
-    if aff_par is not None:
-        return aff_par.ThreadExecutor(
-            nworkers=nworkers, thread_limit=thread_limit
-        )
-    return BuiltInThreadExecutor(nworkers=nworkers, thread_limit=thread_limit)
-
-
-def _dispatch_parallel_map[T, R](
-    fn: Callable[..., R],
-    items: Iterable[T],
-    *,
-    backend: str = "multiprocessing",
-    workers: int = 1,
-    shared_state: Any = None,
-    state_factory: Callable[[Any], Any] | None = None,
-    chunksize: int | None = None,
-    worker_threads: int | None = 1,
-    mp_context: str | None = "spawn",
-) -> list[R]:
-    """Dispatch to ``arrayff.parallel.parallel_map`` or built-in fallback."""
-    aff_par = get_arrayff_parallel()
-    if aff_par is not None:
-        return aff_par.parallel_map(
-            fn,
-            items,
-            backend=backend,
-            workers=workers,
-            shared_state=shared_state,
-            state_factory=state_factory,
-            chunksize=chunksize,
-            worker_threads=worker_threads,
-            mp_context=mp_context,
-        )
-    return builtin_parallel_map(
-        fn,
-        items,
-        backend=backend,
-        workers=workers,
-        shared_state=shared_state,
-        state_factory=state_factory,
-        chunksize=chunksize,
-        worker_threads=worker_threads,
-        mp_context=mp_context,
-    )
-
-
-def _normalize_and_validate_backend(
-    backend: str,
-    *,
-    default_auto: str,
-) -> tuple[str, Any | None]:
-    aff_par = get_arrayff_parallel()
-    if aff_par is not None:
-        resolved = (
-            default_auto
-            if backend == "auto"
-            else aff_par.normalize_backend(backend)
-        )
-        if resolved not in aff_par.EXECUTOR_BACKENDS:
-            raise ValueError(
-                f"Unknown backend {backend!r}; expected 'auto' or one of "
-                f"{aff_par.EXECUTOR_BACKENDS}."
-            )
-        return resolved, aff_par
-    resolved = (
-        default_auto
-        if backend == "auto"
-        else _builtin_normalize_backend(backend)
-    )
-    if resolved not in ALL_KNOWN_BACKENDS:
-        raise ValueError(
-            f"Unknown backend {backend!r}; expected 'auto' or one of "
-            f"{ALL_KNOWN_BACKENDS}."
-        )
-    return resolved, None
-
-
-def _run_map[T, R](
-    fn: Callable[..., R],
-    items: Iterable[T],
-    *,
-    workers: int = 1,
-    backend: str = "auto",
-    default_auto: str = "thread",
-    shared_state: Any = None,
-    state_factory: Callable[[Any], Any] | None = None,
-    chunksize: int | None = None,
-) -> list[R]:
-    resolved, aff_par = _normalize_and_validate_backend(
-        backend, default_auto=default_auto
-    )
-    if aff_par is None and resolved not in (
-        "serial",
-        "thread",
-        "multiprocessing",
-        "joblib",
-    ):
-        raise ImportError(
-            f"Backend {resolved!r} requires optional dependency "
-            "'arrayff>=0.4.0'; install with "
-            "`pip install 'graphatoms[arrayff]'`."
-        )
-    seq = list(items)
-    if not seq:
-        return []
-    if workers == 1 or len(seq) <= 1:
-        if shared_state is None and state_factory is None:
-            return [fn(item) for item in seq]
-        state = (
-            state_factory(shared_state)
-            if state_factory is not None
-            else shared_state
-        )
-        return [fn(item, state) for item in seq]
-    return _dispatch_parallel_map(
-        fn,
-        seq,
-        backend=resolved,
-        workers=workers,
-        shared_state=shared_state,
-        state_factory=state_factory,
-        chunksize=chunksize,
-        worker_threads=1,
-        mp_context="spawn",
-    )
-
-
-def parallel_map[T, R](
-    fn: Callable[[T], R],
-    items: Iterable[T],
-    *,
-    workers: int = 1,
-    backend: str = "auto",
-    chunksize: int | None = None,
-) -> list[R]:
-    """Map ``fn`` across ``items`` via ``arrayff.parallel`` or built-in."""
-    return _run_map(
-        fn,
-        items,
-        workers=workers,
-        backend=backend,
-        default_auto="thread",
-        chunksize=chunksize,
     )
 
 
@@ -214,15 +60,16 @@ def from_ase_many(
     atoms_list: Iterable[Any],
     *,
     cls: Any = None,
-    parse_bonds: Mapping[str, Any] | None = {"method": "raw"},
+    parse_bonds: Mapping[str, Any] | None = _DEFAULT_PARSE_BONDS,
     parse_atoms_is_outer_or_not: bool = False,
-    workers: int = 1,
+    workers: int | None = 1,
     backend: str = "auto",
     **kwargs: Any,
 ) -> list[Any]:
     """Convert many ``ase.Atoms`` objects into ``SysGraph``/``System``."""
+    bonds_cfg = None if parse_bonds is None else dict(parse_bonds)
     tasks = [
-        (atoms, cls, parse_bonds, parse_atoms_is_outer_or_not, kwargs)
+        (atoms, cls, bonds_cfg, parse_atoms_is_outer_or_not, kwargs)
         for atoms in atoms_list
     ]
     return _run_map(
@@ -246,7 +93,7 @@ def canonical_keys(
     *,
     method: str = "bliss",
     distance_digits: int | None = None,
-    workers: int = 1,
+    workers: int | None = 1,
     backend: str = "process",
 ) -> list[str]:
     """Compute canonical keys for many systems in parallel."""
@@ -260,32 +107,12 @@ def canonical_keys(
     )
 
 
-def _local_key_shared_worker(
-    item: tuple[Any, Any],
-    state: tuple[Any, dict[str, Any]],
-) -> Any:
-    structure, is_adsorbate = item
-    reference, kwargs = state
-    from graphatoms.system.local_key import local_adsorption_key
-
-    if reference is None:
-        return local_adsorption_key(
-            structure, is_adsorbate=is_adsorbate, **kwargs
-        )
-    return local_adsorption_key(
-        structure,
-        is_adsorbate=is_adsorbate,
-        reference=reference,
-        **kwargs,
-    )
-
-
 def local_adsorption_keys(
     structures: Iterable[Any],
     *,
     reference: Any = None,
     is_adsorbate: Any = None,
-    workers: int = 1,
+    workers: int | None = 1,
     backend: str = "process",
     **kwargs: Any,
 ) -> list[Any]:
@@ -297,41 +124,17 @@ def local_adsorption_keys(
     distributed backends (``ray``, ``dask``, ``dask-mpi``, ``mpi``) so
     clean-substrate WL ranks are never recomputed per structure.
     """
-    from graphatoms.system.local_key import SubstrateReference
+    from graphatoms.system.local_key import (
+        local_adsorption_keys as _local_keys,
+    )
 
-    items = list(structures)
-    if not items:
-        return []
-    if reference is not None and not isinstance(reference, SubstrateReference):
-        reference = SubstrateReference.from_substrate(
-            reference,
-            parse_bonds=kwargs.get("parse_bonds"),
-            pair_overrides=kwargs.get("pair_overrides"),
-        )
-    masks: list[Any]
-    if is_adsorbate is None:
-        masks = [None] * len(items)
-    elif (
-        isinstance(is_adsorbate, Sequence)
-        and not isinstance(is_adsorbate, (str, bytes))
-        and len(is_adsorbate) == len(items)
-        and not isinstance(is_adsorbate[0], bool)
-        and (
-            isinstance(is_adsorbate[0], (Sequence, int))
-            or hasattr(is_adsorbate[0], "shape")
-        )
-    ):
-        masks = list(is_adsorbate)
-    else:
-        masks = [is_adsorbate] * len(items)
-
-    return _run_map(
-        _local_key_shared_worker,
-        list(zip(items, masks, strict=True)),
+    return _local_keys(
+        structures,
+        is_adsorbate=is_adsorbate,
+        reference=reference,
         workers=workers,
         backend=backend,
-        default_auto="multiprocessing",
-        shared_state=(reference, kwargs),
+        **kwargs,
     )
 
 
@@ -355,17 +158,20 @@ def match_many(
     target: Any,
     patterns: Iterable[Any],
     *,
-    workers: int = 1,
+    workers: int | None = 1,
     backend: str = "auto",
     **kwargs: Any,
 ) -> list[Any]:
     """Match many patterns against one target system."""
     pats = list(patterns)
+    if not pats:
+        return []
     if backend != "auto":
         kwargs = dict(kwargs)
         kwargs["backend"] = backend
     sub_backend = kwargs.get("backend", "igraph")
-    if workers == 1 or len(pats) <= 1:
+    n_workers = _resolve_nworkers(workers, len(pats))
+    if n_workers == 1 or len(pats) <= 1:
         return [target.get_match_mode(pat, **kwargs) for pat in pats]
     allowed_fast = {
         "backend",
@@ -383,13 +189,13 @@ def match_many(
         and set(kwargs) <= allowed_fast
     ):
         return _match_many_rdkit_threads(
-            target, pats, workers=workers, **kwargs
+            target, pats, workers=n_workers, **kwargs
         )
     par_backend = "thread" if sub_backend == "rdkit" else "multiprocessing"
     return _run_map(
         _match_many_shared_worker,
         pats,
-        workers=workers,
+        workers=n_workers,
         backend=par_backend,
         shared_state=(target, kwargs),
     )
@@ -412,11 +218,55 @@ def _match_many_rdkit_threads(
     )
     from graphatoms.system.subiso import SubgraphMatcher
 
+    if not isinstance(target, BondGraph) or not all(
+        isinstance(pat, BondGraph) for pat in patterns
+    ):
+        raise TypeError("match_many expects BondGraph/SysGraph objects.")
+
+    algorithm = kwargs.get("algorithm", "auto")
+    if algorithm == "lad":
+        raise ValueError(
+            "algorithm='lad' is only supported by backend='igraph'; "
+            "got backend='rdkit'."
+        )
+    if algorithm not in ("auto", "vf2"):
+        raise ValueError(
+            f"Unknown algorithm {algorithm!r}; "
+            "expected 'auto', 'lad', or 'vf2'."
+        )
+
+    return_match_target = kwargs.get("return_match_target", False)
+    if return_match_target not in (False, True, "sparse"):
+        raise ValueError(
+            "return_match_target must be False, True, or 'sparse'; "
+            f"got {return_match_target!r}."
+        )
+
+    if target.check_induced_graph():
+        raise ValueError("Target must be a non-CN graph (System / SysGraph).")
+    for pat in patterns:
+        if not pat.check_induced_graph():
+            raise ValueError("Pattern must be a has-CN graph (Cluster).")
+        if pat.natoms > target.natoms:
+            raise ValueError(
+                f"Pattern has more atoms ({pat.natoms}) than target "
+                f"({target.natoms})."
+            )
+
     only_number_color = bool(kwargs.get("only_number_color", False))
     induced = bool(kwargs.get("induced", True))
-    return_match_target = kwargs.get("return_match_target", False)
     only_count = bool(kwargs.get("only_count", False))
     unique_sites = bool(kwargs.get("unique_sites", False))
+
+    if return_match_target is True and not only_count:
+        warnings.warn(
+            "return_match_target=True returns a dense "
+            "(N_match, N_system) array that uses O(N_match * N_system) "
+            "memory.",
+            DeprecationWarning,
+            stacklevel=3,
+        )
+
     target_colors = target.numbers if only_number_color else target.node_colors
     matcher = SubgraphMatcher(
         target.P,
@@ -425,10 +275,6 @@ def _match_many_rdkit_threads(
         algorithm="vf2",
         induced=induced,
     )
-    if not isinstance(target, BondGraph) or not isinstance(
-        patterns[0], BondGraph
-    ):
-        raise TypeError("match_many expects BondGraph/SysGraph objects.")
 
     def run_one(pat: Any) -> Any:
         pattern_colors = pat.numbers if only_number_color else pat.node_colors
@@ -441,14 +287,7 @@ def _match_many_rdkit_threads(
             rows = deduplicate_match_sites(rows)
         if return_match_target == "sparse":
             return match_rows_to_sparse(rows, target.natoms)
-        if return_match_target:
-            warnings.warn(
-                "return_match_target=True returns a dense "
-                "(N_match, N_system) array that uses O(N_match * N_system) "
-                "memory.",
-                DeprecationWarning,
-                stacklevel=3,
-            )
+        if return_match_target is True:
             out = -np.ones((len(rows), target.natoms), dtype=int)
             out[np.arange(len(rows))[:, None], rows] = np.arange(
                 pat.natoms, dtype=int
@@ -456,8 +295,7 @@ def _match_many_rdkit_threads(
             return out
         return rows
 
-    n_workers = os.cpu_count() or 1 if int(workers) <= 0 else int(workers)
-    n_workers = max(1, min(n_workers, len(patterns)))
+    n_workers = _resolve_nworkers(workers, len(patterns))
     with _thread_executor(nworkers=n_workers, thread_limit=1) as executor:
         return executor.map(run_one, patterns)
 
@@ -466,7 +304,7 @@ def match_targets(
     targets: Iterable[Any],
     pattern: Any,
     *,
-    workers: int = 1,
+    workers: int | None = 1,
     backend: str = "auto",
     **kwargs: Any,
 ) -> list[Any]:
@@ -495,7 +333,7 @@ def _build_cluster_worker_state(
     neighbor_ids = (
         None
         if system.pair is None or system.nbonds == 0
-        else system._BondGraph__NEIGHBOR_CSR
+        else system.get_neighbor_csr()
     )
     spatial_index = None
     if method == "distance" and "spatial_index" not in kwargs:
@@ -535,7 +373,7 @@ def select_clusters_many(
     method: str = "distance",
     max_moved_threshold: float | int | None = None,
     env_threshold: float | int | None = None,
-    workers: int = 1,
+    workers: int | None = 1,
     backend: str = "thread",
     **kwargs: Any,
 ) -> list[Any]:
@@ -560,7 +398,7 @@ def select_clusters_many(
             method=method,  # type: ignore[arg-type]
             max_moved_threshold=max_moved_threshold,
             env_threshold=env_threshold,
-            workers=1 if resolved == "serial" else workers,
+            workers=1 if resolved == "serial" else _resolve_nworkers(workers),
             **kwargs,
         )
     return _run_map(

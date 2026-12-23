@@ -9,16 +9,11 @@ import warnings
 
 import numpy as np
 from ase.data import covalent_radii as COV_R
-from scipy.spatial.transform import Rotation as Rot
 
-from graphatoms.geometry.neighbors import (
-    MICKDTree,
-    SpatialNeighborIndex,
-    complete_cell,
-)
-from graphatoms.geometry.sample import fibonacci_lattice
+from graphatoms.geometry.sample import antipodal_fibonacci_lattice
 
 if TYPE_CHECKING:
+    from graphatoms.geometry.neighbors import MICKDTree, SpatialNeighborIndex
     from graphatoms.system.gas import Gas
     from graphatoms.system.graph import SysGraph
 
@@ -89,6 +84,8 @@ def _rotation_aligning(src: np.ndarray, dst: np.ndarray) -> np.ndarray:
         return np.eye(3, dtype=float)
     if c < -1.0 + 1e-10:
         # 180-degree rotation around any axis perpendicular to a.
+        from scipy.spatial.transform import Rotation as Rot
+
         axis, _ = _orthonormal_tangents(a)
         return Rot.from_rotvec(np.pi * axis).as_matrix()
     v = np.cross(a, b)
@@ -145,15 +142,17 @@ def compute_site_frame(
         else np.zeros(3, dtype=bool)
     )
 
-    # MIC-unwrap core atoms around core[0].
+    # MIC-unwrap core atoms around core[0] using exact Minkowski-reduced MIC.
+    from graphatoms.geometry.neighbors import (
+        MICKDTree,
+        SpatialNeighborIndex,
+        displacements_mic,
+    )
+
     core_pos = positions[core].copy()
     if len(core) > 1 and is_per:
-        full = complete_cell(cell, pbc)
-        inv_full = np.linalg.inv(full)
         ref = core_pos[0]
-        frac = (core_pos - ref) @ inv_full
-        frac = np.where(pbc, frac - np.round(frac), frac)
-        core_pos = ref + frac @ full
+        core_pos = ref + displacements_mic(core_pos - ref, cell, pbc)
 
     center = core_pos.mean(axis=0)
     core_radius = (
@@ -187,28 +186,43 @@ def compute_site_frame(
     if np.any(keep):
         v = disp[keep]
         d = dists[keep]
-        r_nbr = COV_R[numbers[j_orig[keep]]]
+        j_keep = j_orig[keep]
+        r_nbr = COV_R[numbers[j_keep]]
         v_hat = v / d[:, None]
-        # Safe angular half-cone of each occluding neighbour: guard sqrt(<0).
         sin_alpha = np.minimum(0.9999, r_nbr / np.maximum(d, 1e-6))
-        cos_alpha = np.sqrt(np.maximum(0.0, 1.0 - sin_alpha * sin_alpha))
-        alpha = np.arccos(np.clip(cos_alpha, -1.0, 1.0))
+        # When core atoms sit closer to the site centroid than their covalent
+        # radius (e.g. a C-C bridge on graphene), capping their obstacle cone
+        # prevents an artificial ~90-degree blind belt from masking surrounding
+        # surface atoms while still excluding directions along the core bond.
+        if len(core) >= 2:
+            is_core_hit = np.isin(j_keep, core) & (d <= core_radius + 0.05)
+            over_core = is_core_hit & (r_nbr > 0.85 * d)
+            if np.any(over_core):
+                sin_alpha = np.where(
+                    over_core, np.minimum(sin_alpha, 0.5), sin_alpha
+                )
+        alpha = np.arcsin(sin_alpha)
 
-        dirs = fibonacci_lattice(max(64, int(n_samples)))
+        dirs = antipodal_fibonacci_lattice(max(64, int(n_samples)))
         # Clearance angle from each candidate to nearest obstacle cone.
         dots = np.clip(dirs @ v_hat.T, -1.0, 1.0)
         ang = np.arccos(dots) - alpha[None, :]
         clearance = np.min(ang, axis=1)
         best_val = float(np.max(clearance))
-        # Average directions within 0.08 rad of the maximum open cone to obtain
-        # a symmetric, smooth normal on flat facets and hollows.
-        top = clearance >= best_val - 0.08
+        # Restrict averaging to one connected spherical cap around best_dir so
+        # symmetric 2D sheets (graphene, 1-layer slabs) never average +z and
+        # -z caps into an in-plane vector; break exact +-z ties toward +z.
+        best_candidates = np.flatnonzero(clearance >= best_val - 1e-6)
+        best_idx = int(
+            best_candidates[np.argmax(dirs[best_candidates, 2])]
+            if best_candidates.size > 1
+            else np.argmax(clearance)
+        )
+        best_dir = dirs[best_idx]
+        top = (clearance >= best_val - 0.08) & ((dirs @ best_dir) > 0.5)
         mean_dir = dirs[top].mean(axis=0)
         norm_m = float(np.linalg.norm(mean_dir))
-        if norm_m > 1e-6:
-            normal = mean_dir / norm_m
-        else:
-            normal = dirs[int(np.argmax(clearance))].copy()
+        normal = mean_dir / norm_m if norm_m > 1e-06 else best_dir.copy()
     else:
         normal = np.array([0.0, 0.0, 1.0], dtype=float)
 
@@ -295,6 +309,10 @@ def generate_adsorption_poses(
     if max_poses is not None and int(max_poses) <= 0:
         return np.empty((0, n_gas, 3), dtype=float)
 
+    from scipy.spatial.transform import Rotation as Rot
+
+    from graphatoms.geometry.neighbors import SpatialNeighborIndex
+
     core = np.unique(np.asarray(core_indices, dtype=np.intp).ravel())
     if spatial_index is None:
         spatial_index = SpatialNeighborIndex.from_sysgraph(sys, max_cutoff=6.0)
@@ -355,7 +373,7 @@ def generate_adsorption_poses(
             others = np.delete(local, idx, axis=0)
             outward = others.mean(axis=0)
             if float(np.linalg.norm(outward)) < 1e-6:
-                outward = e1
+                outward = e3 if (is_linear or is_planar) else e1
             rot0 = _rotation_aligning(outward, frame.normal)
             base = local @ rot0.T
             # Linear end-on is rotationally invariant around normal; others

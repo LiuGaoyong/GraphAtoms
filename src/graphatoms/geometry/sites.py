@@ -104,6 +104,25 @@ def find_sites_pymatgen(
     atoms = as_atoms(obj)
     if not atoms.pbc[:2].all():
         raise ValueError("pymatgen site finding needs a slab periodic in a, b.")
+    orig_pbc = np.asarray(atoms.pbc, dtype=bool).copy()
+    if atoms.cell.rank < 3:
+        from graphatoms.geometry._neighbors_builtin import (
+            _orthogonal_periodic_cell,
+        )
+
+        cell_arr = np.asarray(atoms.cell.array, dtype=float)
+        periodic = orig_pbc & cell_arr.any(axis=1)
+        ortho = _orthogonal_periodic_cell(cell_arr, periodic)
+        pos = np.asarray(atoms.positions, dtype=float)
+        for axis in range(3):
+            if not periodic[axis]:
+                unit = ortho[axis] / max(
+                    float(np.linalg.norm(ortho[axis])), 1e-12
+                )
+                proj = pos @ unit if len(pos) else np.zeros(1)
+                span = float(proj.max() - proj.min()) if len(pos) else 0.0
+                ortho[axis] = unit * max(span + 20.0, 20.0)
+        atoms.set_cell(ortho, scale_atoms=False)
     atoms.pbc = True
     finder = AdsorbateSiteFinder(
         AseAtomsAdaptor.get_structure(atoms)  # type: ignore
@@ -134,7 +153,7 @@ def find_sites_pymatgen(
                 [raw_sites[idx][1] - distance * normal for idx, _ in need]
             )
             _, d = get_distances(
-                feet, atoms.positions[surface], atoms.cell, True
+                feet, atoms.positions[surface], atoms.cell, orig_pbc
             )
             for (idx, k), row in zip(need, d, strict=True):
                 indices_list[idx] = surface[np.argsort(row, kind="stable")[:k]]

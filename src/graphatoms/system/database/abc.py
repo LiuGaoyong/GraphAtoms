@@ -1,6 +1,7 @@
+import contextlib
 from abc import abstractmethod
-from collections.abc import Iterable, Mapping
-from typing import Literal, TypeVar, override
+from collections.abc import Iterable, Iterator, Mapping
+from typing import Any, Literal, Self, TypeVar, override
 
 import numpy as np
 from ase import Atoms
@@ -9,22 +10,33 @@ from graphatoms.system import SysGraph
 
 T_Graph = TypeVar("T_Graph", bound=SysGraph)
 
+__all__ = ["DatabaseABC"]
+
+
+def _format_positions_uuid(positions: np.ndarray) -> str:
+    """Hash rounded positions with canonicalized ``+0.0`` (never ``-0.00``)."""
+    from graphatoms.utils.bytestool import hash_string
+
+    geometry = np.asarray(positions, dtype=float)
+    # Values rounding to 0.00 with negative sign must hash identically to +0.00.
+    clean = np.where(np.abs(geometry) < 5e-3, 0.0, geometry)
+    pos_str = "".join(
+        f"{x:20.2f}{y:20.2f}{z:20.2f} \n" for x, y, z in clean.tolist()
+    )
+    return hash_string(pos_str)
+
 
 def _key_for_record(args: tuple[SysGraph, bool, str]) -> str:
     """Top-level picklable worker: metadata key of one record."""
     value, use_positions_uuid, key_method = args
     if key_method == "bliss":
         return value.get_key_for_metadata(use_positions_uuid)
-    base = f"{value.formula}-{value.get_canonical_key(key_method)}"
-    if not use_positions_uuid:
-        return base
-    from graphatoms.utils.bytestool import hash_string
+    from graphatoms.system.gas import Gas
 
-    geometry = np.asarray(value.positions, dtype=float)
-    pos_str = "".join(
-        f"{x:20.2f}{y:20.2f}{z:20.2f} \n" for x, y, z in geometry.tolist()
-    )
-    return f"{base}-{hash_string(pos_str)}"
+    base = f"{value.formula}-{value.get_canonical_key(key_method)}"
+    if not use_positions_uuid or isinstance(value, Gas):
+        return base
+    return f"{base}-{_format_positions_uuid(value.positions)}"
 
 
 def _key_for_topology(
@@ -47,7 +59,8 @@ class DatabaseABC(Mapping[str, Atoms]):
     Keys come from ``SysGraph.get_key_for_metadata`` (or ``bliss_sparse`` when
     ``key_method="bliss_sparse"``), so the same structure always maps to the
     same key in every backend. Records are added with :meth:`add` /
-    :meth:`add_many` and are never overwritten or removed.
+    :meth:`add_many` (non-overwriting) or stored directly under an explicit key
+    via :meth:`put` / :meth:`put_many` (with optional ``overwrite=True``).
     """
 
     @abstractmethod
@@ -68,6 +81,21 @@ class DatabaseABC(Mapping[str, Atoms]):
         self.use_positions_uuid = bool(use_positions_uuid)
         self.key_method: Literal["bliss", "bliss_sparse"] = key_method
 
+    def close(self) -> None:
+        """Close any open session handle (no-op for stateless backends)."""
+
+    def __enter__(self) -> Self:
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        self.close()
+
+    @contextlib.contextmanager
+    def session(self, *args: Any, **kwargs: Any) -> Iterator[Self]:
+        """Optional batch session context manager (no-op by default)."""
+        del args, kwargs
+        yield self
+
     def key_of(self, value: SysGraph) -> str:
         """Return the key under which ``value`` is (or would be) stored."""
         if self.key_method == "bliss":
@@ -81,9 +109,7 @@ class DatabaseABC(Mapping[str, Atoms]):
         if isinstance(key, SysGraph):
             key = self.key_of(key)
         if not isinstance(key, str):
-            raise TypeError(
-                f"The key must be a string or a SysGraph, got {type(key)}."
-            )
+            return False
         return self._contains(key)
 
     @abstractmethod
@@ -93,12 +119,12 @@ class DatabaseABC(Mapping[str, Atoms]):
     def allthing(self) -> Mapping[str, Atoms]: ...
     @abstractmethod
     def _save(self, key: str, value: SysGraph) -> None:
-        """Store ``value`` under ``key``; ``key`` is new."""
+        """Store ``value`` under ``key``, replacing any existing record."""
 
     def _save_many(
         self, items: list[tuple[str, SysGraph]], *, workers: int = 1
     ) -> None:
-        """Store several new records; backends may batch this."""
+        """Store several records, replacing existing keys when present."""
         for key, value in items:
             self._save(key, value)
 
@@ -118,7 +144,8 @@ class DatabaseABC(Mapping[str, Atoms]):
             key: Record key string.
             value: The :class:`SysGraph` to store.
             overwrite: When False (default), skip writing if ``key`` already
-                exists and return False.
+                exists and return False. When True, replace any existing
+                record atomically.
 
         Returns:
             bool: True if written, False if already present and skipped.
@@ -141,7 +168,8 @@ class DatabaseABC(Mapping[str, Atoms]):
 
         Args:
             items: Iterable of ``(key, value)`` pairs.
-            overwrite: When False (default), skip keys already present.
+            overwrite: When False (default), skip keys already present. When
+                True, replace existing records for those keys.
             workers: Worker threads forwarded to ``_save_many``.
 
         Returns:
@@ -228,7 +256,7 @@ class DatabaseABC(Mapping[str, Atoms]):
         if workers == 1 or len(vals) <= 1:
             keys = [self.key_of(value) for value in vals]
         else:
-            from graphatoms.parallel import (
+            from graphatoms._exec import (
                 _dispatch_parallel_map as _parallel_map,
             )
 

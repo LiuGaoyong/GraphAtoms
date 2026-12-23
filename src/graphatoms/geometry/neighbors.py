@@ -77,9 +77,10 @@ def _clear_delegated_cache() -> None:
 
 def __getattr__(name: str) -> Any:
     if name in _DELEGATED_EXPORTS:
-        value = _resolve_mic_attr(name)
-        globals()[name] = value
-        return value
+        # Resolve dynamically via _arrayff so runtime changes to
+        # GRAPHATOMS_USE_ARRAYFF always stay in sync with
+        # active_neighbors_backend().
+        return _resolve_mic_attr(name)
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
@@ -250,6 +251,10 @@ class SpatialNeighborIndex:
         """Return True if any query atom clashes with indexed atoms."""
         from ase.data import covalent_radii as cov_r
 
+        if not np.isfinite(scale) or float(scale) < 0.0:
+            raise ValueError(
+                f"scale must be finite and non-negative, got {scale!r}."
+            )
         if self._numbers is None:
             raise ValueError(
                 "has_steric_clash requires `numbers` to be indexed."
@@ -287,6 +292,11 @@ class SpatialNeighborIndex:
         if exclude_indices is not None:
             excl = np.asarray(exclude_indices, dtype=np.intp).ravel()
             if excl.size:
+                excl = np.where(excl < 0, excl + self.natoms, excl)
+                if int(excl.min()) < 0 or int(excl.max()) >= self.natoms:
+                    raise IndexError(
+                        f"exclude_indices out of bounds for size {self.natoms}."
+                    )
                 keep = ~np.isin(j, excl)
                 i, j, d = i[keep], j[keep], d[keep]
                 if i.size == 0:

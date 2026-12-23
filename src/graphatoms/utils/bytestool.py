@@ -20,11 +20,23 @@ try:
 except ImportError:
     snappy = None
 
-SUPPORTED_COMPRESS_FORMATS = ["z", "gz", "bz2", "lzma", "xz"]
+_COMPRESS_FORMATS: list[str] = ["z", "gz", "bz2", "lzma", "xz"]
 if snappy is not None:
-    SUPPORTED_COMPRESS_FORMATS.append("snappy")
-SUPPORTED_HASHLIB_FORMATS = list(hashlib.algorithms_available)
+    _COMPRESS_FORMATS.append("snappy")
+SUPPORTED_COMPRESS_FORMATS: tuple[str, ...] = tuple(_COMPRESS_FORMATS)
+
+# Variable-output XOF algorithms (shake_128, shake_256) require a digest length
+# argument to hexdigest()/digest(); exclude them from fixed-length hash list.
+_XOF_ALGORITHMS = frozenset({"shake_128", "shake_256"})
+SUPPORTED_HASHLIB_FORMATS: tuple[str, ...] = tuple(
+    sorted(a for a in hashlib.algorithms_available if a not in _XOF_ALGORITHMS)
+)
+
 __all__ = [
+    "SUPPORTED_COMPRESS_FORMATS",
+    "SUPPORTED_HASHLIB_FORMATS",
+    "atomic_write",
+    "atomic_write_text",
     "compress",
     "decompress",
     "hash",
@@ -153,7 +165,7 @@ def hash(
     return_string: bool = True,
     algo: str = "blake2b",
 ) -> bytes | str:
-    """Return the hashing string of the given value.
+    """Return the hashing digest of the given value.
 
     Args:
         value (bytes | str): The input value
@@ -232,15 +244,13 @@ def _fsync_dir(path: Path) -> None:
 
 
 def atomic_write(target: Path, writer: Callable[[Path], Any]) -> None:
-    """Write `target` atomically.
+    """Write ``target`` atomically.
 
-    The `writer` callback receives a temporary path in the same
-    directory and must create/write the file there. The temp file is
-    fsynced and then os.replace()d onto `target`. Because both paths
-    live in the same directory, os.replace is atomic on POSIX.
-
-    The temp file keeps `target.suffix`, so callers such as
-    ``np.savez`` that auto-append ".npz" behave correctly.
+    The ``writer`` callback receives a hidden temporary path in the same
+    directory and must create/write the file there. The temp file is fsynced
+    and atomically moved onto ``target`` via :func:`os.replace`. On any
+    failure (including :exc:`KeyboardInterrupt`), the temporary file is
+    unlinked before re-raising.
     """
     target = Path(target)
     target.parent.mkdir(parents=True, exist_ok=True)
@@ -248,16 +258,16 @@ def atomic_write(target: Path, writer: Callable[[Path], Any]) -> None:
     tmp = target.parent / f"{file_stem}{target.suffix}"
     try:
         writer(tmp)
-        # ensure the file is synced to disk
-        with open(tmp, "rb") as f:
+        with contextlib.suppress(OSError), open(tmp, "r+b") as f:
             os.fsync(f.fileno())
         os.replace(tmp, target)
         _fsync_dir(target.parent)
-    except Exception:
+    except BaseException:
         with contextlib.suppress(FileNotFoundError):
             tmp.unlink()
         raise
 
 
-def atomic_write_text(target: Path, text: str, encoding="utf-8") -> None:
+def atomic_write_text(target: Path, text: str, encoding: str = "utf-8") -> None:
+    """Atomically write UTF-8 text to ``target``."""
     atomic_write(target, lambda p: p.write_text(text, encoding=encoding))

@@ -25,7 +25,7 @@ if TYPE_CHECKING:
     from pymatgen.core.structure import Molecule as PmgMol
     from pymatgen.core.structure import Structure as PmgStrct
 
-__all__ = ["Box", "Energetics", "Structure"]
+__all__ = ["Box", "Energetics", "Matter", "Structure"]
 
 
 class Box(OurFrozenModel):
@@ -38,6 +38,13 @@ class Box(OurFrozenModel):
     def _string(self) -> str:
         return "PBC" if self.is_periodic else "NOPBC"
 
+    @cached_property
+    @override
+    def hash(self) -> str:
+        from graphatoms.utils.bytestool import hash_string
+
+        return hash_string(self.to_str())
+
     @model_validator(mode="after")
     def __check_cell(self) -> Self:
         if not self.is_periodic:
@@ -47,12 +54,7 @@ class Box(OurFrozenModel):
 
     @cached_property
     def is_periodic(self) -> bool:
-        """True if at least one axis is periodic with a non-zero vector.
-
-        A 2D cell (e.g. graphene, whose third vector is zero and whose third
-        axis is not periodic) counts as periodic. Requiring a non-zero cell
-        volume here would wrongly classify it as a molecule and drop its cell.
-        """
+        """True if at least one axis is periodic with a non-zero vector."""
         if self.pbc is None or self.cell is None:
             return False
         has_vector = np.linalg.norm(self.cell, axis=1) > 1e-6
@@ -60,12 +62,7 @@ class Box(OurFrozenModel):
 
     @cached_property
     def ase_pbc(self) -> np.ndarray:
-        """Per-axis periodic flags as a (3,) bool array, for ``ase.Atoms``.
-
-        Use this rather than :attr:`is_periodic`, which is a single flag
-        ("periodic along at least one axis") and would turn a slab with
-        ``pbc=[True, True, False]`` into a 3D-periodic crystal.
-        """
+        """Per-axis periodic flags as a (3,) bool array, for ``ase.Atoms``."""
         if self.pbc is None:
             return np.zeros(3, dtype=bool)
         return np.asarray(self.pbc, dtype=bool)
@@ -120,7 +117,7 @@ class Energetics(OurFrozenModel):
 
     Attributes:
         frequencies: Vibrational frequencies (cm^-1).
-        fmax: Maximum force (eV/Å).
+        fmax: Maximum force (eV/A).
         energy: Potential energy (eV).
     """
 
@@ -151,6 +148,13 @@ class Energetics(OurFrozenModel):
         return ",".join(lst)
 
     @cached_property
+    @override
+    def hash(self) -> str:
+        from graphatoms.utils.bytestool import hash_string
+
+        return hash_string(self.to_str())
+
+    @cached_property
     @abstractmethod
     def natoms(self) -> int: ...
 
@@ -166,8 +170,7 @@ class Energetics(OurFrozenModel):
     def FQ(self) -> NDArray:
         if self.frequencies is None:
             return np.full(self.natoms * 3, np.nan)
-        else:
-            return self.frequencies
+        return self.frequencies
 
     @validate_call
     def check_minima(
@@ -176,33 +179,29 @@ class Energetics(OurFrozenModel):
         fqmin: PositiveFloat = 30.0,
         only_force: bool = False,
     ) -> bool:
-        """Whether the system is a minima.
+        """Whether the system is a converged local minimum.
 
-        The criteria for a minima are:
-            a) The energy is not None.
-            b) The maximum force is not None and less than the threshold.
-            c) The frequencies are not None and all the frequencies are
-                greater than zero or the absolute value of the maximum
-                imaginary frequencies are less than the threshold.
-            d) If only_force is True, then the system is a minima if the
-                maximum force is less than the threshold.
+        Criteria:
+            a) ``energy`` is not ``None``.
+            b) For ``natoms == 1``: ``fmax`` is either ``None`` or
+               ``<= fmax`` (a single isolated atom has no internal vibrations).
+            c) For ``natoms > 1``: ``fmax`` is not ``None`` and ``<= fmax``,
+               and (unless ``only_force=True``) ``frequencies`` is non-empty
+               with ``min(frequencies) > -fqmin``.
         """
-        if self.natoms <= 1:
-            return True  # A single atom must be a minima.
-        elif (
-            self.energy is None
-            or self.fmax is None
-            or self.fmax > abs(float(fmax))
-        ):
+        if self.natoms == 0 or self.energy is None:
             return False
-        elif only_force:
+        if self.natoms == 1:
+            return self.fmax is None or self.fmax <= abs(float(fmax))
+        if self.fmax is None or self.fmax > abs(float(fmax)):
+            return False
+        if only_force:
             return True
-        elif self.frequencies is None or self.frequencies.size == 0:
+        if self.frequencies is None or self.frequencies.size == 0:
             return False
-        else:
-            min_abs_freq = abs(float(fqmin))
-            min_freq = float(np.min(self.frequencies))
-            return min_freq > 0 or abs(min_freq) < min_abs_freq
+        min_abs_freq = abs(float(fqmin))
+        min_freq = float(np.min(self.frequencies))
+        return min_freq > 0 or abs(min_freq) < min_abs_freq
 
     @validate_call
     def check_ts(
@@ -210,48 +209,51 @@ class Energetics(OurFrozenModel):
         fmax: PositiveFloat = 0.1,
         fqmin: PositiveFloat = 20.0,
     ) -> bool:
-        """Whether the system is a transition state.
+        """Whether the system is a first-order transition state (saddle point).
 
-        The criteria for a transition state are:
-            a) The energy is not None.
-            b) The maximum force is not None and less than the threshold.
-            c) The frequencies are not None and the absolute value of the
-                maximum imaginary frequencies are less than the threshold
-                and there is only one imaginary frequency.
+        Criteria:
+            a) ``natoms > 1`` and ``energy`` is not ``None``.
+            b) ``fmax`` is not ``None`` and ``<= fmax``.
+            c) ``frequencies`` is non-empty and has **exactly one** imaginary
+               mode strictly below ``-fqmin`` (all remaining modes are
+               ``> -fqmin``, tolerating zero trans/rot modes or tiny numerical
+               Hessian noise).
         """
-        if self.natoms <= 1:
-            return False  # A single atom cannot be a transition state.
-        elif (
+        if self.natoms is not None and self.natoms <= 1:
+            return False
+        if (
             self.energy is None
             or self.fmax is None
             or self.fmax > abs(float(fmax))
             or self.frequencies is None
         ):
             return False
-        else:
-            return self._check_freqs(self.frequencies, fqmin)
+        return self._check_freqs(self.frequencies, fqmin)
 
     @staticmethod
     def _check_freqs(freqs: NDArray, fqmin: PositiveFloat = 20.0) -> bool:
-        """True if exactly one mode is imaginary beyond ``-fqmin``."""
+        """True if exactly one mode is imaginary strictly below ``-fqmin``."""
         ordered = np.sort(np.asarray(freqs, dtype=float).ravel())
         if ordered.size == 0:
             return False
-        if ordered[0] >= -abs(float(fqmin)):
+        thresh = -abs(float(fqmin))
+        if ordered[0] >= thresh:
             return False  # no clearly imaginary mode
-        # A single mode (e.g. a diatomic) with one imaginary frequency counts.
-        return ordered.size == 1 or bool(ordered[1] > 0)
+        # Exactly one mode below -fqmin; tolerate zero trans/rot modes or tiny
+        # numerical Hessian noise above -fqmin in the second lowest mode.
+        return ordered.size == 1 or bool(ordered[1] > thresh)
+
+    def _selected_vib_energies(self, fqmin: float) -> np.ndarray:
+        if self.frequencies is None:
+            return np.empty(0, dtype=float)
+        freqs = np.asarray(self.frequencies, dtype=float).ravel()
+        return freqs[freqs >= abs(float(fqmin))] * invcm
 
     @validate_call
     def _get_thermo(self, fqmin: PositiveFloat = 50.0) -> Any:
         from ase.thermochemistry import HarmonicThermo
 
-        if self.frequencies is None:
-            evib = np.array([])
-        else:
-            cond = self.frequencies >= abs(float(fqmin))
-            freqs = self.frequencies[cond]
-            evib = freqs * invcm
+        evib = self._selected_vib_energies(float(fqmin))
         return HarmonicThermo(
             vib_energies=evib,  # type: ignore
             potentialenergy=self.E,
@@ -265,19 +267,22 @@ class Energetics(OurFrozenModel):
         fqmin: PositiveFloat = 50.0,
         temp: NonNegativeFloat = 300,
     ) -> float:
-        """Calculates the change in internal energy due to vibrations.
+        """Calculate the change in internal energy due to vibrations (0 -> T).
 
         Args:
-            fqmin (PositiveFloat, optional):
-                a frequency threshold in cm^-1. Defaults to 50.0.
-            temp (NonNegativeFloat, optional):
-                a temperature given in Kelvin. Defaults to 300.
+            fqmin: Frequency threshold in cm^-1. Defaults to 50.0.
+            temp: Temperature in Kelvin. Defaults to 300.
 
         Returns:
-            float: the internal energy change 0->T in eV.
+            Vibrational internal energy contribution ``U_vib(T) - ZPE`` in eV.
         """
+        evib = self._selected_vib_energies(float(fqmin))
+        if evib.size == 0 or float(temp) == 0.0:
+            return 0.0
         thermo: BaseThermoChem = self._get_thermo(fqmin=fqmin)  # type: ignore
-        return thermo.get_vib_energy_contribution(temperature=temp)
+        return float(
+            thermo.get_vib_energy_contribution(temperature=float(temp))
+        )
 
     @validate_call
     def get_vibrational_entropy_contribution(
@@ -286,22 +291,25 @@ class Energetics(OurFrozenModel):
         fqmin: PositiveFloat = 50.0,
         temp: NonNegativeFloat = 300,
     ) -> float:
-        """Calculates the entropy due to vibrations.
+        """Calculate the vibrational entropy contribution.
 
         Args:
-            fqmin (PositiveFloat, optional):
-                a frequency threshold in cm^-1. Defaults to 50.0.
-            temp (NonNegativeFloat, optional):
-                a temperature given in Kelvin. Defaults to 300.
+            fqmin: Frequency threshold in cm^-1. Defaults to 50.0.
+            temp: Temperature in Kelvin. Defaults to 300.
 
         Returns:
-            float: the internal energy change 0->T in eV.
+            Vibrational entropy in eV/K.
         """
+        evib = self._selected_vib_energies(float(fqmin))
+        if evib.size == 0 or float(temp) == 0.0:
+            return 0.0
         thermo: BaseThermoChem = self._get_thermo(fqmin=fqmin)  # type: ignore
-        return thermo.get_vib_entropy_contribution(
-            temperature=float(temp),
-            return_list=False,
-        )  # type: ignore
+        return float(
+            thermo.get_vib_entropy_contribution(
+                temperature=float(temp),
+                return_list=False,
+            )  # type: ignore
+        )
 
     @validate_call
     def get_enthalpy(
@@ -310,22 +318,24 @@ class Energetics(OurFrozenModel):
         fqmin: PositiveFloat = 50.0,
         temp: NonNegativeFloat = 300,
     ) -> float:
-        """Calculates the enthalpy in in the harmonic approximation.
-
-        Note: In the harmonic approximation, the
-            enthalpy is equal the interal energy.
+        """Calculate the internal energy / enthalpy in the harmonic limit.
 
         Args:
-            fqmin (PositiveFloat, optional):
-                a frequency threshold in cm^-1. Defaults to 50.0.
-            temp (NonNegativeFloat, optional):
-                a temperature given in Kelvin. Defaults to 300.
+            fqmin: Frequency threshold in cm^-1. Defaults to 50.0.
+            temp: Temperature in Kelvin. Defaults to 300.
 
         Returns:
-            float: the enthalpy in eV.
+            Harmonic enthalpy in eV.
         """
+        evib = self._selected_vib_energies(float(fqmin))
+        if evib.size == 0:
+            return float(self.E)
+        if float(temp) == 0.0:
+            return float(self.E + 0.5 * float(np.sum(evib)))
         thermo: HarmonicThermo = self._get_thermo(fqmin=fqmin)  # type: ignore
-        return thermo.get_internal_energy(temperature=temp, verbose=False)
+        return float(
+            thermo.get_internal_energy(temperature=float(temp), verbose=False)
+        )
 
     @validate_call
     def get_entropy(
@@ -334,25 +344,25 @@ class Energetics(OurFrozenModel):
         fqmin: PositiveFloat = 50.0,
         temp: NonNegativeFloat = 300,
     ) -> float:
-        """Calculates the entropy in in the harmonic approximation.
-
-        Note: In the harmonic approximation, the
-            entropy is equal the vibrational entropy.
+        """Calculate the entropy in the harmonic approximation.
 
         Args:
-            fqmin (PositiveFloat, optional):
-                a frequency threshold in cm^-1. Defaults to 50.0.
-            temp (NonNegativeFloat, optional):
-                a temperature given in Kelvin. Defaults to 300.
+            fqmin: Frequency threshold in cm^-1. Defaults to 50.0.
+            temp: Temperature in Kelvin. Defaults to 300.
 
         Returns:
-            float: the entropy in eV/K.
+            Harmonic entropy in eV/K.
         """
+        evib = self._selected_vib_energies(float(fqmin))
+        if evib.size == 0 or float(temp) == 0.0:
+            return 0.0
         thermo: HarmonicThermo = self._get_thermo(fqmin=fqmin)  # type: ignore
-        return thermo.get_entropy(
-            temperature=float(temp),
-            verbose=False,
-        )  # type: ignore
+        return float(
+            thermo.get_entropy(
+                temperature=float(temp),
+                verbose=False,
+            )  # type: ignore
+        )
 
     @validate_call
     def get_free_energy(
@@ -361,28 +371,29 @@ class Energetics(OurFrozenModel):
         fqmin: PositiveFloat = 50.0,
         temp: NonNegativeFloat = 300,
     ) -> float:
-        """Calculates the free energy.
-
-        Note:
-            a) In the harmonic approximation, the free energy
-                is equal the Helmholtz free energy.
-            b) In the ideal gas approximation, the free energy
-                is equal the Gibbs free energy.
+        """Calculate the Helmholtz (harmonic) or Gibbs (ideal-gas) free energy.
 
         Args:
-            fqmin (PositiveFloat, optional):
-                a frequency threshold in cm^-1. Defaults to 50.0.
-            temp (NonNegativeFloat, optional):
-                a temperature given in Kelvin. Defaults to 300.
+            fqmin: Frequency threshold in cm^-1. Defaults to 50.0.
+            temp: Temperature in Kelvin. Defaults to 300.
 
         Returns:
-            float: the Helmholtz/Gibbs free energy in eV.
+            Free energy in eV.
         """
+        evib = self._selected_vib_energies(float(fqmin))
+        if evib.size == 0:
+            return float(self.E)
+        if float(temp) == 0.0:
+            return float(self.E + 0.5 * float(np.sum(evib)))
         thermo: HarmonicThermo = self._get_thermo(fqmin=fqmin)  # type: ignore
-        return thermo.get_helmholtz_energy(temperature=temp, verbose=False)
+        return float(
+            thermo.get_helmholtz_energy(temperature=float(temp), verbose=False)
+        )
 
 
 class Matter(OurFrozenModel):
+    """Base atomic composition model holding read-only atomic numbers."""
+
     numbers: Annotated[NDArray, numpy_validator(int)]
 
     def __len__(self) -> int:
@@ -391,6 +402,13 @@ class Matter(OurFrozenModel):
     @override
     def _string(self) -> str:
         return self.formula
+
+    @cached_property
+    @override
+    def hash(self) -> str:
+        from graphatoms.utils.bytestool import hash_string
+
+        return hash_string(self.to_str())
 
     @cached_property
     def natoms(self) -> int:
@@ -447,7 +465,7 @@ class Structure(Matter, Box, Energetics):
 
     @cached_property
     def area(self) -> float:
-        """Get the area (in Å^2) of this structure."""
+        """Get the SASA area (in A^2) of this structure."""
         from graphatoms.utils import rdutils
 
         rdmol: rdutils.RDMol = rdutils.get_rdmol(
@@ -470,7 +488,7 @@ class Structure(Matter, Box, Energetics):
         return (*tuple(result), "ase", "pymatgen")
 
     @staticmethod
-    def _ase2dct(atoms: Atoms, **kw) -> dict[str, Any]:
+    def _ase2dct(atoms: Atoms, **kw: Any) -> dict[str, Any]:
         dct: dict[str, Any] = {
             k: v
             for k, v in atoms.todict().items()  #
@@ -479,8 +497,6 @@ class Structure(Matter, Box, Energetics):
         if isinstance(atoms.calc, Calculator):
             result = atoms.calc.results
             given = dct.keys() | kw.keys()
-            # Only read results the calculator already has; a missing key is
-            # normal, anything else is a real error and must propagate.
             if "energy" not in given and "energy" in result:
                 dct["energy"] = result["energy"]
             if "fmax" not in given and "forces" in result:
@@ -489,7 +505,7 @@ class Structure(Matter, Box, Energetics):
         return dct
 
     @classmethod
-    def from_ase(cls, atoms: Atoms, **kw) -> Self:
+    def from_ase(cls, atoms: Atoms, **kw: Any) -> Self:
         dct = cls._ase2dct(atoms=atoms, **kw)
         return super().from_dict(dct, **kw)
 
@@ -497,7 +513,7 @@ class Structure(Matter, Box, Energetics):
         self,
         *,
         exclude_energetics: bool = False,
-        **kwargs,
+        **kwargs: Any,
     ) -> Atoms:
         return Atoms(
             numbers=self.numbers,
@@ -526,12 +542,12 @@ class Structure(Matter, Box, Energetics):
         self,
         *,
         exclude_energetics: bool = False,
-        **kwargs,
+        **kwargs: Any,
     ) -> "PmgStrct | PmgMol":
         raise NotImplementedError
 
     @classmethod
-    def from_pymatgen(cls, obj: "PmgStrct | PmgMol", **kw) -> Self:
+    def from_pymatgen(cls, obj: "PmgStrct | PmgMol", **kw: Any) -> Self:
         raise NotImplementedError
 
     def update_geometry(
@@ -542,17 +558,11 @@ class Structure(Matter, Box, Energetics):
         exclude_energetics: bool = True,
         **kwargs: Any,
     ) -> Self:
-        """Return a copy with new positions.
-
-        Args:
-            new_positions: ``(natoms, 3)`` positions in Angstrom.
-            deep: Deep-copy the remaining fields.
-            exclude_energetics: Energy, forces and frequencies describe the
-                old geometry, so they are dropped by default (same as
-                ``SysGraph.update_geometry``). Pass False to keep them.
-            **kwargs: Ignored; accepted so subclasses can share the call.
-        """
-        pos = np.asarray(new_positions, dtype=float).reshape(self.natoms, 3)
+        """Return a copy with new positions (copied and marked read-only)."""
+        pos = np.array(new_positions, dtype=float, copy=True).reshape(
+            self.natoms, 3
+        )
+        pos.setflags(write=False)
         update: dict[str, Any] = {"positions": pos}
         if exclude_energetics:
             update |= dict.fromkeys(Energetics.__pydantic_fields__)
@@ -569,6 +579,7 @@ class Structure(Matter, Box, Energetics):
     ) -> Self:
         update: dict[str, Any] = {"energy": float(energy), "fmax": float(fmax)}
         if frequencies is not None:
-            frequencies = np.asarray(frequencies, dtype=float)
-            update["frequencies"] = frequencies.flatten()
+            freq_arr = np.array(frequencies, dtype=float, copy=True).flatten()
+            freq_arr.setflags(write=False)
+            update["frequencies"] = freq_arr
         return self.model_copy(update=update, deep=deep)

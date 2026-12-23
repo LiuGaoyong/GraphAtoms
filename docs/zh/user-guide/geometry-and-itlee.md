@@ -17,7 +17,7 @@
 
 ## 表面原子检测（`is_outer` / `check_atoms_is_inner`）
 
-在每个原子的共价球面上均匀采样 1,000 个 Fibonacci 球面点，判定其是否被相邻原子的共价球完全遮蔽以区分体相与表层原子：
+在每个原子的共价球面上均匀采样 1,000 个反演对称的对跖 Fibonacci 球面点（`antipodal_fibonacci_lattice`），判定其是否被相邻原子（含紧凑原胞的周期自身镜像）的共价球完全遮蔽以区分体相与表层原子：
 
 - `check_atoms_is_inner(...)` 采用分块 BLAS 矩阵点积流式求值（`atom_block=256`、`dot_step=64`），中等体系峰值内存 `< 2 MB`，50,000 原子大板坯峰值仅 **20.4 MB**。
 - 支持传入 `target_indices=...` 仅重算局部受影响原子（赋能 `SysGraph.update_local_geometry`），并通过 `workers=` 启用 BLAS 限流多线程并发。
@@ -36,7 +36,7 @@
 
 - **晶体对称性（`graphatoms.geometry.symmetry`）**：基于 `spglib>=2` 提供 `get_symmetry_dataset` 与 `get_equivalent_atoms`。
 - **外部结构比对（`graphatoms.geometry.compare`）**：封装 `ase_equivalent`（`SymmetryEquivalenceCheck`）与 `pymatgen_equivalent`（周期晶体用 `StructureMatcher`，分子/团簇用 `HungarianOrderMatcher`）。
-- **周期局域 SASA（`graphatoms.geometry.sasa`）**：`local_sasa` 与 `adsorption_contact_area` 在多周期镜像壳层上直接经由 C++ RDKit `RWMol` 计算 Shrake–Rupley 溶剂可及表面积，跨 $3\times 3$ 与 $5\times 5$ 超胞满足超胞不变性（误差 $< 10^{-4}\,\text{\AA}^2$）。
+- **周期局域 SASA（`graphatoms.geometry.sasa`）**：`local_sasa` 与 `adsorption_contact_area` 采用真实元素范德华半径并在自动计算的物理遮蔽多周期镜像壳层上经由 C++ RDKit `RWMol` 计算 Shrake–Rupley 溶剂可及表面积，跨 $3\times 3$ 与 $5\times 5$ 超胞满足超胞不变性（误差 $< 10^{-4}\,\text{\AA}^2$）。
 
 ## Array API 多数组后端兼容
 

@@ -2,6 +2,8 @@ import numpy as np
 from numpy import typing as npt
 from scipy.spatial.transform import Rotation as Rot
 
+__all__ = ["kabsch", "rotate"]
+
 
 def rotate(
     points: npt.ArrayLike,
@@ -20,7 +22,7 @@ def rotate(
             draws a new uniformly random rotation on every call.
         center (npt.ArrayLike, optional): The center of the rotation.
             Defaults to None which means that rotation will take
-                place around the geometry center of input points.
+            place around the geometry center of input points.
         rng (np.random.Generator | int, optional): Random generator or integer
             seed used when ``rotation`` is None for reproducible rotations.
 
@@ -46,81 +48,73 @@ def rotate(
             "Rotation must be an instance of scipy.spatial.transform.Rotation."
         )
 
-    points = np.asarray(points, dtype=float)
-    if points.ndim != 2 or points.shape[-1] != 3:
+    points_arr = np.asarray(points, dtype=float)
+    if points_arr.ndim != 2 or points_arr.shape[-1] != 3:
         raise ValueError("Points must be an array of 3D points.")
 
-    if center is None:
-        center = points.mean(axis=0)
+    if center is not None:
+        center_arr = np.asarray(center, dtype=float)
+        if center_arr.ndim != 1 or center_arr.shape[0] != 3:
+            raise ValueError("Center must be a 3D vector.")
+    elif len(points_arr) == 0:
+        return points_arr.copy()
     else:
-        center = np.asarray(center, dtype=float)
-    if center.ndim != 1 or center.shape[0] != 3:
-        raise ValueError("Center must be a 3D vector.")
+        center_arr = points_arr.mean(axis=0)
 
-    return rotation.apply(points - center) + center
+    if len(points_arr) == 0:
+        return points_arr.copy()
+
+    return rotation.apply(points_arr - center_arr) + center_arr
 
 
 def kabsch(
     A: npt.ArrayLike,
     B: npt.ArrayLike,
 ) -> tuple[Rot, np.ndarray, float]:
-    """Find rotation matrix and translation vector for convert A into B.
+    """Find optimal proper rotation and translation aligning ``B`` onto ``A``.
 
-    This method solves and returns the R & t in
-        A = rotate(B, R) + t
-        where A & B are Nx3 matrices for point coordinates,
-            R is the scipy Rotation object, and
-            t is the 3D translation vector.
+    Solves ``min_{R in SO(3)} ||A - (rotate(B, R) + t)||_F`` and returns
+    ``(R, t, rmsd)`` where:
 
-    Note:
-        ``rotate`` rotates around the centroid of B, so ``t`` is the
-        centroid shift ``mean(A) - mean(B)``. It is *not* the ``t`` of the
-        origin-based convention ``A = R.apply(B) + t``; for that one use
-        ``mean(A) - R.apply(mean(B))``.
+    - ``A ~= rotate(B, R) + t`` (with ``rotate`` centered on ``mean(B)``),
+    - ``t = mean(A) - mean(B)`` (for the origin-based convention
+      ``A = R.apply(B) + t_origin``, use ``mean(A) - R.apply(mean(B))``),
+    - ``rmsd = sqrt(mean_i ||a_i - (R (b_i - mean(B)) + mean(A))||^2)`` in
+      the same length units as ``A`` and ``B`` (``0.0`` for empty arrays).
 
-    See details:
-        https://nghiaho.com/?page_id=671
-        https://github.com/nghiaho12/rigid_transform_3D
-        https://blog.csdn.net/u012836279/article/details/80203170
-        https://blog.csdn.net/u012836279/article/details/80351462
-    Advanced Methods:
-        https://github.com/mammasmias/IterativeRotationsAssignments
-        https://pubs.acs.org/doi/10.1021/acs.jcim.2c01187
+    Args:
+        A: Target coordinates of shape ``(N, 3)``.
+        B: Source coordinates of shape ``(N, 3)``.
 
     Returns:
-        Tuple[np.ndarray, np.ndarray]:
-            The first item is rotation matrix which is the instance
-                instance of scipy.spatial.transform.Rotation.
-            The second item is translation vector.
-            The third item is the RMSD value.
+        Tuple ``(rotation, translation, rmsd)``.
     """
-    A, B = np.asarray(A, dtype=float), np.asarray(B, dtype=float)
-    if A.ndim != 2 or B.ndim != 2:
-        raise ValueError("Arrays must be of 2D arrays.")
-    if A.shape[-1] != 3 or B.shape[-1] != 3:
+    A_arr, B_arr = np.asarray(A, dtype=float), np.asarray(B, dtype=float)
+    if A_arr.ndim != 2 or B_arr.ndim != 2:
+        raise ValueError("Arrays must be 2D arrays.")
+    if A_arr.shape[-1] != 3 or B_arr.shape[-1] != 3:
         raise ValueError("Array elements must be 3D vectors.")
-    assert isinstance(A, np.ndarray) and isinstance(B, np.ndarray)  # noqa: S101 - type narrowing
+    if A_arr.shape != B_arr.shape:
+        raise ValueError(
+            f"Input point clouds must have the same shape; "
+            f"got {A_arr.shape} and {B_arr.shape}."
+        )
+    if len(A_arr) == 0:
+        return Rot.identity(), np.zeros(3, dtype=float), 0.0
 
-    # find mean/centroid
-    centroid_A: np.ndarray = np.mean(A, axis=0)
-    centroid_B: np.ndarray = np.mean(B, axis=0)
+    centroid_A = np.mean(A_arr, axis=0)
+    centroid_B = np.mean(B_arr, axis=0)
+    A_c = A_arr - centroid_A
+    B_c = B_arr - centroid_B
 
-    # subtract mean
-    # NOTE: doing A -= centroid_A will modifiy input!
-    A, B = A - centroid_A, B - centroid_B
-    assert np.all(np.abs(np.mean(A, axis=0)) < 1e-5)  # noqa: S101 - internal invariant
-    assert np.all(np.abs(np.mean(B, axis=0)) < 1e-5)  # noqa: S101 - internal invariant
-
-    if len(A) == 0:
-        return Rot.identity(), centroid_A - centroid_B, 0.0
-    # Solve min ||A - B R^T||_F over proper rotations R in SO(3) via SVD
-    # directly, avoiding SciPy's align_vectors warning/catch_warnings path
-    # (which mutates the process-wide warnings registry).
-    u, _, vt = np.linalg.svd(B.T @ A)
+    # Solve min ||A_c - B_c R^T||_F over proper rotations R in SO(3) via SVD
+    # directly, avoiding SciPy's align_vectors warning/catch_warnings path.
+    u, _, vt = np.linalg.svd(B_c.T @ A_c)
     rot_mat = vt.T @ u.T
     if np.linalg.det(rot_mat) < 0:
         vt[-1, :] *= -1.0
         rot_mat = vt.T @ u.T
     rotation = Rot.from_matrix(rot_mat)
-    rmsd = float(np.linalg.norm(A - B @ rot_mat.T))
+    residual = A_c - B_c @ rot_mat.T
+    rmsd = float(np.sqrt(np.mean(np.einsum("ij,ij->i", residual, residual))))
     return rotation, centroid_A - centroid_B, rmsd

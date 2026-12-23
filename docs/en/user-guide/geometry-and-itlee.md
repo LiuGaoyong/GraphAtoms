@@ -37,9 +37,11 @@ cached Minkowski-reduced MIC engine:
 
 ## Surface-Atom Detection (`is_outer` / `check_atoms_is_inner`)
 
-Surface vs. bulk atoms are classified by sampling 1,000 Fibonacci points on
-each atom's covalent sphere and checking whether neighbouring covalent spheres
-completely cover the surface shell:
+Surface vs. bulk atoms are classified by sampling 1,000 inversion-symmetric
+antipodal Fibonacci points (`antipodal_fibonacci_lattice`) on each atom's
+covalent sphere and checking whether neighbouring covalent spheres (including
+periodic self-images on compact primitive cells) completely cover the surface
+shell:
 
 - `check_atoms_is_inner(...)` streams atom blocks (`atom_block=256`,
   `dot_step=64`) using BLAS dot products, keeping peak `tracemalloc` memory
@@ -83,9 +85,9 @@ surface reconstructions. `graphatoms.geometry.itlee` implements **ITLEE**
   for periodic crystals, `HungarianOrderMatcher` for clusters/molecules).
 - **PBC-aware SASA (`graphatoms.geometry.sasa`)**: `local_sasa` and
   `adsorption_contact_area` evaluate Shrake–Rupley solvent-accessible surface
-  areas on a multi-image MIC shell via direct C++ RDKit `RWMol` —
-  supercell-invariant to $< 10^{-4}\,\text{\AA}^2$ across $3\times 3$ vs.
-  $5\times 5$ slabs.
+  areas using real element van der Waals radii on an automatically sized
+  multi-image MIC shell via direct C++ RDKit `RWMol` — supercell-invariant to
+  $< 10^{-4}\,\text{\AA}^2$ across $3\times 3$ vs. $5\times 5$ slabs.
 
 ## Array API Compatibility
 

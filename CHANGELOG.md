@@ -7,6 +7,9 @@ All notable releases of `graphatoms` are linked to their corresponding
 
 ### Added
 
+- Opt-in `substrate_topology: Literal["none", "binding", "shell"] = "none"` on `local_adsorption_key`, `local_adsorption_keys`, and `SysGraph.get_local_canonical_key` (`"binding"` adds static clean-substrate edges among binding atoms to distinguish co-adsorbate spacing; `"shell"` adds the 1-hop clean-substrate neighbourhood to distinguish close-packed fcc vs. hcp hollow sites while preserving v4.1.0 byte-identical default keys).
+- Opt-in `distance_mode: Literal["star", "edge"] = "star"` on `canonical_key_from_arrays`, `SysGraph.get_canonical_key`, and `rigid_substrate_bliss_key` (`"edge"` performs exact edge-weighted canonicalization via coloured bond-midpoint subdivision while keeping `"star"` byte-identical to v4.1.0 by default).
+- Canonical `ITLEEResult` name in `graphatoms.geometry.itlee` (preserving `ITLIEEResult` as an exact alias) and inversion-symmetric `antipodal_fibonacci_lattice` in `graphatoms.geometry.sample`.
 - Public multi-hop `BondGraph.get_neighbors(..., hop=1)` backed by CSR BFS (`k_hop_neighbors`).
 - Public `DatabaseABC.put` and `DatabaseABC.put_many` for precomputed-key writes and database merges.
 - Public `SysGraph.to_array_bundle()` and `SysGraph.from_array_bundle()` covering all Pydantic model fields for shared-memory/IPC transport.
@@ -17,6 +20,10 @@ All notable releases of `graphatoms` are linked to their corresponding
 
 ### Changed
 
+- Modularized the package into a strict top-level acyclic DAG with zero circular imports:
+  - Extracted Layer-0 execution primitives into `graphatoms._exec` so `geometry/`, `system/`, and `system/database/` never import the `graphatoms.parallel` facade.
+  - Converted `graphatoms.system.database.__init__` to PEP 562 lazy exports (cutting `import graphatoms.system.database` cold-start time by ~14× and eliminating `database <-> migrate` coupling).
+  - Split internal implementations of `graph.py` (`_tags.py`, `_match_dispatch.py`, `_mutations.py`, `_io.py`), `local_key.py` (`_local_bonds.py`, `_substrate_ref.py`), `bonds.py` (`_cycles.py`, `_match_utils.py`), `subiso.py` (`_subiso_backends.py`), and `system.py` (`_sites.py`) while keeping 100% backward-compatible public re-exports.
 - Decoupled `arrayff` from mandatory runtime dependencies into the optional
   `graphatoms[arrayff]` extra (`arrayff>=0.4.0`):
   - `graphatoms.geometry.neighbors` and `check_atom_is_inner` now prefer
@@ -37,6 +44,26 @@ All notable releases of `graphatoms` are linked to their corresponding
     warnings (only `select_clusters_many` recommends `Cluster.batch_from_select`).
 - Deprecated `graphatoms.geometry.{find_sites_pymatgen, find_sites_acat, compute_site_frame, generate_adsorption_poses}` in favour of `adsorption.geometry`.
 - Removed unused `pandas` runtime dependency.
+
+### Fixes
+
+- **Geometry & Physics**:
+  - `utils.rdutils.get_atomic_sasa`, `geometry.local_sasa`, `geometry.adsorption_contact_area`, and `Structure.area` now use real element van der Waals radii (RDKit periodic table with ASE fallback) instead of a hardcoded `1.0 Å` radius, auto-size `shell_cutoff` to the exact physical occlusion radius, deduplicate periodic images with spatial tolerance (fixing `round(*1000)` boundary artifacts), and deduplicate repeated `focus_indices` to prevent `NaN`.
+  - `geometry.rotation.kabsch` now returns the true RMSD ($\sqrt{\frac{1}{N}\sum \|r_i\|^2}$) instead of the unnormalized Frobenius norm, with empty-array and shape guards.
+  - `geometry.inner_outer` (`check_atoms_is_inner` / `check_atom_is_inner`) removed the erroneous `d >= r_j` lower bound (fixing compact/ionic bulk crystals such as rutile $\text{TiO}_2$ and rocksalt $\text{CaO}$), switched to the inversion-symmetric `antipodal_fibonacci_lattice` (fixing centrosymmetric diamond Si), retained periodic self-images (fixing primitive 1-atom bulk cells), and aligned `pbc` handling across single-atom and batched paths.
+  - `geometry.itlee._procrustes_l2` evaluates the direct Frobenius residual after SVD to eliminate catastrophic cancellation at tight tolerances (e.g. `delta=1e-8`); `system.itlee_match._bond_tree` handles disconnected periodic patterns safely (`p < 0`) and selects lowest-RMSD representatives under `unique_sites=True`.
+  - `geometry.sample.inverse_3d_sphere_surface_sampling` now draws truly i.i.d. uniform points on $S^2$; `geometry.adsorption.compute_site_frame` restricts normal averaging to a single cap with softened core cones on tight 2D sheets (graphene bridge); `geometry.bond_list(method="pymatgen")` deduplicates `MultiDiGraph` edges into binary CSR and completes vacuum axes on 2D slabs; `geometry.symmetry` and `geometry.mic` orthogonalize tilted non-periodic slab axes.
+- **Graph, Canonical Keys & Matching**:
+  - `_pattern_diameter_bound` now computes exact all-pairs BFS diameter so `must_intersect` never under-prunes cyclic or asymmetric patterns.
+  - `SubstrateReference` freezes internal arrays read-only, validates bond-rule signatures and cell/PBC compatibility before reusing cached substrate bonds/KD-trees, recomputes exact substrate distances in `rigid_substrate_bliss_key` when `1e-12 <= max_disp < 1e-4`, and supports rigid-rotation-invariant mapping on non-periodic nanoparticles.
+  - `local_adsorption_keys` handles shared integer index lists (e.g. `is_adsorbate=[8, 9]`) identically for serial and parallel execution; `local_adsorption_key` enforces periodic adsorbate self-loop parity and dynamic collision-free colour strides.
+  - `BondGraph._weisfeiler_lehman_step` pairs each neighbour colour directly with its quantized bond length (`color:dist`) and normalizes `-0.0`; `canonical_key_from_arrays` honours `coordination` and zero-edge WL depth; `subiso` guards 0-edge targets, rejects self-loops consistently, and supports `SubgraphMatcher(algorithm="auto")`.
+  - `SysGraph` incremental operators (`update_local_geometry`, `update_adsorption`, `remove_atoms`, `split_desorbed_gas`) delegate AABB prefiltering to `geometry.neighbors.aabb_mic_candidates`, refresh `is_outer` on all fallback/empty-bond/adsorbate paths, validate `AtomTag` and `uint8` CN invariants, preserve `Gas` subclass fields, and MIC-unwrap periodic desorbed fragments and cross-boundary cores.
+  - `SysGraph.from_ase` merges multiple `FixAtoms` constraints without overriding explicit `is_fix`; `SysGraph.smarts` unions all shortest paths for permutation invariance; `SysGraph.is_equivalent(method="graph")` uses `node_colors` whenever either side carries `coordination`; `System.get_site_core` / `get_site_core_idx` filter `exclude_adsorbate_atoms=True` before site enumeration; `Cluster.from_select` validates `env_threshold >= max_moved_threshold >= 0` and freezes unwrapped positions.
+- **Models, Thermochemistry, Parallel & Storage**:
+  - `OurBaseModel.__eq__` uses exact comparison for integer/boolean arrays and scalars (`np.allclose` only on floating/complex arrays); `OurFrozenModel` preserves read-only array flags across `model_copy`, `deepcopy`, and `pickle`; `BondGraph.hashes` returns an immutable cached list; `Energetics` handles empty vibrational arrays, `T=0`, standalone `check_ts`, and zero trans/rot modes; `Gas` relaxes linear SVD tolerance (`0.03`) for DFT bending noise, applies Truhlar low-frequency clamping, defaults odd-electron radicals to `S=0.5`, and handles radicals/metals gracefully in `smiles`.
+  - `DirDB` rejects path-traversal/separator keys and skips hidden/temp files; `AseH5DB`, `AseSqliteDB`, and `DirDB` honour `overwrite=True` cleanly, preserve `Gas.symmetry_number`/`spin` in `db[key]` and streaming `migrate_keys`, and keep `AseH5DB.session()` thread-safe with safe default HDF5 locking and SQLite transaction rollback.
+  - `_exec._run_map` / `_parallel_builtin` fix `state_factory` with `shared_state=None`, distributed alias normalization, BLAS limit leak in `BuiltInThreadExecutor`, and `ProcessPoolExecutor` lifecycle.
 
 ## [4.1.0] - 2026-12-20
 

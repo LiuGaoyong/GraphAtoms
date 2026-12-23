@@ -55,8 +55,12 @@ graph digests:
 | `"nauty"` | Exact isomorphism | Exact via nauty/Traces | Requires `pip install "graphatoms[nauty]"` |
 | `"weisfeiler_lehman"` | Fast invariant hash | $O(E)$ | Zero `igraph` construction; can collide on rare non-isomorphic graphs |
 
-- Pass `distance_digits=2` to append an element-pair-tagged bond-length
-  signature (`get_distance_signature`) for geometric discrimination.
+- Pass `distance_digits=2` to include quantized bond lengths:
+  `distance_mode="star"` (default) appends a permutation-invariant
+  star-multiset signature (`get_distance_signature`), while
+  `distance_mode="edge"` performs exact edge-weighted canonicalization via
+  coloured bond-midpoint subdivision (distinguishing edge-length isomers that
+  share identical vertex star multisets).
 - `SysGraph.get_key_for_metadata(use_positions_uuid=False, method="auto", wl_threshold=2000)`
   automatically switches from `"bliss"` to `"wl"` above `wl_threshold` atoms
   for scalable KMC state indexing.
