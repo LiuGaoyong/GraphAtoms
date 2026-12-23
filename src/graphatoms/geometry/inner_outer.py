@@ -13,7 +13,7 @@ from graphatoms.geometry.sample import (
 )
 
 
-def check_atom_is_inner(  # noqa: D417
+def check_atom_is_inner(
     index: int,
     numbers: np.ndarray,
     geometry: np.ndarray,
@@ -26,7 +26,7 @@ def check_atom_is_inner(  # noqa: D417
         index (int): the index of the atom.
         numbers (np.ndarray): the atomic number.
         geometry (np.ndarray): the atomic geometry.
-        adjacency_matrix (sp.csr_matrix): the adjacency matrix.
+        adjacency_array (sp.csr_matrix): the adjacency matrix row.
         cell (Cell, optional): the periodic cell. Defaults to None.
 
     Returns:

@@ -1694,7 +1694,7 @@ class SysGraph(BondGraph, Structure, AtomTag, GasMixin):
         mark_as_core: bool = False,
         local_update: bool = True,
         deep: bool = True,
-        **kwargs,
+        **kwargs: Any,
     ) -> Self:
         """Append adsorbate atoms and update bonds/tags.
 
@@ -2206,7 +2206,7 @@ class SysGraph(BondGraph, Structure, AtomTag, GasMixin):
         parse_bonds: Mapping[str, Any] | None = {"method": "raw"},
         deep: bool = True,
         exclude_energetics: bool = True,
-        **kwargs,
+        **kwargs: Any,
     ) -> Self:
         """Return a copy with new positions and a re-derived bond graph.
 

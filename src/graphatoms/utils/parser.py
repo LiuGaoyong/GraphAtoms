@@ -10,7 +10,9 @@ if TYPE_CHECKING:
     from omegaconf import DictConfig
 
 
-def hydra_parse(cfg: DictConfig, cls: type, debug: bool = False, **kw) -> Any:
+def hydra_parse(
+    cfg: DictConfig, cls: type, debug: bool = False, **kw: Any
+) -> Any:
     """Parse Hydra DictConfig to instantiate an object.
 
     Args:

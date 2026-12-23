@@ -48,7 +48,7 @@ class Cluster(SysGraph):
         cls,
         system: System,
         core: np.ndarray | Sequence[int],
-        *args,
+        *args: Any,
         method: str | Literal["hop", "distance"] = "distance",
         max_moved_threshold: float | int | None = None,
         env_threshold: float | int | None = None,
@@ -57,7 +57,7 @@ class Cluster(SysGraph):
         spatial_index: MICKDTree | SpatialNeighborIndex | None = None,
         unwrap_to_core: bool = False,
         as_isolated_cluster: bool = False,
-        **kwargs,
+        **kwargs: Any,
     ) -> Self:
         """Get Cluster by select method.
 

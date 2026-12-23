@@ -29,6 +29,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Literal, get_args
 
 import numpy as np
+from numpy.typing import ArrayLike
 
 if TYPE_CHECKING:
     from igraph import Graph as IGraph
@@ -544,10 +545,10 @@ def _run_rdkit(tp, tc, pp, pc) -> tuple[list, bool]:
 
 
 def subgraph_isomorphisms(
-    target_pair,
-    target_colors,
-    pattern_pair,
-    pattern_colors,
+    target_pair: ArrayLike,
+    target_colors: ArrayLike,
+    pattern_pair: ArrayLike,
+    pattern_colors: ArrayLike,
     *,
     backend: Backend = "igraph",
     algorithm: Algorithm | None = None,
@@ -758,8 +759,8 @@ class SubgraphMatcher:
 
     def match(
         self,
-        pattern_pair,
-        pattern_colors,
+        pattern_pair: ArrayLike,
+        pattern_colors: ArrayLike,
         *,
         induced: bool | None = None,
     ) -> np.ndarray:

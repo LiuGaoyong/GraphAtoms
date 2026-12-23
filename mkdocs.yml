@@ -1,0 +1,164 @@
+site_name: GraphAtoms
+site_url: https://liugaoyong.github.io/GraphAtoms/
+site_description: Validated chemical bond-graph models, canonical keys, subgraph isomorphism, ITLEE geometric equivalence, local adsorption motifs, and scalable atomistic databases.
+site_author: LiuGaoyong
+repo_url: https://github.com/LiuGaoyong/GraphAtoms
+repo_name: LiuGaoyong/GraphAtoms
+copyright: "Copyright &copy; 2025-2026 LiuGaoyong — GPL-3.0-or-later"
+
+docs_dir: docs
+site_dir: site
+
+theme:
+  name: material
+  language: en
+  features:
+    - navigation.tabs
+    - navigation.tabs.sticky
+    - navigation.sections
+    - navigation.top
+    - navigation.indexes
+    - navigation.footer
+    - search.suggest
+    - search.highlight
+    - content.code.copy
+    - content.code.annotate
+    - toc.follow
+  palette:
+    - media: "(prefers-color-scheme: light)"
+      scheme: default
+      primary: indigo
+      accent: teal
+      toggle:
+        icon: material/brightness-7
+        name: Switch to dark mode
+    - media: "(prefers-color-scheme: dark)"
+      scheme: slate
+      primary: indigo
+      accent: teal
+      toggle:
+        icon: material/brightness-4
+        name: Switch to light mode
+
+plugins:
+  - search
+  - autorefs:
+      resolve_closest: true
+  - i18n:
+      docs_structure: folder
+      fallback_to_default: true
+      reconfigure_material: true
+      reconfigure_search: true
+      languages:
+        - locale: en
+          default: true
+          name: English
+          build: true
+        - locale: zh
+          name: 简体中文
+          build: true
+          site_name: GraphAtoms 中文文档
+          site_description: 面向原子体系的化学键图核心类库：冻结 Pydantic 模型、规范键与子图同构、ITLEE 几何等价、局域吸附基元、增量 KMC 算子与可扩展持久化数据库。
+          nav_translations:
+            Home: 首页
+            Getting Started: 快速开始
+            Installation: 安装指南
+            Quick Start: 快速上手
+            User Guide: 用户指南
+            Data Models & Interop: 数据模型与多格式互操作
+            Graphs, Keys & Matching: 成键、规范键与子图同构
+            Geometry, MIC & ITLEE: 几何、MIC 与 ITLEE 等价
+            Adsorption Motifs & KMC: 吸附基元、位点与增量 KMC
+            Databases & Parallelism: 持久化数据库与并行计算
+            Performance & Memory: 性能与内存基准
+            Examples: 使用示例
+            Overview: 示例总览
+            Systems, Clusters & Gas: 体系、团簇与气相热力学
+            Matching & Adsorption Motifs: 子图匹配与吸附基元
+            Databases, Parallel & Array API: 数据库、并行与 Array API
+            API Reference: API 参考
+            API Overview: API 总览
+            Core System & Matching: 核心体系与匹配（system）
+            Geometry & Equivalence: 几何与等价判定（geometry）
+            Databases & Parallel: 数据库与并行（database / parallel）
+            Base Models & Utilities: 基础模型与工具（base / utils）
+            Developer & Release: 开发者与发布
+            Release & GitHub Pages: 发布与 GitHub Pages 指南
+  - mkdocstrings:
+      handlers:
+        python:
+          paths: [src]
+          options:
+            docstring_style: google
+            show_source: true
+            show_root_heading: true
+            show_root_full_path: false
+            show_symbol_type_heading: true
+            show_symbol_type_toc: true
+            members_order: source
+            merge_init_into_class: true
+            separate_signature: true
+            show_signature_annotations: true
+            signature_crossrefs: false
+
+markdown_extensions:
+  - admonition
+  - attr_list
+  - def_list
+  - footnotes
+  - md_in_html
+  - tables
+  - toc:
+      permalink: true
+  - pymdownx.arithmatex:
+      generic: true
+  - pymdownx.details
+  - pymdownx.highlight:
+      anchor_linenums: true
+      line_spans: __span
+      pygments_lang_class: true
+  - pymdownx.inlinehilite
+  - pymdownx.superfences:
+      custom_fences:
+        - name: mermaid
+          class: mermaid
+          format: !!python/name:pymdownx.superfences.fence_code_format
+  - pymdownx.tabbed:
+      alternate_style: true
+
+extra_javascript:
+  - assets/javascripts/mathjax.js
+  - https://unpkg.com/mathjax@3/es5/tex-mml-chtml.js
+
+extra:
+  social:
+    - icon: fontawesome/brands/github
+      link: https://github.com/LiuGaoyong/GraphAtoms
+    - icon: fontawesome/brands/python
+      link: https://pypi.org/project/graphatoms/
+
+nav:
+  - Home: index.md
+  - Getting Started:
+      - Installation: getting-started/installation.md
+      - Quick Start: getting-started/quickstart.md
+  - User Guide:
+      - Data Models & Interop: user-guide/data-models.md
+      - Graphs, Keys & Matching: user-guide/graph-and-matching.md
+      - Geometry, MIC & ITLEE: user-guide/geometry-and-itlee.md
+      - Adsorption Motifs & KMC: user-guide/adsorption-and-kmc.md
+      - Databases & Parallelism: user-guide/databases-and-parallel.md
+      - Performance & Memory: user-guide/performance.md
+  - Examples:
+      - Overview: examples/index.md
+      - Systems, Clusters & Gas: examples/systems-and-clusters.md
+      - Matching & Adsorption Motifs: examples/matching-and-motifs.md
+      - Databases, Parallel & Array API: examples/databases-and-parallel.md
+  - API Reference:
+      - API Overview: api/index.md
+      - Core System & Matching: api/system.md
+      - Geometry & Equivalence: api/geometry.md
+      - Databases & Parallel: api/database-and-parallel.md
+      - Base Models & Utilities: api/base-and-utils.md
+  - Developer & Release:
+      - Release & GitHub Pages: developer/release-and-pages.md

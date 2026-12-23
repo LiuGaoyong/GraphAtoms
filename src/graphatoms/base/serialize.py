@@ -488,7 +488,7 @@ class PydanticIoFactoryMixin(__Json, __Toml, __Yaml, __Npz, __Pickle):
         fname: pydantic.FilePath,
         *,
         allow_pickle: bool = False,
-        **kwargs,
+        **kwargs: Any,
     ) -> Self:
         """The factory classmethod for reading file.
 

@@ -12,6 +12,8 @@ All notable releases of `graphatoms` are linked to their corresponding
 - Public `SysGraph.to_array_bundle()` and `SysGraph.from_array_bundle()` covering all Pydantic model fields for shared-memory/IPC transport.
 - `SysGraph.get_key_for_metadata(..., method="bliss" | "bliss_sparse" | "wl" | "auto", wl_threshold=2000)`.
 - `select_subgraph_algorithm`, `algorithm="auto"`, and `MatchSignature` in `graphatoms.system.subiso`.
+- Bilingual (English / Simplified Chinese) MkDocs Material + `mkdocstrings` documentation (`mkdocs.yml`, `docs/en/`, `docs/zh/`, optional `graphatoms[docs]` extra) with automated GitHub Pages deployment (`.github/workflows/docs.yml`).
+- Refactored GitHub Actions CI/CD workflows (`.github/workflows/ci.yml`, `publish.yml`, `docs.yml`) with `paths-ignore`, `concurrency`, `uv lock --check`, dedicated standalone no-`arrayff` CI job, `check_tag` release version verification, and native `gh release` publishing.
 
 ### Changed
 

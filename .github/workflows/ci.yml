@@ -3,15 +3,34 @@ name: CI
 on:
   push:
     branches: [main]
+    paths-ignore:
+      - "docs/**"
+      - "mkdocs.yml"
+      - "**/*.md"
+      - ".github/workflows/docs.yml"
   pull_request:
-  workflow_call: # reused by publish.yml
+    paths-ignore:
+      - "docs/**"
+      - "mkdocs.yml"
+      - "**/*.md"
+      - ".github/workflows/docs.yml"
+  workflow_dispatch:
+  workflow_call: # reused by publish.yml to gate tag releases
 
 permissions:
   contents: read
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name != 'workflow_call' && !startsWith(github.ref, 'refs/tags/') }}
+
+env:
+  UV_INDEX: https://pypi.org/simple
+  UV_DEFAULT_INDEX: https://pypi.org/simple
+
 jobs:
   lint:
-    name: Ruff
+    name: Ruff & Lockfile
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -21,6 +40,7 @@ jobs:
       - run: uv sync
       - run: uv run ruff check . --output-format github
       - run: uv run ruff format --check .
+      - run: uv lock --check
 
   typecheck:
     name: Pyright
@@ -53,14 +73,29 @@ jobs:
         run: >-
           uv run pytest -o addopts="-rf"
           --cov=graphatoms --cov-report=term-missing:skip-covered
-      - name: Pytest (standalone without optional arrayff)
-        if: matrix.os == 'ubuntu-latest' && matrix.python-version == '3.12'
-        run: >-
-          uv run --isolated --no-default-groups --extra hdf5 --extra hydra
-          --with pytest python -c
-          "import importlib.util; assert importlib.util.find_spec('arrayff') is None"
-          && uv run --isolated --no-default-groups --extra hdf5 --extra hydra
-          --with pytest pytest -o addopts="-rf"
       - name: Pytest
         if: matrix.os != 'ubuntu-latest' || matrix.python-version != '3.12'
-        run: uv run pytest -o addopts="-rf"
+        run: uv run pytest -n auto -o addopts="-rf"
+
+  standalone:
+    # Standalone hard dependencies (+ hdf5/hydra extras exercised by legacy
+    # parametrizations) with physically ZERO optional `arrayff` installed.
+    name: Standalone (Without Optional arrayff)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v7
+        with:
+          enable-cache: true
+          python-version: "3.12"
+      - run: uv sync --no-default-groups --extra hdf5 --extra hydra
+      - run: uv pip install pytest pytest-xdist
+      - name: Assert arrayff is absent and built-in backends are active
+        run: >-
+          uv run --no-sync python -c
+          "import importlib.util;
+          assert importlib.util.find_spec('arrayff') is None;
+          from graphatoms._arrayff import active_neighbors_backend, active_parallel_backend;
+          assert active_neighbors_backend() == 'builtin';
+          assert active_parallel_backend() == 'builtin'"
+      - run: uv run --no-sync pytest -n auto -o addopts="-rf"

@@ -4,6 +4,7 @@
 [![Conda Downloads](https://img.shields.io/conda/dn/conda-forge/graphatoms.svg)](https://anaconda.org/conda-forge/graphatoms)
 [![PyPI version](https://img.shields.io/pypi/v/graphatoms)](https://pypi.org/project/graphatoms/)
 [![PyPI Downloads](https://static.pepy.tech/badge/graphatoms)](https://pepy.tech/projects/graphatoms)
+[![Docs](https://img.shields.io/badge/docs-EN%20%7C%20%E4%B8%AD%E6%96%87-blue)](https://liugaoyong.github.io/GraphAtoms/)
 
 The chemical core classes for graph-theory analysis of atomistic systems.
 
@@ -531,6 +532,7 @@ GPL-3.0-or-later
 
 ## Links
 
+- Documentation: https://liugaoyong.github.io/GraphAtoms/
 - Homepage: https://github.com/LiuGaoyong/GraphAtoms
 - Repository: https://github.com/LiuGaoyong/GraphAtoms
 - Issues: https://github.com/LiuGaoyong/GraphAtoms/issues/

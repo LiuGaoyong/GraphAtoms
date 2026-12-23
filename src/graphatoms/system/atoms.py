@@ -540,7 +540,7 @@ class Structure(Matter, Box, Energetics):
         *,
         deep: bool = False,
         exclude_energetics: bool = True,
-        **kwargs,
+        **kwargs: Any,
     ) -> Self:
         """Return a copy with new positions.
 
@@ -565,7 +565,7 @@ class Structure(Matter, Box, Energetics):
         *,
         frequencies: np.ndarray | None = None,
         deep: bool = False,
-        **kwargs,
+        **kwargs: Any,
     ) -> Self:
         update: dict[str, Any] = {"energy": float(energy), "fmax": float(fmax)}
         if frequencies is not None:

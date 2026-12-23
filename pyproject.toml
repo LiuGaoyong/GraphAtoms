@@ -4,8 +4,10 @@ build-backend = "uv_build"
 
 [project.urls]
 Homepage = "https://github.com/LiuGaoyong/GraphAtoms"
+Documentation = "https://liugaoyong.github.io/GraphAtoms/"
 Repository = "https://github.com/LiuGaoyong/GraphAtoms"
 Issues = "https://github.com/LiuGaoyong/GraphAtoms/issues/"
+Changelog = "https://github.com/LiuGaoyong/GraphAtoms/blob/main/CHANGELOG.md"
 [project]
 name = "graphatoms"
 version = "4.1.0"
@@ -57,6 +59,12 @@ nauty = ["pynauty>=2.8"]          # canonical labelling via nauty/Traces
 acat = ["acat>=2.0"]              # adsorption site enumeration
 hdf5 = ["h5py>=3.16"]             # AseH5DB / get_db(format="hdf5")
 hydra = ["hydra-core>=1.1"]       # pymatgen NearNeighbors from a config
+docs = [
+    "mkdocs>=1.6,<2.0",
+    "mkdocs-material>=9.5",
+    "mkdocs-static-i18n>=1.2",
+    "mkdocstrings[python]>=0.26",
+]
 all = [
     "arrayff>=0.4.0",
     "python-snappy>=0.7.3",
