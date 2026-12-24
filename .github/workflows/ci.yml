@@ -54,12 +54,11 @@ jobs:
       - run: uv run pyright
 
   test:
-    name: Pytest (${{ matrix.os }}, py${{ matrix.python-version }})
-    runs-on: ${{ matrix.os }}
+    name: Pytest (ubuntu-latest, py${{ matrix.python-version }})
+    runs-on: ubuntu-latest
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
         python-version: ["3.12", "3.13"]
     steps:
       - uses: actions/checkout@v7
@@ -69,12 +68,28 @@ jobs:
           python-version: ${{ matrix.python-version }}
       - run: uv sync
       - name: Pytest with coverage report (no threshold)
-        if: matrix.os == 'ubuntu-latest' && matrix.python-version == '3.12'
+        if: matrix.python-version == '3.12'
         run: >-
           uv run pytest -o addopts="-rf"
           --cov=graphatoms --cov-report=term-missing:skip-covered
       - name: Pytest
-        if: matrix.os != 'ubuntu-latest' || matrix.python-version != '3.12'
+        if: matrix.python-version != '3.12'
+        run: uv run pytest -n auto -o addopts="-rf"
+
+  test_macos:
+    # Run macOS verification on release tags and manual dispatches only,
+    # avoiding hosted macOS arm64 runner queue cancellations on routine pushes.
+    name: Pytest (macos-latest, py3.12)
+    if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/')
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v7
+        with:
+          enable-cache: true
+          python-version: "3.12"
+      - run: uv sync
+      - name: Pytest
         run: uv run pytest -n auto -o addopts="-rf"
 
   standalone:
