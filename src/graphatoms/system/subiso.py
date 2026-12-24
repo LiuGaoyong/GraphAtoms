@@ -49,6 +49,7 @@ _INDUCED_CHUNK = 8192
 __all__ = [
     "Algorithm",
     "Backend",
+    "CatalogMatcher",
     "MatchSignature",
     "SubgraphMatcher",
     "available_backends",
@@ -443,6 +444,7 @@ def subgraph_isomorphisms(
     induced: bool = True,
     target_graph: IGraph | None = None,
     pattern_graph: IGraph | None = None,
+    must_intersect: ArrayLike | None = None,
 ) -> np.ndarray:
     """Return every coloured subgraph isomorphism of a pattern in a target."""
     tc = np.asarray(target_colors, dtype=np.int64).ravel()
@@ -460,9 +462,12 @@ def subgraph_isomorphisms(
         raise ValueError(
             f"algorithm must be 'lad', 'vf2' or 'auto', got {algorithm!r}."
         )
+    has_anchor = must_intersect is not None
     if algorithm == "auto":
         resolved_algo: Literal["lad", "vf2"] = (
-            select_subgraph_algorithm(tc, pc) if backend == "igraph" else "vf2"
+            select_subgraph_algorithm(tc, pc, has_anchor_constraint=has_anchor)
+            if backend == "igraph"
+            else "vf2"
         )
     else:
         resolved_algo = algorithm
@@ -479,15 +484,37 @@ def subgraph_isomorphisms(
     if k == 0 or k > n or not _colors_fit(tc, pc):
         return empty
 
+    must_set_global: frozenset[int] | None = None
+    if must_intersect is not None:
+        mi = np.asarray(must_intersect, dtype=np.intp).ravel()
+        if mi.size == 0:
+            return empty
+        if int(mi.min()) < 0 or int(mi.max()) >= n:
+            raise IndexError(
+                f"must_intersect indices out of bounds for target size {n}."
+            )
+        must_set_global = frozenset(int(x) for x in mi.tolist())
+
     run_tp, run_tc, orig_idx = _prune_target_for_pattern(tp, tc, pp, pc)
     if orig_idx is not None:
         if len(run_tc) < k or not _colors_fit(run_tc, pc):
             return empty
         run_target_graph = None
         run_n = len(run_tc)
+        if must_set_global is not None:
+            must_local: frozenset[int] | None = frozenset(
+                i
+                for i, g_id in enumerate(orig_idx.tolist())
+                if g_id in must_set_global
+            )
+            if not must_local:
+                return empty
+        else:
+            must_local = None
     else:
         run_target_graph = target_graph
         run_n = n
+        must_local = must_set_global
 
     def _run_ig() -> tuple[list[Any], bool]:
         g = (
@@ -510,6 +537,7 @@ def subgraph_isomorphisms(
             induced=induced,
             lad_uniq=uniq,
             lad_groups=groups,
+            must_local_set=must_local if resolved_algo == "lad" else None,
         )
 
     def _run_rx() -> tuple[list[Any], bool]:
@@ -548,6 +576,14 @@ def subgraph_isomorphisms(
         return empty
     if orig_idx is not None:
         rows = orig_idx[rows]
+    if must_set_global is not None and not (
+        backend == "igraph" and resolved_algo == "lad"
+    ):
+        must_mask = np.zeros(n, dtype=bool)
+        must_mask[list(must_set_global)] = True
+        rows = rows[np.any(must_mask[rows], axis=1)]
+        if len(rows) == 0:
+            return empty
     if len(rows) > 1:
         rows = rows[np.lexsort(rows.T[::-1])]
     return rows.astype(row_dtype, copy=False)
@@ -686,6 +722,501 @@ class SubgraphMatcher:
         if len(rows) > 1:
             rows = rows[np.lexsort(rows.T[::-1])]
         return rows.astype(row_dtype, copy=False)
+
+
+@dataclass(frozen=True, slots=True)
+class _CatalogEntry:
+    key: str
+    pattern: Any
+    igraph_g: Any
+    pair: np.ndarray
+    colors_cn: np.ndarray
+    colors_z: np.ndarray
+    sig_cn: MatchSignature
+    sig_z: MatchSignature
+    is_connected: bool
+    diameter: int
+    spatial_span: float
+    rarest_z: int
+    rarest_cn: int
+
+
+class CatalogMatcher:
+    """High-throughput matcher for matching many catalog patterns on a target.
+
+    Prebuilds pattern igraphs, :class:`MatchSignature` filters, and an inverted
+    index over required atomic numbers/colours.  During :meth:`match_target`,
+    builds the shared local target subgraph and LAD domain tables once per
+    query step, pushes ``must_intersect`` directly into LAD domain anchoring,
+    and scopes disconnected co-adsorbate patterns with a shared
+    :class:`~graphatoms.geometry.neighbors.MICKDTree`.
+    """
+
+    def __init__(
+        self,
+        patterns: dict[str, Any] | None = None,
+        *,
+        induced: bool = True,
+    ) -> None:
+        self.induced = bool(induced)
+        self._entries: dict[str, _CatalogEntry] = {}
+        self._by_z: dict[int, set[str]] = {}
+        self._by_cn: dict[int, set[str]] = {}
+        if patterns is not None:
+            for k, pat in patterns.items():
+                self.add(k, pat)
+
+    def __len__(self) -> int:
+        return len(self._entries)
+
+    def __contains__(self, key: object) -> bool:
+        return key in self._entries
+
+    def keys(self) -> tuple[str, ...]:
+        """Return registered pattern keys."""
+        return tuple(self._entries)
+
+    def add(self, key: str, pattern: Any) -> None:
+        """Register or replace a catalog pattern (``Cluster``/``SysGraph``)."""
+        if key in self._entries:
+            self.remove(key)
+        k = int(pattern.natoms)
+        pp = _as_pair(pattern.P, k, "pattern_pair")
+        ig = build_igraph(k, pp)
+        cols_cn = np.asarray(pattern.node_colors, dtype=np.int64).ravel()
+        cols_z = np.asarray(pattern.numbers, dtype=np.int64).ravel()
+        sig_cn = MatchSignature.from_graph(pattern, only_number_color=False)
+        sig_z = MatchSignature.from_graph(pattern, only_number_color=True)
+        is_conn = bool(pattern.is_connected) if k > 0 else True
+        if is_conn and k > 1 and len(pp) > 0:
+            from graphatoms.system._match_dispatch import (
+                _pattern_diameter_bound,
+            )
+
+            diam = _pattern_diameter_bound(pattern)
+        else:
+            diam = max(0, k - 1)
+
+        span = 0.0
+        pos = getattr(pattern, "positions", None)
+        if pos is not None and k >= 2:
+            pos_arr = np.asarray(pos, dtype=float).reshape(k, 3)
+            raw_pbc = getattr(pattern, "pbc", None)
+            raw_cell = getattr(pattern, "cell", None)
+            if raw_pbc is not None and raw_cell is not None:
+                pbc_a = np.asarray(raw_pbc, dtype=bool).reshape(3)
+                cell_a = (
+                    np.asarray(raw_cell.array, dtype=float)
+                    if hasattr(raw_cell, "array")
+                    else np.asarray(raw_cell, dtype=float)
+                )
+                if np.any(pbc_a & np.any(cell_a != 0.0, axis=1)):
+                    from graphatoms.geometry.neighbors import displacements_mic
+
+                    pos_arr = pos_arr[0] + displacements_mic(
+                        pos_arr - pos_arr[0], cell_a, pbc_a
+                    )
+            diff = pos_arr[:, None, :] - pos_arr[None, :, :]
+            span = float(np.max(np.linalg.norm(diff, axis=-1)))
+
+        rarest_z = (
+            min(sig_z.number_counts, key=lambda kv: (kv[1], kv[0]))[0]
+            if sig_z.number_counts
+            else -1
+        )
+        rarest_cn = (
+            min(sig_cn.color_counts, key=lambda kv: (kv[1], kv[0]))[0]
+            if sig_cn.color_counts
+            else -1
+        )
+        entry = _CatalogEntry(
+            key=key,
+            pattern=pattern,
+            igraph_g=ig,
+            pair=pp,
+            colors_cn=cols_cn,
+            colors_z=cols_z,
+            sig_cn=sig_cn,
+            sig_z=sig_z,
+            is_connected=is_conn,
+            diameter=diam,
+            spatial_span=span,
+            rarest_z=rarest_z,
+            rarest_cn=rarest_cn,
+        )
+        self._entries[key] = entry
+        self._by_z.setdefault(rarest_z, set()).add(key)
+        self._by_cn.setdefault(rarest_cn, set()).add(key)
+
+    def remove(self, key: str) -> None:
+        """Remove ``key`` from the catalog if present."""
+        entry = self._entries.pop(key, None)
+        if entry is None:
+            return
+        bucket_z = self._by_z.get(entry.rarest_z)
+        if bucket_z is not None:
+            bucket_z.discard(key)
+        bucket_cn = self._by_cn.get(entry.rarest_cn)
+        if bucket_cn is not None:
+            bucket_cn.discard(key)
+
+    def _candidate_entries(
+        self,
+        target: Any,
+        *,
+        only_number_color: bool,
+        relax_coordination: bool,
+        use_itlee: bool,
+    ) -> list[_CatalogEntry]:
+        use_z_index = only_number_color or (use_itlee and relax_coordination)
+        sig_z = MatchSignature.from_graph(target, only_number_color=True)
+        sig_cn = (
+            None
+            if use_z_index
+            else MatchSignature.from_graph(target, only_number_color=False)
+        )
+        if use_z_index:
+            present = {z for z, _ in sig_z.number_counts}
+            keys: set[str] = set()
+            for z in present:
+                keys.update(self._by_z.get(z, ()))
+            if -1 in self._by_z:
+                keys.update(self._by_z[-1])
+            return [
+                self._entries[k]
+                for k in keys
+                if sig_z.can_match(self._entries[k].sig_z)
+            ]
+        assert sig_cn is not None  # noqa: S101
+        present_c = {c for c, _ in sig_cn.color_counts}
+        keys_c: set[str] = set()
+        for c in present_c:
+            keys_c.update(self._by_cn.get(c, ()))
+        if -1 in self._by_cn:
+            keys_c.update(self._by_cn[-1])
+        return [
+            self._entries[k]
+            for k in keys_c
+            if sig_cn.can_match(self._entries[k].sig_cn)
+        ]
+
+    def match_target(
+        self,
+        target: Any,
+        *,
+        must_intersect: ArrayLike | None = None,
+        changed_atoms: ArrayLike | None = None,
+        nbr_hops: int | None = None,
+        only_number_color: bool = False,
+        induced: bool | None = None,
+        use_itlee: bool = False,
+        tolerance: float | None = None,
+        other_tolerance: float | None = None,
+        verify_exact: bool = True,
+        relax_coordination: bool = True,
+        allow_reflection: bool = False,
+        return_metrics: bool = False,
+        only_count: bool = False,
+        unique_sites: bool = False,
+        spatial_margin: float = 2.5,
+    ) -> dict[str, Any]:
+        """Match all registered catalog patterns against ``target``.
+
+        Returns a dictionary ``{pattern_key: match_result}`` containing only
+        patterns that matched at least one site.
+        """
+        from graphatoms.geometry.neighbors import MICKDTree, k_hop_neighbors
+        from graphatoms.system._match_dispatch import (
+            _dedup_metric_sites,
+            _format_match_result,
+            _restrict_target_sysgraph,
+        )
+        from graphatoms.system.graph import SysGraph
+        from graphatoms.system.itlee_match import _filter_matches_by_itlee
+
+        use_ind = self.induced if induced is None else bool(induced)
+        cands = self._candidate_entries(
+            target,
+            only_number_color=only_number_color,
+            relax_coordination=relax_coordination,
+            use_itlee=use_itlee,
+        )
+        if not cands:
+            return {}
+
+        n_t = int(target.natoms)
+        row_dtype = np.int32 if n_t < (1 << 31) else np.int64
+        must_idxs: np.ndarray | None = None
+        if must_intersect is not None:
+            must_idxs = target.get_index(must_intersect, n_t)
+            if must_idxs is None or must_idxs.size == 0:
+                return {}
+        chg_idxs: np.ndarray | None = None
+        if changed_atoms is not None:
+            chg_idxs = target.get_index(changed_atoms, n_t)
+            if chg_idxs is None or chg_idxs.size == 0:
+                return {}
+
+        # Effective ITLEE delta.
+        delta: float | None = None
+        if use_itlee and tolerance is not None and float(tolerance) > 0.0:
+            delta = (
+                min(float(tolerance), float(other_tolerance))
+                if other_tolerance is not None
+                else float(tolerance)
+            )
+
+        # Cache shared local target subgraphs & LAD structures per query step.
+        indptr, csr_idx = target._neighbor_csr()
+        full_cn = np.asarray(target.node_colors, dtype=np.int64)
+        full_z = np.asarray(target.numbers, dtype=np.int64)
+        sub_cache: dict[
+            tuple[str, int],
+            tuple[
+                np.ndarray,
+                Any,
+                Any,
+                np.ndarray,
+                np.ndarray,
+                tuple[np.ndarray, list[np.ndarray]],
+                tuple[np.ndarray, list[np.ndarray]],
+                frozenset[int] | None,
+            ],
+        ] = {}
+        mic_tree: MICKDTree | None = None
+
+        def _get_scope(entry: _CatalogEntry):
+            if chg_idxs is not None:
+                rad = int(nbr_hops) if nbr_hops is not None else entry.diameter
+                cache_key = ("chg", rad)
+                if cache_key not in sub_cache:
+                    idxs = (
+                        chg_idxs
+                        if rad == 0
+                        else k_hop_neighbors(chg_idxs, rad, indptr, csr_idx)[0]
+                    )
+                    sub_cache[cache_key] = _build_scope(idxs)
+                return sub_cache[cache_key]
+            if must_idxs is not None:
+                if entry.is_connected:
+                    cache_key = ("hop", entry.diameter)
+                    if cache_key not in sub_cache:
+                        idxs = k_hop_neighbors(
+                            must_idxs, entry.diameter, indptr, csr_idx
+                        )[0]
+                        sub_cache[cache_key] = _build_scope(idxs)
+                    return sub_cache[cache_key]
+                # Disconnected co-adsorbate pattern: spatial MIC scoping!
+                nonlocal mic_tree
+                sp_r = max(
+                    entry.spatial_span + float(spatial_margin),
+                    float(delta or 0.0) + 4.0,
+                )
+                r_bucket = int(np.ceil(sp_r))
+                cache_key = ("spatial", r_bucket)
+                if cache_key not in sub_cache:
+                    max_sp = max(
+                        (
+                            e.spatial_span + float(spatial_margin)
+                            for e in cands
+                            if not e.is_connected
+                        ),
+                        default=float(r_bucket),
+                    )
+                    build_r = max(float(r_bucket), max_sp)
+                    if mic_tree is None or mic_tree.cutoff < float(r_bucket):
+                        is_per = bool(target.is_periodic)
+                        mic_tree = MICKDTree(
+                            np.asarray(target.positions, dtype=float),
+                            cell=target.ase_cell.array if is_per else None,
+                            pbc=target.ase_pbc if is_per else False,
+                            cutoff=build_r,
+                        )
+                    _, hit_j, _ = mic_tree.query_points(
+                        np.asarray(target.positions, dtype=float)[must_idxs],
+                        cutoff=float(r_bucket),
+                    )
+                    idxs = np.unique(np.concatenate([must_idxs, hit_j]))
+                    sub_cache[cache_key] = _build_scope(idxs)
+                return sub_cache[cache_key]
+            cache_key = ("full", 0)
+            if cache_key not in sub_cache:
+                idxs = np.arange(n_t, dtype=row_dtype)
+                sub_g = target.get_igraph()
+                tc_cn = full_cn
+                tc_z = full_z
+                lad_cn = build_igraph_lad_groups(tc_cn)
+                lad_z = build_igraph_lad_groups(tc_z)
+                sub_cache[cache_key] = (
+                    idxs,
+                    target,
+                    sub_g,
+                    tc_cn,
+                    tc_z,
+                    lad_cn,
+                    lad_z,
+                    None,
+                )
+            return sub_cache[cache_key]
+
+        def _build_scope(idxs_raw: np.ndarray):
+            idxs = np.asarray(idxs_raw, dtype=row_dtype)
+            sub_sys = _restrict_target_sysgraph(
+                target, idxs, sysgraph_cls=SysGraph
+            )
+            sub_g = sub_sys.get_igraph()
+            tc_cn = full_cn[idxs]
+            tc_z = full_z[idxs]
+            lad_cn = build_igraph_lad_groups(tc_cn)
+            lad_z = build_igraph_lad_groups(tc_z)
+            must_local: frozenset[int] | None = None
+            if must_idxs is not None:
+                m_set = set(must_idxs.tolist())
+                must_local = frozenset(
+                    i for i, g_id in enumerate(idxs.tolist()) if g_id in m_set
+                )
+            return (
+                idxs,
+                sub_sys,
+                sub_g,
+                tc_cn,
+                tc_z,
+                lad_cn,
+                lad_z,
+                must_local,
+            )
+
+        results: dict[str, Any] = {}
+        for entry in cands:
+            (
+                idxs,
+                _sub_sys,
+                sub_g,
+                tc_cn,
+                tc_z,
+                lad_cn,
+                lad_z,
+                must_local,
+            ) = _get_scope(entry)
+            k = int(entry.pattern.natoms)
+            if len(idxs) < k:
+                continue
+
+            def _run_pass(
+                number_only: bool,
+                *,
+                _entry: _CatalogEntry = entry,
+                _idxs: np.ndarray = idxs,
+                _sub_g: Any = sub_g,
+                _tc_cn: np.ndarray = tc_cn,
+                _tc_z: np.ndarray = tc_z,
+                _lad_cn: tuple[np.ndarray, list[np.ndarray]] = lad_cn,
+                _lad_z: tuple[np.ndarray, list[np.ndarray]] = lad_z,
+                _must_local: frozenset[int] | None = must_local,
+                _k: int = k,
+            ) -> np.ndarray:
+                tc_cur = _tc_z if number_only else _tc_cn
+                pc_cur = _entry.colors_z if number_only else _entry.colors_cn
+                if not _colors_fit(tc_cur, pc_cur):
+                    return np.empty((0, _k), dtype=row_dtype)
+                uniq, groups = _lad_z if number_only else _lad_cn
+                raw_out, _ = query_igraph(
+                    _sub_g,
+                    tc_cur.tolist(),
+                    _entry.igraph_g,
+                    pc_cur,
+                    algorithm="lad",
+                    induced=use_ind,
+                    lad_uniq=uniq,
+                    lad_groups=groups,
+                    must_local_set=_must_local,
+                )
+                if not raw_out:
+                    return np.empty((0, _k), dtype=row_dtype)
+                rows_loc = np.asarray(raw_out, dtype=np.int64).reshape(-1, _k)
+                rows_g = _idxs[rows_loc]
+                if len(rows_g) > 1:
+                    rows_g = rows_g[np.lexsort(rows_g.T[::-1])]
+                return rows_g.astype(row_dtype, copy=False)
+
+            if not use_itlee or delta is None:
+                rows_g = _run_pass(only_number_color)
+                if len(rows_g) == 0:
+                    continue
+                if use_itlee and return_metrics:
+                    if unique_sites:
+                        from graphatoms.system.bonds import (
+                            deduplicate_match_sites,
+                        )
+
+                        rows_g = deduplicate_match_sites(rows_g)
+                    results[entry.key] = [
+                        (r.copy(), float("nan")) for r in rows_g
+                    ]
+                else:
+                    formatted = _format_match_result(
+                        rows_g,
+                        natoms=n_t,
+                        n_pattern=k,
+                        only_count=only_count,
+                        unique_sites=unique_sites,
+                        return_match_target=False,
+                    )
+                    if formatted is not None:
+                        results[entry.key] = formatted
+                continue
+
+            passes: list[tuple[bool, bool]] = [(True, only_number_color)]
+            if (not only_number_color) and relax_coordination:
+                passes.append((False, True))
+            metrics: list[tuple[np.ndarray, float]] = []
+            for is_exact, num_only in passes:
+                rows_g = _run_pass(num_only)
+                if len(rows_g) == 0:
+                    continue
+                if (not is_exact) or verify_exact:
+                    metrics = _filter_matches_by_itlee(
+                        entry.pattern,
+                        target,
+                        rows_g,
+                        delta,
+                        allow_reflection=allow_reflection,
+                        keep_all=False,
+                    )
+                elif return_metrics:
+                    metrics = _filter_matches_by_itlee(
+                        entry.pattern,
+                        target,
+                        rows_g,
+                        delta,
+                        allow_reflection=allow_reflection,
+                        keep_all=True,
+                    )
+                else:
+                    metrics = [(r.copy(), float("nan")) for r in rows_g]
+                if metrics:
+                    break
+            if not metrics:
+                continue
+            if unique_sites:
+                metrics = _dedup_metric_sites(metrics)
+            if return_metrics:
+                results[entry.key] = metrics
+            else:
+                rows_m = np.asarray(
+                    [m for m, _ in metrics], dtype=row_dtype
+                ).reshape(-1, k)
+                formatted = _format_match_result(
+                    rows_m,
+                    natoms=n_t,
+                    n_pattern=k,
+                    only_count=only_count,
+                    unique_sites=False,
+                    return_match_target=False,
+                )
+                if formatted is not None:
+                    results[entry.key] = formatted
+        return results
 
 
 __all_internal__ = (_iter_edges,)

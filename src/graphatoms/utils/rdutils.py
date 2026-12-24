@@ -575,11 +575,15 @@ def get_atomic_sasa(
     *,
     probe_radius: float = 1.4,
     radii: list[float] | None = None,
+    n_points: int = 100,
     copy: bool = True,
 ) -> list[float]:
     """Return the atomic SASA (in A^2) of the given ``rdmol``."""
     if rdmol.GetNumAtoms() == 0:
         return []
+    n_pts = int(n_points)
+    if n_pts < 1:
+        raise ValueError(f"n_points must be >= 1, got {n_points!r}.")
     work = rdmol.__copy__() if copy else rdmol
     if radii is None:
         atom_radii = [
@@ -587,10 +591,12 @@ def get_atomic_sasa(
         ]
     else:
         atom_radii = [float(r) for r in radii]
-    if probe_radius == 1.4:
+    if probe_radius == 1.4 and n_pts == 100:
         rdFreeSASA.CalcSASA(work, atom_radii)
     else:
         opts = rdFreeSASA.SASAOpts()
         opts.probeRadius = float(probe_radius)
+        if hasattr(opts, "nPoints"):
+            opts.nPoints = n_pts
         rdFreeSASA.CalcSASA(work, atom_radii, opts=opts)
     return [float(a.GetProp("SASA")) for a in work.GetAtoms()]

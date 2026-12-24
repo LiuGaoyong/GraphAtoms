@@ -407,12 +407,20 @@ class Gas(System):
         return selected * invcm
 
     @validate_call
+    @override
     def _get_thermo(
-        self, fqmin: PositiveFloat = 10.0, *, clamp_vib: bool = True
+        self,
+        fqmin: PositiveFloat = 10.0,
+        *,
+        low_freq_treatment: Literal["drop", "clamp", "grimme"] = "clamp",
+        clamp_vib: bool = True,
     ) -> Any:
         from ase.thermochemistry import IdealGasThermo
 
-        evib = self._clamped_gas_vib_energies(float(fqmin), clamp=clamp_vib)
+        effective_clamp = clamp_vib and low_freq_treatment != "drop"
+        evib = self._clamped_gas_vib_energies(
+            float(fqmin), clamp=effective_clamp
+        )
         return IdealGasThermo(
             atoms=Atoms(self.numbers, self._unwrapped_positions),
             vib_energies=evib,  # type: ignore
@@ -432,6 +440,7 @@ class Gas(System):
         *,
         fqmin: PositiveFloat = 10.0,
         temp: NonNegativeFloat = 300,
+        low_freq_treatment: Literal["drop", "clamp", "grimme"] = "drop",
     ) -> float:
         """Calculate the vibrational internal energy change ``0 -> T`` (eV).
 
@@ -442,7 +451,11 @@ class Gas(System):
         evib = self._clamped_gas_vib_energies(float(fqmin), clamp=False)
         if evib.size == 0 or float(temp) == 0.0:
             return 0.0
-        thermo: IdealGasThermo = self._get_thermo(fqmin=fqmin, clamp_vib=False)  # type: ignore
+        thermo: IdealGasThermo = self._get_thermo(
+            fqmin=fqmin,
+            clamp_vib=False,
+            low_freq_treatment=low_freq_treatment,
+        )  # type: ignore
         return float(
             thermo.get_vib_energy_contribution(temperature=float(temp))
         )
@@ -454,12 +467,31 @@ class Gas(System):
         *,
         fqmin: PositiveFloat = 10.0,
         temp: NonNegativeFloat = 300,
+        low_freq_treatment: Literal["drop", "clamp", "grimme"] = "clamp",
+        grimme_alpha: PositiveFloat = 4.0,
+        grimme_b_av: PositiveFloat = 1e-44,
     ) -> float:
         """Calculate the vibrational entropy contribution (eV/K)."""
-        evib = self._clamped_gas_vib_energies(float(fqmin), clamp=True)
-        if evib.size == 0 or float(temp) == 0.0:
+        if float(temp) == 0.0:
             return 0.0
-        thermo: IdealGasThermo = self._get_thermo(fqmin=fqmin, clamp_vib=True)  # type: ignore
+        if low_freq_treatment == "grimme":
+            freqs = self._selected_gas_vib_freqs()
+            return self._grimme_qrrho_entropy(
+                freqs,
+                float(temp),
+                float(fqmin),
+                alpha=float(grimme_alpha),
+                b_av=float(grimme_b_av),
+            )
+        clamp = low_freq_treatment == "clamp"
+        evib = self._clamped_gas_vib_energies(float(fqmin), clamp=clamp)
+        if evib.size == 0:
+            return 0.0
+        thermo: IdealGasThermo = self._get_thermo(
+            fqmin=fqmin,
+            clamp_vib=clamp,
+            low_freq_treatment=low_freq_treatment,
+        )  # type: ignore
         return float(
             thermo.get_vib_entropy_contribution(
                 temperature=float(temp),
@@ -474,6 +506,7 @@ class Gas(System):
         *,
         fqmin: PositiveFloat = 10.0,
         temp: NonNegativeFloat = 300,
+        low_freq_treatment: Literal["drop", "clamp", "grimme"] = "drop",
     ) -> float:
         """Calculate the enthalpy in the ideal gas approximation (eV).
 
@@ -484,6 +517,7 @@ class Gas(System):
             fqmin: Low-frequency Truhlar floor in cm^-1 (retained for API
                 symmetry; applied only to entropy). Defaults to 10.0.
             temp: Temperature in Kelvin. Defaults to 300.
+            low_freq_treatment: Low-frequency mode treatment.
 
         Returns:
             Ideal-gas enthalpy in eV.
@@ -491,7 +525,11 @@ class Gas(System):
         if float(temp) == 0.0:
             evib = self._clamped_gas_vib_energies(float(fqmin), clamp=False)
             return float(self.E + 0.5 * float(np.sum(evib)))
-        thermo: IdealGasThermo = self._get_thermo(fqmin=fqmin, clamp_vib=False)  # type: ignore
+        thermo: IdealGasThermo = self._get_thermo(
+            fqmin=fqmin,
+            clamp_vib=False,
+            low_freq_treatment=low_freq_treatment,
+        )  # type: ignore
         return float(
             thermo.get_enthalpy(temperature=float(temp), verbose=False)
         )
@@ -504,6 +542,9 @@ class Gas(System):
         fqmin: PositiveFloat = 10.0,
         temp: PositiveFloat = 300.0,
         pressure: PositiveFloat = 101325.0,
+        low_freq_treatment: Literal["drop", "clamp", "grimme"] = "clamp",
+        grimme_alpha: PositiveFloat = 4.0,
+        grimme_b_av: PositiveFloat = 1e-44,
     ) -> float:
         """Calculate the entropy in the ideal gas approximation (eV/K).
 
@@ -512,11 +553,42 @@ class Gas(System):
             temp: Temperature in Kelvin (strictly positive). Defaults to 300.0.
             pressure: Pressure in Pa (strictly positive; defaults to 101325 Pa
                 = 1 atm; pass ``100000.0`` for IUPAC 1 bar standard state).
+            low_freq_treatment: ``"clamp"`` (default Truhlar), ``"drop"``, or
+                ``"grimme"`` (Grimme quasi-RRHO vibrational entropy).
+            grimme_alpha: Damping exponent for ``low_freq_treatment="grimme"``.
+            grimme_b_av: Average moment of inertia (kg m^2) for Grimme qRRHO.
 
         Returns:
             Ideal-gas entropy in eV/K.
         """
-        thermo: IdealGasThermo = self._get_thermo(fqmin=fqmin, clamp_vib=True)  # type: ignore
+        if low_freq_treatment == "grimme":
+            thermo: IdealGasThermo = self._get_thermo(
+                fqmin=fqmin, clamp_vib=False, low_freq_treatment="drop"
+            )  # type: ignore
+            s_total = float(
+                thermo.get_entropy(
+                    temperature=float(temp),
+                    pressure=float(pressure),
+                    verbose=False,
+                )
+            )
+            s_vib_harm = float(
+                thermo.get_vib_entropy_contribution(
+                    temperature=float(temp), return_list=False
+                )  # type: ignore
+            )
+            s_vib_qrrho = self.get_vibrational_entropy_contribution(
+                fqmin=fqmin,
+                temp=temp,
+                low_freq_treatment="grimme",
+                grimme_alpha=grimme_alpha,
+                grimme_b_av=grimme_b_av,
+            )
+            return float(s_total - s_vib_harm + s_vib_qrrho)
+        clamp = low_freq_treatment == "clamp"
+        thermo = self._get_thermo(
+            fqmin=fqmin, clamp_vib=clamp, low_freq_treatment=low_freq_treatment
+        )
         return float(
             thermo.get_entropy(
                 temperature=float(temp),
@@ -533,11 +605,14 @@ class Gas(System):
         fqmin: PositiveFloat = 10.0,
         temp: PositiveFloat = 300.0,
         pressure: PositiveFloat = 101325.0,
+        low_freq_treatment: Literal["drop", "clamp", "grimme"] = "clamp",
+        grimme_alpha: PositiveFloat = 4.0,
+        grimme_b_av: PositiveFloat = 1e-44,
     ) -> float:
         """Calculate the Gibbs free energy in the ideal gas approximation (eV).
 
         Computed as ``H(T) - T * S(T, P)`` using unclamped genuine frequencies
-        for ``H(T)`` and Truhlar-clamped frequencies (``>= fqmin``) for
+        for ``H(T)`` and Truhlar-clamped (or Grimme qRRHO) frequencies for
         ``S(T, P)``.
 
         Args:
@@ -545,12 +620,24 @@ class Gas(System):
             temp: Temperature in Kelvin (strictly positive). Defaults to 300.0.
             pressure: Pressure in Pa (strictly positive; defaults to 101325 Pa
                 = 1 atm; pass ``100000.0`` for IUPAC 1 bar standard state).
+            low_freq_treatment: Vibrational entropy treatment.
+            grimme_alpha: Damping exponent for ``low_freq_treatment="grimme"``.
+            grimme_b_av: Average moment of inertia (kg m^2) for Grimme qRRHO.
 
         Returns:
             Ideal-gas Gibbs free energy in eV.
         """
-        h_val = self.get_enthalpy(fqmin=fqmin, temp=temp)
-        s_val = self.get_entropy(fqmin=fqmin, temp=temp, pressure=pressure)
+        h_val = self.get_enthalpy(
+            fqmin=fqmin, temp=temp, low_freq_treatment=low_freq_treatment
+        )
+        s_val = self.get_entropy(
+            fqmin=fqmin,
+            temp=temp,
+            pressure=pressure,
+            low_freq_treatment=low_freq_treatment,
+            grimme_alpha=grimme_alpha,
+            grimme_b_av=grimme_b_av,
+        )
         return float(h_val - float(temp) * s_val)
 
     @override

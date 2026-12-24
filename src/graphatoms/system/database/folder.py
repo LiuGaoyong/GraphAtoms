@@ -1,6 +1,9 @@
 """The database class based on a folder of ``.npz`` files."""
 
 import contextlib
+import os
+import sqlite3
+import tempfile
 import threading
 from collections.abc import Iterable, Iterator, Mapping
 from pathlib import Path
@@ -10,7 +13,7 @@ import numpy as np
 from ase import Atoms
 
 from graphatoms.system import SysGraph
-from graphatoms.system.database.abc import DatabaseABC
+from graphatoms.system.database.abc import DatabaseABC, _max_coord_diff
 
 T_Graph = TypeVar("T_Graph", bound=SysGraph)
 
@@ -58,6 +61,9 @@ class DirDB(DatabaseABC):
         use_positions_uuid: bool = False,
         shard_depth: int = 1,
         key_method: Literal["bliss", "bliss_sparse"] = "bliss",
+        single_writer: bool = False,
+        compress: bool = False,
+        use_index: bool = False,
     ) -> None:
         """Open or create the folder.
 
@@ -70,17 +76,25 @@ class DirDB(DatabaseABC):
                 (``<b0>/<b1>/<key>.npz``).
             key_method: Canonical key method (``"bliss"`` or
                 ``"bliss_sparse"``).
+            single_writer: Trust in-memory index without fallback disk probes.
+            compress: If True, write compressed ``.npz`` files via
+                ``np.savez_compressed``.
+            use_index: If True, persist a ``.index.sqlite`` manifest inside
+                ``path`` so opening large directories skips ``rglob("*.npz")``.
         """
         super().__init__(
             append=append,
             use_positions_uuid=use_positions_uuid,
             key_method=key_method,
+            single_writer=single_writer,
         )
         if shard_depth not in (0, 1, 2):
             raise ValueError(
                 f"shard_depth must be 0, 1, or 2; got {shard_depth!r}."
             )
         self.__shard_depth = int(shard_depth)
+        self.__compress = bool(compress)
+        self.__use_index = bool(use_index)
         self.__path = Path(path)
         self.__lock = threading.RLock()
         if self.__path.exists():
@@ -95,8 +109,69 @@ class DirDB(DatabaseABC):
                 )
         self.__path.mkdir(parents=True, exist_ok=True)
         self.__root_resolved = self.__path.resolve()
+        self.__index_path = self.__path / ".index.sqlite"
         self.__key_paths: dict[str, Path] = {}
-        self._scan_existing()
+        if self.__use_index and self.__index_path.exists():
+            self._load_index()
+        else:
+            self._scan_existing()
+            if self.__use_index:
+                self._rebuild_index()
+
+    def _index_conn(self) -> sqlite3.Connection:
+        con = sqlite3.connect(self.__index_path.as_posix(), timeout=30.0)
+        con.execute("PRAGMA journal_mode=WAL")
+        con.execute("PRAGMA synchronous=NORMAL")
+        con.execute(
+            "CREATE TABLE IF NOT EXISTS records ("
+            "key TEXT PRIMARY KEY, relpath TEXT NOT NULL)"
+        )
+        return con
+
+    def _load_index(self) -> None:
+        with self.__lock:
+            self.__key_paths.clear()
+            with contextlib.closing(self._index_conn()) as con:
+                cur = con.execute("SELECT key, relpath FROM records")
+                for key, rel in cur.fetchall():
+                    if _is_safe_key(key):
+                        self.__key_paths[str(key)] = self.__path / str(rel)
+
+    def _rebuild_index(self) -> None:
+        with self.__lock, contextlib.closing(self._index_conn()) as con:
+            con.execute("DELETE FROM records")
+            rows = [
+                (k, str(p.relative_to(self.__path)))
+                for k, p in self.__key_paths.items()
+            ]
+            if rows:
+                con.executemany(
+                    "INSERT OR REPLACE INTO records(key, relpath) "
+                    "VALUES (?, ?)",
+                    rows,
+                )
+            con.commit()
+
+    def _index_upsert(self, pairs: list[tuple[str, Path]]) -> None:
+        if not self.__use_index or not pairs:
+            return
+        rows = [(k, str(p.relative_to(self.__path))) for k, p in pairs]
+        with contextlib.closing(self._index_conn()) as con:
+            con.executemany(
+                "INSERT OR REPLACE INTO records(key, relpath) VALUES (?, ?)",
+                rows,
+            )
+            con.commit()
+
+    def _index_delete(self, keys: list[str]) -> None:
+        if not self.__use_index or not keys:
+            return
+        with contextlib.closing(self._index_conn()) as con:
+            con.executemany(
+                "DELETE FROM records WHERE key = ?",
+                [(k,) for k in keys],
+            )
+            con.commit()
 
     def _validate_key(self, key: str) -> None:
         if not _is_safe_key(key):
@@ -157,10 +232,12 @@ class DirDB(DatabaseABC):
         with self.__lock:
             p = self.__key_paths.get(key)
         if p is not None:
-            if p.exists():
+            if self.single_writer or p.exists():
                 return p
             with self.__lock:
                 self.__key_paths.pop(key, None)
+        if self.single_writer:
+            return None
         # Fallback probe across all shard depths (0, 1, 2) in case another
         # process wrote the record using a different shard_depth.
         depths = (
@@ -191,6 +268,35 @@ class DirDB(DatabaseABC):
     @override
     def _contains(self, key: str) -> bool:
         return self._resolve_path(key) is not None
+
+    @override
+    def _contains_many(self, keys: Iterable[str]) -> set[str]:
+        if self.single_writer:
+            with self.__lock:
+                return {k for k in keys if k in self.__key_paths}
+        return {k for k in keys if self._resolve_path(k) is not None}
+
+    @override
+    def _delete_many(self, keys: list[str]) -> int:
+        deleted_keys: list[str] = []
+        for k in keys:
+            p = self._resolve_path(k)
+            if p is None:
+                continue
+            with contextlib.suppress(FileNotFoundError):
+                p.unlink()
+            with self.__lock:
+                self.__key_paths.pop(k, None)
+            deleted_keys.append(k)
+        if deleted_keys:
+            self._index_delete(deleted_keys)
+        return len(deleted_keys)
+
+    @override
+    def compact(self) -> None:
+        self._scan_existing()
+        if self.__use_index:
+            self._rebuild_index()
 
     @override
     def __iter__(self) -> Iterator[str]:
@@ -262,12 +368,12 @@ class DirDB(DatabaseABC):
         self, key: str, value: SysGraph, check_threshold: float
     ) -> None:
         old_pos = self.get_graph(key).positions
-        vdiff = value.positions - old_pos
-        if not np.all(np.abs(vdiff) < check_threshold):
+        max_diff = _max_coord_diff(value, old_pos)
+        if not (max_diff < check_threshold):
             raise ValueError(
                 f"A record with key {key!r} already exists but its "
                 "positions differ from the new value by up to "
-                f"{np.max(np.abs(vdiff)):.4f} Angstrom (threshold "
+                f"{max_diff:.4f} Angstrom (threshold "
                 f"{check_threshold} Angstrom)."
             )
 
@@ -291,8 +397,34 @@ class DirDB(DatabaseABC):
         )
         return dict(zip(keys, vals, strict=True))
 
+    def _write_npz_atomic(self, target: Path, value: SysGraph) -> None:
+        if not self.__compress:
+            value.write_npz(target)
+            return
+        payload = value.to_dict(exclude_none=True, exclude_computed_fields=True)
+        fd, tmp_name = tempfile.mkstemp(
+            prefix=f".{target.name}.tmp.",
+            suffix=".npz",
+            dir=target.parent.as_posix(),
+        )
+        os.close(fd)
+        tmp_path = Path(tmp_name)
+        try:
+            with tmp_path.open("wb") as fh:
+                np.savez_compressed(fh, **payload)
+            os.replace(tmp_path, target)
+        except BaseException:
+            with contextlib.suppress(OSError):
+                tmp_path.unlink()
+            raise
+
     @override
     def _save(self, key: str, value: SysGraph) -> None:
+        self._save_one(key, value, update_index=True)
+
+    def _save_one(
+        self, key: str, value: SysGraph, *, update_index: bool
+    ) -> Path:
         target = self._target_path(key)
         target.parent.mkdir(parents=True, exist_ok=True)
         with self.__lock:
@@ -308,7 +440,7 @@ class DirDB(DatabaseABC):
                         f"Key {key!r} collides case-insensitively with "
                         f"existing file {actual_name!r}."
                     )
-        value.write_npz(target)
+        self._write_npz_atomic(target, value)
         # Update in-memory index BEFORE deleting any superseded legacy flat
         # path so concurrent readers never observe a FileNotFoundError window.
         with self.__lock:
@@ -316,6 +448,9 @@ class DirDB(DatabaseABC):
         if old_path is not None and old_path != target:
             with contextlib.suppress(FileNotFoundError):
                 old_path.unlink()
+        if update_index:
+            self._index_upsert([(key, target)])
+        return target
 
     @override
     def _save_many(
@@ -324,8 +459,11 @@ class DirDB(DatabaseABC):
         for key, _ in items:
             self._validate_key(key)
         if workers == 1 or len(items) <= 1:
-            for key, value in items:
-                self._save(key, value)
+            written = [
+                (key, self._save_one(key, value, update_index=False))
+                for key, value in items
+            ]
+            self._index_upsert(written)
             return
         from graphatoms.parallel._exec import _dispatch_parallel_map
         from graphatoms.parallel._builtin import _detect_available_cpus
@@ -333,10 +471,13 @@ class DirDB(DatabaseABC):
         n_workers = (
             _detect_available_cpus() if int(workers) <= 0 else int(workers)
         )
-        _dispatch_parallel_map(
-            lambda kv: self._save(kv[0], kv[1]),
+        paths = _dispatch_parallel_map(
+            lambda kv: self._save_one(kv[0], kv[1], update_index=False),
             items,
             backend="thread",
             workers=n_workers,
             worker_threads=None,
+        )
+        self._index_upsert(
+            [(k, p) for (k, _), p in zip(items, paths, strict=True)]
         )

@@ -159,39 +159,76 @@ def _bond_pairs_raw(
     max_d = max(max_d, 1e-3)
 
     from graphatoms.geometry.neighbors import mic_self_pairs_within
+    from graphatoms.utils._arrayff import get_arrayff_neighbors
 
-    if is_nonperiodic:
-        i, j, d = mic_self_pairs_within(
-            pos,
-            cell=cell_arr,
-            pbc=False,
-            cutoff=max_d,
-            workers=workers,
-        )
-    else:
+    aff_nbr = get_arrayff_neighbors()
+    use_aff_nl = (
+        aff_nbr is not None
+        and workers == 1
+        and n >= 32
+        and hasattr(aff_nbr, "neighbor_list")
+    )
+    i: np.ndarray | None = None
+    j: np.ndarray | None = None
+    d: np.ndarray | None = None
+    if use_aff_nl:
         try:
+            from ase import Atoms as AseAtoms
+
+            tmp_atoms = AseAtoms(
+                numbers=nums,
+                positions=pos,
+                cell=cell_arr if not is_nonperiodic else None,
+                pbc=pbc_arr if not is_nonperiodic else False,
+            )
+            i_nl, j_nl, d_nl = aff_nbr.neighbor_list(  # type: ignore[union-attr]
+                "ijd",
+                tmp_atoms,
+                cutoff=max_d,
+                self_interaction=False,
+                bothways=False,
+                backend="auto",
+            )
+            i = np.asarray(i_nl, dtype=np.intp)
+            j = np.asarray(j_nl, dtype=np.intp)
+            d = np.asarray(d_nl, dtype=float)
+        except (ValueError, RuntimeError, np.linalg.LinAlgError):
+            i = j = d = None
+
+    if i is None or j is None or d is None:
+        if is_nonperiodic:
             i, j, d = mic_self_pairs_within(
                 pos,
                 cell=cell_arr,
-                pbc=pbc_arr,
+                pbc=False,
                 cutoff=max_d,
                 workers=workers,
             )
-        except ValueError:
-            from ase.neighborlist import primitive_neighbor_list
-
+        else:
             try:
-                i, j, d = primitive_neighbor_list(
-                    "ijd",
-                    pbc=pbc_arr,
+                i, j, d = mic_self_pairs_within(
+                    pos,
                     cell=cell_arr,
-                    positions=pos,
+                    pbc=pbc_arr,
                     cutoff=max_d,
+                    workers=workers,
                 )
-            except np.linalg.LinAlgError as err:
-                raise ValueError(
-                    "The periodic cell vectors are linearly dependent."
-                ) from err
+            except ValueError:
+                from ase.neighborlist import primitive_neighbor_list
+
+                try:
+                    i, j, d = primitive_neighbor_list(
+                        "ijd",
+                        pbc=pbc_arr,
+                        cell=cell_arr,
+                        positions=pos,
+                        cutoff=max_d,
+                    )
+                except np.linalg.LinAlgError as err:
+                    raise ValueError(
+                        "The periodic cell vectors are linearly dependent."
+                    ) from err
+    assert i is not None and j is not None and d is not None  # noqa: S101
     if i.size == 0:
         empty_p = np.empty((0, 2), dtype=np.int32)
         if return_distances:

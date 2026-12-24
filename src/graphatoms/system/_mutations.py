@@ -9,7 +9,6 @@ from typing import TYPE_CHECKING, Any
 import numpy as np
 from ase import Atoms
 from ase.data import covalent_radii as COV_R
-from ase.geometry import find_mic
 from numpy.typing import ArrayLike
 
 from graphatoms.geometry.bond_list import (
@@ -21,6 +20,7 @@ from graphatoms.geometry.inner_outer import check_atoms_is_inner
 from graphatoms.geometry.neighbors import (
     SpatialNeighborIndex,
     aabb_mic_candidates,
+    displacements_mic,
     mic_pairs_within,
 )
 from graphatoms.system._tags import (
@@ -75,7 +75,6 @@ def _update_local_geometry[SysT: "SysGraph"](
     spatial_index: SpatialNeighborIndex | None = None,
 ) -> SysT:
     """Incrementally update bonds, ``coordination`` and ``is_outer``."""
-    del spatial_index  # Reserved for future spatial-index reuse.
     n = obj.natoms
     new_pos = np.array(new_positions, dtype=float, copy=True)
     if new_pos.shape != (n, 3):
@@ -142,10 +141,22 @@ def _update_local_geometry[SysT: "SysGraph"](
     )
     old_incident = old_pair[old_touches_chg]
 
-    cand_new = aabb_mic_candidates(
-        new_pos, new_pos[chg], cell_arr, pbc_arr, max_d
+    can_reuse_spatial = (
+        spatial_index is not None
+        and spatial_index.natoms == n
+        and spatial_index.cutoff >= max_d
+        and np.array_equal(spatial_index.pbc, pbc_arr)
+        and (
+            not obj.is_periodic
+            or np.allclose(spatial_index.cell, cell_arr, atol=1e-6, rtol=0.0)
+        )
     )
-    cand_other = cand_new[~in_chg[cand_new]]
+    cand_other: np.ndarray = np.empty(0, dtype=np.intp)
+    if not can_reuse_spatial:
+        cand_new = aabb_mic_candidates(
+            new_pos, new_pos[chg], cell_arr, pbc_arr, max_d
+        )
+        cand_other = cand_new[~in_chg[cand_new]]
 
     new_parts: list[np.ndarray] = []
     dist_parts: list[np.ndarray] = []
@@ -191,7 +202,34 @@ def _update_local_geometry[SysT: "SysGraph"](
                 dist_parts.append(cc_dists.astype(np.float32))
 
     # 2) Cross bonds between changed atoms and unchanged neighbours.
-    if cand_other.size:
+    if can_reuse_spatial:
+        assert spatial_index is not None  # noqa: S101
+        ic_s, jg_s, d_s = spatial_index.tree.query_points(
+            new_pos[chg], cutoff=max_d
+        )
+        if ic_s.size:
+            keep_o = ~in_chg[jg_s]
+            ic = ic_s[keep_o]
+            j_glob = jg_s[keep_o]
+            d_co = d_s[keep_o]
+            if ic.size:
+                z_i = nums[chg[ic]]
+                z_j = nums[j_glob]
+                deq = (COV_R[z_i] + COV_R[z_j]) * mul + plus
+                if overrides:
+                    deq = _apply_pair_overrides(deq, z_i, z_j, overrides)
+                ok = (d_co > 1e-3) & (d_co < deq)
+                if np.any(ok):
+                    g0 = chg[ic[ok]]
+                    g1 = j_glob[ok]
+                    new_parts.append(
+                        np.column_stack(
+                            [np.minimum(g0, g1), np.maximum(g0, g1)]
+                        ).astype(np.int32)
+                    )
+                    if need_dist:
+                        dist_parts.append(d_co[ok].astype(np.float32))
+    elif cand_other.size:
         ic, jo, d_co = mic_pairs_within(
             new_pos[chg],
             new_pos[cand_other],
@@ -293,10 +331,24 @@ def _update_local_geometry[SysT: "SysGraph"](
     if obj.coordination is not None:
         if obj.is_fix is None:
             raise ValueError("Please provide `is_fix` when updating a Cluster.")
-        new_cn = _safe_uint8_cn(merged_pair, n)
-        dct["coordination"] = np.where(
-            obj.is_fix, obj.coordination, new_cn
-        ).astype(np.uint8)
+        old_int_cn = (
+            np.bincount(old_pair.ravel(), minlength=n).astype(np.int64)
+            if old_pair.size
+            else np.zeros(n, dtype=np.int64)
+        )
+        new_int_cn = (
+            np.bincount(merged_pair.ravel(), minlength=n).astype(np.int64)
+            if merged_pair.size
+            else np.zeros(n, dtype=np.int64)
+        )
+        delta_cn = new_int_cn - old_int_cn
+        updated_cn = np.asarray(obj.coordination, dtype=np.int64) + delta_cn
+        if updated_cn.size and int(updated_cn.max()) > 255:
+            raise ValueError(
+                f"Coordination number {int(updated_cn.max())} exceeds "
+                "uint8 limit (255)."
+            )
+        dct["coordination"] = np.maximum(0, updated_cn).astype(np.uint8)
 
     return type(obj)._build_validated(dct)
 
@@ -501,13 +553,28 @@ def _update_adsorption[SysT: "SysGraph"](
                 raise ValueError(
                     "Please provide `is_fix` when updating a Cluster."
                 )
-            new_cn = _safe_uint8_cn(merged_pair, n_new)
-            old_cn_ext = np.concatenate(
-                [obj.coordination, np.zeros(n_gas, dtype=np.uint8)]
+            delta_inc = (
+                np.bincount(new_incident.ravel(), minlength=n_new).astype(
+                    np.int64
+                )
+                if new_incident.size
+                else np.zeros(n_new, dtype=np.int64)
             )
-            dct_fast["coordination"] = np.where(
-                dct_fast["is_fix"], old_cn_ext, new_cn
-            ).astype(np.uint8)
+            old_cn_ext = np.concatenate(
+                [
+                    np.asarray(obj.coordination, dtype=np.int64),
+                    np.zeros(n_gas, dtype=np.int64),
+                ]
+            )
+            updated_cn = old_cn_ext + delta_inc
+            if updated_cn.size and int(updated_cn.max()) > 255:
+                raise ValueError(
+                    f"Coordination number {int(updated_cn.max())} exceeds "
+                    "uint8 limit (255)."
+                )
+            dct_fast["coordination"] = np.maximum(0, updated_cn).astype(
+                np.uint8
+            )
         if obj.sticking is not None:
             dct_fast["sticking"] = obj.sticking
         extra_fast = obj._extra_subclass_fields(deep=deep)
@@ -741,19 +808,19 @@ def _unwrap_fragment_positions(
             if visited[v]:
                 continue
             visited[v] = True
-            delta, _ = find_mic(
+            delta = displacements_mic(
                 positions[v] - positions[u],
                 cell,
-                pbc=pbc,  # type: ignore[arg-type]
+                pbc,
             )
             out[v] = out[u] + delta
             queue.append(v)
     for idx in range(1, n):
         if not visited[idx]:
-            delta, _ = find_mic(
+            delta = displacements_mic(
                 positions[idx] - out[0],
                 cell,
-                pbc=pbc,  # type: ignore[arg-type]
+                pbc,
             )
             out[idx] = out[0] + delta
     return out
@@ -805,7 +872,7 @@ def _split_desorbed_gas[SysT: "SysGraph"](
         comp_pos = np.asarray(obj.positions, dtype=float)[comp_sorted]
         if obj.is_periodic and len(comp_sorted) > 1:
             comp_pos = _unwrap_fragment_positions(
-                comp_pos, sub_pair, obj.ase_cell, obj.ase_pbc
+                comp_pos, sub_pair, obj.ase_cell.array, obj.ase_pbc
             )
         gas_dct: dict[str, Any] = {
             "numbers": np.asarray(obj.numbers)[comp_sorted],

@@ -9,7 +9,7 @@ artefacts, and catastrophic cancellation on large slabs.
 from __future__ import annotations
 
 from collections.abc import Sequence
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal, overload
 
 import numpy as np
 
@@ -52,14 +52,56 @@ def _unwrap_focus_positions(
     cell: np.ndarray,
     periodic: np.ndarray,
 ) -> np.ndarray:
-    """Place ``focus_idx`` atoms into one contiguous MIC-unwrapped frame."""
+    """Place ``focus_idx`` atoms into one contiguous MIC spanning-tree frame.
+
+    Uses Prim's minimum-spanning tree over MIC pairwise distances so extended
+    adsorbates spanning more than half a periodic cell vector are unwrapped
+    along short intramolecular steps without tearing across the Wigner-Seitz
+    boundary.
+    """
     f_pos = positions[focus_idx].copy()
-    if len(f_pos) <= 1 or not np.any(periodic):
+    m = len(f_pos)
+    if m <= 1 or not np.any(periodic):
         return f_pos
     from graphatoms.geometry.neighbors import displacements_mic
 
-    ref = f_pos[0]
-    return ref + displacements_mic(f_pos - ref, cell, periodic)
+    if m == 2:
+        f_pos[1] = f_pos[0] + displacements_mic(
+            f_pos[1] - f_pos[0], cell, periodic
+        )
+        return f_pos
+
+    # Prim's minimum-spanning tree on MIC distances (exact, O(m^2) for small m
+    # or greedy nearest-neighbor chain via MIC displacements).
+    out = np.empty_like(f_pos)
+    out[0] = f_pos[0]
+    placed = np.zeros(m, dtype=bool)
+    placed[0] = True
+    # Track shortest MIC vector from any placed node to each unplaced node.
+    vec0 = displacements_mic(f_pos - f_pos[0], cell, periodic)
+    best_dist = np.linalg.norm(vec0, axis=1)
+    best_parent = np.zeros(m, dtype=np.intp)
+    best_vec = vec0
+    best_dist[0] = np.inf
+
+    for _ in range(m - 1):
+        nxt = int(np.argmin(best_dist))
+        p = int(best_parent[nxt])
+        out[nxt] = out[p] + best_vec[nxt]
+        placed[nxt] = True
+        best_dist[nxt] = np.inf
+        rem = np.flatnonzero(~placed)
+        if rem.size == 0:
+            break
+        dv = displacements_mic(f_pos[rem] - f_pos[nxt], cell, periodic)
+        dn = np.linalg.norm(dv, axis=1)
+        better = dn < best_dist[rem]
+        if np.any(better):
+            upd = rem[better]
+            best_dist[upd] = dn[better]
+            best_parent[upd] = nxt
+            best_vec[upd] = dv[better]
+    return out
 
 
 def _min_occlusion_cutoff(
@@ -86,6 +128,7 @@ def local_sasa(
     shell_cutoff: float | None = None,
     spatial_index: SpatialNeighborIndex | MICKDTree | None = None,
     radii: Sequence[float] | np.ndarray | None = None,
+    n_points: int = 100,
 ) -> np.ndarray:
     """Compute per-atom SASA (in A^2) for ``focus_indices`` in a MIC shell.
 
@@ -109,11 +152,15 @@ def local_sasa(
         radii: Optional per-atom van der Waals radii (length ``len(sys)``).
             Defaults to element van der Waals radii via
             :func:`graphatoms.utils.rdutils.get_sasa_radii`.
+        n_points: Number of Shrake-Rupley quadrature points per atom sphere
+            (default ``100``).
 
     Returns:
         1D ``float64`` array of length ``len(focus_indices)`` containing the
         atomic SASA of each requested atom in input order.
     """
+    from scipy.spatial import KDTree as SciPyKDTree
+
     from graphatoms.geometry.neighbors import (
         MICKDTree,
         SpatialNeighborIndex,
@@ -131,6 +178,9 @@ def local_sasa(
         raise ValueError(
             f"shell_cutoff must be finite > 0, got {shell_cutoff!r}."
         )
+    n_pts = int(n_points)
+    if n_pts < 1:
+        raise ValueError(f"n_points must be >= 1, got {n_points!r}.")
 
     numbers, positions, cell, pbc = _extract_sasa_arrays(sys)
     n = len(numbers)
@@ -203,77 +253,76 @@ def local_sasa(
     )
     j_orig = cand_orig[j_tree] if cand_orig is not None else j_tree
 
-    # Deduplicate image atoms by exact spatial proximity per original atom ID
-    # (never grid-rounding, which suffers boundary-flip self-occlusion).
-    local_nums: list[int] = [int(numbers[a]) for a in focus.tolist()]
-    local_pos: list[np.ndarray] = [focus_pos[k] for k in range(len(focus))]
-    local_radii: list[float] = [float(all_radii[a]) for a in focus.tolist()]
-    placed_by_atom: dict[int, list[np.ndarray]] = {}
-    for k, a in enumerate(focus.tolist()):
-        placed_by_atom.setdefault(a, []).append(focus_pos[k])
-
-    tol_sq = 1e-6  # (1e-3 A)^2 deduplication radius per original atom
+    # Assemble candidate sphere cloud: focus atoms first, followed by all
+    # non-self image hits, then deduplicate coincident spheres in O(M log M)
+    # via KDTree.query_pairs (replacing O(M^2) Python loops).
+    n_focus = len(focus)
     if i_f.size:
-        img_pos = focus_pos[i_f] + disp
-        for idx_hit in range(len(i_f)):
-            orig_atom = int(j_orig[idx_hit])
-            if orig_atom == int(focus[i_f[idx_hit]]) and dists[idx_hit] < 1e-6:
-                continue
-            p = img_pos[idx_hit]
-            existing = placed_by_atom.get(orig_atom)
-            if existing is not None:
-                is_dup = False
-                for q in existing:
-                    diff = p - q
-                    if float(np.dot(diff, diff)) < tol_sq:
-                        is_dup = True
-                        break
-                if is_dup:
-                    continue
-                existing.append(p)
-            else:
-                placed_by_atom[orig_atom] = [p]
-            local_nums.append(int(numbers[orig_atom]))
-            local_pos.append(p)
-            local_radii.append(float(all_radii[orig_atom]))
-
-    # Deduplicate coincident spheres across all atoms (not only duplicate
-    # images of the same index) because FreeSASA returns NaN when two distinct
-    # atoms occupy identical coordinates.
-    dedup_nums: list[int] = []
-    dedup_pos: list[np.ndarray] = []
-    dedup_radii: list[float] = []
-    focus_to_dedup: list[int] = []
-    coinc_tol_sq = 1e-10
-    for k in range(len(local_pos)):
-        p = local_pos[k]
-        rad_k = local_radii[k]
-        matched = -1
-        for m_idx, q in enumerate(dedup_pos):
-            diff = p - q
-            if float(np.dot(diff, diff)) < coinc_tol_sq:
-                matched = m_idx
-                break
-        if matched >= 0:
-            if rad_k > dedup_radii[matched]:
-                dedup_radii[matched] = rad_k
-            if k < len(focus):
-                focus_to_dedup.append(matched)
+        not_self = ~((j_orig == focus[i_f]) & (dists < 1e-6))
+        if np.any(not_self):
+            img_pos = focus_pos[i_f[not_self]] + disp[not_self]
+            img_orig = j_orig[not_self]
+            all_pos = np.vstack([focus_pos, img_pos])
+            all_nums = np.concatenate([numbers[focus], numbers[img_orig]])
+            all_rads = np.concatenate([all_radii[focus], all_radii[img_orig]])
         else:
-            new_idx = len(dedup_pos)
-            dedup_nums.append(local_nums[k])
-            dedup_pos.append(p)
+            all_pos = focus_pos
+            all_nums = numbers[focus]
+            all_rads = all_radii[focus]
+    else:
+        all_pos = focus_pos
+        all_nums = numbers[focus]
+        all_rads = all_radii[focus]
+
+    n_all = len(all_pos)
+    parent = list(range(n_all))
+
+    def _find(x: int) -> int:
+        while parent[x] != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+
+    if n_all > 1:
+        dup_pairs = SciPyKDTree(all_pos).query_pairs(
+            r=1e-5, output_type="ndarray"
+        )
+        for u, v in dup_pairs.tolist():
+            ru, rv = _find(u), _find(v)
+            if ru != rv:
+                if ru < rv:
+                    parent[rv] = ru
+                else:
+                    parent[ru] = rv
+
+    root_to_dedup: dict[int, int] = {}
+    dedup_nums: list[int] = []
+    dedup_pos_idx: list[int] = []
+    dedup_radii: list[float] = []
+    focus_to_dedup = [0] * n_focus
+    for k in range(n_all):
+        r = _find(k)
+        rad_k = float(all_rads[k])
+        d_idx = root_to_dedup.get(r)
+        if d_idx is None:
+            d_idx = len(dedup_nums)
+            root_to_dedup[r] = d_idx
+            dedup_nums.append(int(all_nums[k]))
+            dedup_pos_idx.append(k)
             dedup_radii.append(rad_k)
-            if k < len(focus):
-                focus_to_dedup.append(new_idx)
+        elif rad_k > dedup_radii[d_idx]:
+            dedup_radii[d_idx] = rad_k
+        if k < n_focus:
+            focus_to_dedup[k] = d_idx
 
     nums_arr = np.asarray(dedup_nums, dtype=int)
-    pos_arr = np.asarray(dedup_pos, dtype=float).reshape(-1, 3)
+    pos_arr = all_pos[dedup_pos_idx]
     rdmol = rdutils._get_rdmol_without_bonds(nums_arr, pos_arr)
     sasa_all = rdutils.get_atomic_sasa(
         rdmol,
         probe_radius=float(probe_radius),
         radii=dedup_radii,
+        n_points=n_pts,
         copy=False,
     )
     # Coincident focus atoms share the same geometric sphere; attribute zero
@@ -282,13 +331,45 @@ def local_sasa(
     sasa_unique = np.asarray(
         [
             sasa_all[focus_to_dedup[k]]
-            if local_radii[k] >= dedup_radii[focus_to_dedup[k]] - 1e-12
+            if float(all_rads[k]) >= dedup_radii[focus_to_dedup[k]] - 1e-12
             else 0.0
-            for k in range(len(focus))
+            for k in range(n_focus)
         ],
         dtype=float,
     )
     return sasa_unique[inv_focus]
+
+
+@overload
+def adsorption_contact_area(
+    reactant: SysGraph | Atoms,
+    product: SysGraph | Atoms,
+    gas: SysGraph | Atoms,
+    *,
+    probe_radius: float = 1.4,
+    shell_cutoff: float | None = None,
+    adsorbate_indices: np.ndarray | Sequence[int] | None = None,
+    radii: Sequence[float] | None = None,
+    n_points: int = 100,
+    move_tol: float = 1e-3,
+    return_breakdown: Literal[False] = False,
+) -> float: ...
+
+
+@overload
+def adsorption_contact_area(
+    reactant: SysGraph | Atoms,
+    product: SysGraph | Atoms,
+    gas: SysGraph | Atoms,
+    *,
+    probe_radius: float = 1.4,
+    shell_cutoff: float | None = None,
+    adsorbate_indices: np.ndarray | Sequence[int] | None = None,
+    radii: Sequence[float] | None = None,
+    n_points: int = 100,
+    move_tol: float = 1e-3,
+    return_breakdown: Literal[True],
+) -> tuple[float, dict[str, float]]: ...
 
 
 def adsorption_contact_area(
@@ -300,7 +381,10 @@ def adsorption_contact_area(
     shell_cutoff: float | None = None,
     adsorbate_indices: np.ndarray | Sequence[int] | None = None,
     radii: Sequence[float] | None = None,
-) -> float:
+    n_points: int = 100,
+    move_tol: float = 1e-3,
+    return_breakdown: bool = False,
+) -> float | tuple[float, dict[str, float]]:
     """Compute PBC-aware contact area ``0.5 * (SASA(R) + SASA(G) - SASA(P))``.
 
     Evaluates SASA strictly inside the local MIC shell around the adsorbate
@@ -319,9 +403,18 @@ def adsorption_contact_area(
             ``product``. Defaults to the trailing ``len(gas)`` atoms.
         radii: Optional per-atom van der Waals radii for ``product`` (length
             ``len(product)``); reactant and gas slices are derived from it.
+        n_points: Number of Shrake-Rupley quadrature points per atom sphere
+            (default ``100``).
+        move_tol: Substrate displacement threshold (A) above which relaxed
+            substrate atoms and their shells are included in the active patch
+            (default ``1e-3``).
+        return_breakdown: If ``True``, return ``(contact_area, breakdown)``
+            where ``breakdown`` holds ``sasa_reactant``, ``sasa_gas``,
+            ``sasa_product``, and ``contact_area``.
 
     Returns:
-        Contact area in ``A^2``.
+        Contact area in ``A^2`` (or ``(contact_area, breakdown)`` when
+        ``return_breakdown=True``).
     """
     from graphatoms.geometry.neighbors import (
         aabb_mic_candidates,
@@ -339,11 +432,23 @@ def adsorption_contact_area(
         raise ValueError(
             f"shell_cutoff must be finite > 0, got {shell_cutoff!r}."
         )
+    if not np.isfinite(move_tol) or float(move_tol) < 0.0:
+        raise ValueError(f"move_tol must be finite >= 0, got {move_tol!r}.")
+    n_pts = int(n_points)
+    if n_pts < 1:
+        raise ValueError(f"n_points must be >= 1, got {n_points!r}.")
 
     n_r = len(reactant)
     n_p = len(product)
     n_g = len(gas)
     if n_g == 0:
+        if return_breakdown:
+            return 0.0, {
+                "contact_area": 0.0,
+                "sasa_reactant": 0.0,
+                "sasa_gas": 0.0,
+                "sasa_product": 0.0,
+            }
         return 0.0
     if adsorbate_indices is None:
         if n_p != n_r + n_g:
@@ -460,7 +565,7 @@ def adsorption_contact_area(
             )
         else:
             d_rel = sub_pos_p - r_matched_pos
-        moved = np.flatnonzero(np.linalg.norm(d_rel, axis=1) > 1e-3)
+        moved = np.flatnonzero(np.linalg.norm(d_rel, axis=1) > float(move_tol))
         if moved.size:
             _, j_mov_p, _ = mic_pairs_within(
                 sub_pos_p[moved],
@@ -496,6 +601,7 @@ def adsorption_contact_area(
                 probe_radius=probe_radius,
                 shell_cutoff=eff_cutoff,
                 radii=r_radii,
+                n_points=n_pts,
             ).sum()
         )
         if site_r_idx.size
@@ -509,6 +615,7 @@ def adsorption_contact_area(
             probe_radius=probe_radius,
             shell_cutoff=eff_cutoff,
             radii=p_radii,
+            n_points=n_pts,
         ).sum()
     )
     # Always evaluate isolated gas SASA without periodic self-image occlusion
@@ -532,6 +639,15 @@ def adsorption_contact_area(
             probe_radius=probe_radius,
             shell_cutoff=eff_cutoff,
             radii=g_radii,
+            n_points=n_pts,
         ).sum()
     )
-    return 0.5 * (sasa_r + sasa_g - sasa_p)
+    contact = 0.5 * (sasa_r + sasa_g - sasa_p)
+    if return_breakdown:
+        return contact, {
+            "contact_area": contact,
+            "sasa_reactant": sasa_r,
+            "sasa_gas": sasa_g,
+            "sasa_product": sasa_p,
+        }
+    return contact

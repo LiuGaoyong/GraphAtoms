@@ -285,11 +285,57 @@ class SpatialNeighborIndex:
                 f"got [{int(self._numbers.min())}, {int(self._numbers.max())}]."
             )
         q_rad = cov_r[q_num]
-        max_r = float(np.max(q_rad) + np.max(cov_r[self._numbers])) * float(
-            scale
-        )
+        sub_rad = cov_r[self._numbers]
+        max_sub_r = float(np.max(sub_rad))
+        min_sub_r = float(np.min(sub_rad))
+        scale_f = float(scale)
+        max_r = float(np.max(q_rad) + max_sub_r) * scale_f
         if max_r <= 0.0:
             return False
+
+        excl_arr: np.ndarray | None = None
+        if exclude_indices is not None:
+            excl_raw = np.asarray(exclude_indices, dtype=np.intp).ravel()
+            if excl_raw.size:
+                excl_raw = np.where(
+                    excl_raw < 0, excl_raw + self.natoms, excl_raw
+                )
+                if (
+                    int(excl_raw.min()) < 0
+                    or int(excl_raw.max()) >= self.natoms
+                ):
+                    raise IndexError(
+                        f"exclude_indices out of bounds for size {self.natoms}."
+                    )
+                excl_arr = excl_raw
+
+        # Fast O(log N) branch-and-bound clash probe via has_any_within
+        # (exposed by both arrayff>=0.4.2 and built-in MICKDTree).
+        has_within = getattr(self._tree, "has_any_within", None)
+        if max_r <= self.cutoff and callable(has_within):
+            upper_radii = (q_rad + max_sub_r) * scale_f
+            if not has_within(
+                q_pos,
+                upper_radii,
+                exclude_indices=excl_arr,
+                strict=True,
+            ):
+                return False
+            # Uniform substrate radii (e.g. pure metal slabs): upper_radii is
+            # exact, so a True hit is already a proven steric clash.
+            if abs(max_sub_r - min_sub_r) < 1e-12:
+                return True
+            # Multi-element substrate: also check guaranteed lower bound before
+            # falling back to exact pair filtering.
+            lower_radii = (q_rad + min_sub_r) * scale_f
+            if has_within(
+                q_pos,
+                lower_radii,
+                exclude_indices=excl_arr,
+                strict=True,
+            ):
+                return True
+
         if max_r <= self.cutoff:
             i, j, d = self._tree.query_points(q_pos, cutoff=max_r)
         else:
@@ -303,19 +349,12 @@ class SpatialNeighborIndex:
             )
         if i.size == 0:
             return False
-        if exclude_indices is not None:
-            excl = np.asarray(exclude_indices, dtype=np.intp).ravel()
-            if excl.size:
-                excl = np.where(excl < 0, excl + self.natoms, excl)
-                if int(excl.min()) < 0 or int(excl.max()) >= self.natoms:
-                    raise IndexError(
-                        f"exclude_indices out of bounds for size {self.natoms}."
-                    )
-                keep = ~np.isin(j, excl)
-                i, j, d = i[keep], j[keep], d[keep]
-                if i.size == 0:
-                    return False
-        thresh = (q_rad[i] + cov_r[self._numbers[j]]) * float(scale)
+        if excl_arr is not None:
+            keep = ~np.isin(j, excl_arr)
+            i, j, d = i[keep], j[keep], d[keep]
+            if i.size == 0:
+                return False
+        thresh = (q_rad[i] + sub_rad[j]) * scale_f
         return bool(np.any(d < thresh))
 
     def k_hop_neighbors(

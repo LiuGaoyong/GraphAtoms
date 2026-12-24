@@ -3,6 +3,14 @@
 All notable releases of `graphatoms` are linked to their corresponding
 [PyPI release history](https://pypi.org/project/graphatoms/#history).
 
+## [4.2.1] - Unreleased
+
+### Added
+
+- `exclude_adsorbate_atoms: bool = False` on `System.get_site_core`, `get_site_core_idx`, and `get_site_cores` to mask pre-existing adsorbate atoms during multi-adsorbate / co-adsorption site enumeration while preserving full symmetry-breaking coloring from co-adsorbates.
+- `CatalogMatcher` (`graphatoms.system.subiso`) for batched multi-pattern subgraph matching with shared target graph preparation and reusable match signatures.
+- `GraphAtoms` batch and canonical-key enhancements (`local_adsorption_keys` fast paths) remaining 100% backward-compatible with v4.2.0.
+
 ## [4.2.0] - 2026-12-23
 
 - **PyPI**: <https://pypi.org/project/graphatoms/4.2.0/>

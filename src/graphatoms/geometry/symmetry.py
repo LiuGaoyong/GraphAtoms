@@ -11,7 +11,11 @@ from graphatoms.geometry.compare import _HasAse, as_atoms
 if TYPE_CHECKING:
     import spglib
 
-__all__ = ["get_equivalent_atoms", "get_symmetry_dataset"]
+__all__ = [
+    "get_equivalent_atoms",
+    "get_point_group_equivalent_atoms",
+    "get_symmetry_dataset",
+]
 
 
 def _cell(
@@ -162,3 +166,95 @@ def get_equivalent_atoms(
     _, first, inv = np.unique(eq, return_index=True, return_inverse=True)
     order = np.argsort(np.argsort(first))
     return order[inv]
+
+
+def get_point_group_equivalent_atoms(
+    obj: Atoms | _HasAse,
+    *,
+    symprec: float = 1e-2,
+    eigen_tolerance: float = 1e-2,
+    allow_reflection: bool = True,
+) -> np.ndarray:
+    r"""Return point-group symmetry class labels for a non-periodic cluster.
+
+    Handles non-crystallographic symmetries (such as icosahedral :math:`I_h`
+    and decahedral :math:`D_{5h}` nanoparticles) that ``spglib`` cannot
+    represent on a periodic lattice.  Labels are compact integers
+    ``0..n_classes-1`` ordered by the first atom index of each orbit.
+
+    Args:
+        obj: Non-periodic structure (``Atoms`` or ``SysGraph``).
+        symprec: Cartesian distance tolerance in Angstrom (default ``1e-2``).
+        eigen_tolerance: Inertia-tensor eigenvalue tolerance forwarded to
+            ``pymatgen.symmetry.analyzer.PointGroupAnalyzer``.
+        allow_reflection: If ``False``, retain only proper rotations
+            (:math:`\det R > 0`).
+
+    Returns:
+        1D ``int64`` array of length ``len(obj)`` mapping each atom to its
+        symmetry orbit label.
+    """
+    atoms = as_atoms(obj)
+    n = len(atoms)
+    if n == 0:
+        return np.empty(0, dtype=np.int64)
+    if n == 1:
+        return np.zeros(1, dtype=np.int64)
+    tol = float(symprec)
+    if not np.isfinite(tol) or tol <= 0.0:
+        raise ValueError(f"symprec must be finite > 0, got {symprec!r}.")
+
+    from pymatgen.core.structure import Molecule
+    from pymatgen.symmetry.analyzer import PointGroupAnalyzer
+    from scipy.spatial import KDTree as SciPyKDTree
+
+    numbers = np.asarray(atoms.numbers, dtype=np.int64)
+    positions = np.asarray(atoms.positions, dtype=float)
+    mol = Molecule(numbers.tolist(), positions.tolist())
+    pga = PointGroupAnalyzer(
+        mol,
+        tolerance=tol,
+        eigen_tolerance=float(eigen_tolerance),
+    )
+    # Center coordinates at pymatgen's center of mass so point-group matrices
+    # act directly on centered coordinates.
+    center = np.asarray(pga.centered_mol.cart_coords, dtype=float)
+    tree = SciPyKDTree(center)
+
+    parent = list(range(n))
+
+    def _find(x: int) -> int:
+        while parent[x] != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+
+    def _union(a: int, b: int) -> None:
+        ra, rb = _find(a), _find(b)
+        if ra != rb:
+            if ra < rb:
+                parent[rb] = ra
+            else:
+                parent[ra] = rb
+
+    for op in pga.get_symmetry_operations():
+        rot = np.asarray(op.rotation_matrix, dtype=float)
+        if not allow_reflection and float(np.linalg.det(rot)) < 0.0:
+            continue
+        transformed = center @ rot.T
+        dists, idx = tree.query(transformed, k=1)
+        dists_arr = np.asarray(dists, dtype=float).ravel()
+        idx_arr = np.asarray(idx, dtype=np.intp).ravel()
+        if float(np.max(dists_arr)) > tol + 1e-9:
+            continue
+        if len(np.unique(idx_arr)) != n:
+            continue
+        if not np.array_equal(numbers[idx_arr], numbers):
+            continue
+        for src_i, dst_i in enumerate(idx_arr.tolist()):
+            _union(src_i, dst_i)
+
+    roots = np.asarray([_find(i) for i in range(n)], dtype=np.int64)
+    _, first, inv = np.unique(roots, return_index=True, return_inverse=True)
+    order = np.argsort(np.argsort(first))
+    return order[inv].astype(np.int64)

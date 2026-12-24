@@ -16,6 +16,7 @@ if TYPE_CHECKING:
     from graphatoms.geometry.bond_list import bond_list
     from graphatoms.geometry.compare import ase_equivalent, pymatgen_equivalent
     from graphatoms.geometry.inner_outer import (
+        atom_exposure_fraction,
         check_atom_is_inner,
         check_atoms_is_inner,
     )
@@ -46,6 +47,7 @@ if TYPE_CHECKING:
     )
     from graphatoms.geometry.symmetry import (
         get_equivalent_atoms,
+        get_point_group_equivalent_atoms,
         get_symmetry_dataset,
     )
 
@@ -69,6 +71,10 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
         "adsorption_contact_area",
     ),
     "ase_equivalent": ("graphatoms.geometry.compare", "ase_equivalent"),
+    "atom_exposure_fraction": (
+        "graphatoms.geometry.inner_outer",
+        "atom_exposure_fraction",
+    ),
     "bond_list": ("graphatoms.geometry.bond_list", "bond_list"),
     "check_atom_is_inner": (
         "graphatoms.geometry.inner_outer",
@@ -98,6 +104,10 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "get_equivalent_atoms": (
         "graphatoms.geometry.symmetry",
         "get_equivalent_atoms",
+    ),
+    "get_point_group_equivalent_atoms": (
+        "graphatoms.geometry.symmetry",
+        "get_point_group_equivalent_atoms",
     ),
     "get_symmetry_dataset": (
         "graphatoms.geometry.symmetry",
@@ -129,6 +139,7 @@ __all__ = [
     "SpatialNeighborIndex",
     "adsorption_contact_area",
     "ase_equivalent",
+    "atom_exposure_fraction",
     "bond_list",
     "check_atom_is_inner",
     "check_atoms_is_inner",
@@ -138,6 +149,7 @@ __all__ = [
     "find_sites_pymatgen",
     "generate_adsorption_poses",
     "get_equivalent_atoms",
+    "get_point_group_equivalent_atoms",
     "get_symmetry_dataset",
     "itlee_check_permutation",
     "itlee_check_rows",

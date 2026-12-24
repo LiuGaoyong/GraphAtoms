@@ -42,7 +42,9 @@ if TYPE_CHECKING:
 
 __all__ = [
     "LocalAdsorptionMotif",
+    "SubstrateReconstructionReport",
     "SubstrateReference",
+    "detect_substrate_reconstruction",
     "local_adsorption_key",
     "local_adsorption_keys",
     "marked_core_key",
@@ -55,6 +57,33 @@ _ADS_OFFSET = 500_000_000
 _HBOND_COLOR = 1_000_000_000
 _CORE_OFFSET = 100_000_000
 _HBOND_ELEMENTS = frozenset({7, 8, 9})
+
+
+@dataclass(frozen=True, slots=True)
+class SubstrateReconstructionReport:
+    """Report comparing current substrate bonds/positions to a reference.
+
+    Attributes:
+        reconstructed: ``True`` if any substrate-substrate bond broke/formed
+            or any substrate atom displaced beyond ``disp_threshold``.
+        broken_bonds: Sorted ``(u, v)`` substrate bonds (global atom indices)
+            present in ``reference`` but absent in ``atoms``.
+        formed_bonds: Sorted ``(u, v)`` substrate bonds (global atom indices)
+            absent in ``reference`` but present in ``atoms``.
+        max_displacement: Maximum per-atom substrate MIC displacement (A).
+        displaced_atoms: Sorted global indices of substrate atoms displaced
+            by more than ``disp_threshold``.
+        cn_changed_atoms: Sorted global indices of substrate atoms whose
+            substrate-substrate coordination number changed relative to
+            ``reference``.
+    """
+
+    reconstructed: bool
+    broken_bonds: tuple[tuple[int, int], ...]
+    formed_bonds: tuple[tuple[int, int], ...]
+    max_displacement: float
+    displaced_atoms: tuple[int, ...]
+    cn_changed_atoms: tuple[int, ...]
 
 
 @dataclass(frozen=True, slots=True)
@@ -72,6 +101,14 @@ class LocalAdsorptionMotif:
             atoms (``> 1`` indicates dissociation or multi-adsorbate state).
         is_desorbed: ``True`` when the adsorbate has no covalent or
             substrate-bridging hydrogen bonds to the substrate.
+        inter_adsorbate_hbonds: Sorted ``(h_atom, acceptor_atom)`` H-bond
+            pairs connecting two distinct adsorbate covalent components.
+        substrate_reconstructed: ``True``/``False`` when
+            ``detect_reconstruction=True`` and ``reference`` is given, else
+            ``None``.
+        reconstruction_report: Detailed :class:`SubstrateReconstructionReport`
+            when ``detect_reconstruction=True`` and ``reference`` is given,
+            else ``None``.
     """
 
     key: str
@@ -80,6 +117,209 @@ class LocalAdsorptionMotif:
     hbond_pairs: tuple[tuple[int, int], ...]
     n_ads_components: int
     is_desorbed: bool
+    inter_adsorbate_hbonds: tuple[tuple[int, int], ...] = ()
+    substrate_reconstructed: bool | None = None
+    reconstruction_report: SubstrateReconstructionReport | None = None
+
+
+def _ads_component_ids(
+    ads_indices: np.ndarray, ads_pairs: np.ndarray
+) -> dict[int, int]:
+    """Return ``{global_atom_id: component_id}`` among adsorbate atoms."""
+    n_ads = len(ads_indices)
+    if n_ads == 0:
+        return {}
+    idx_map = {int(a): i for i, a in enumerate(ads_indices.tolist())}
+    parent = list(range(n_ads))
+
+    def _find(x: int) -> int:
+        while parent[x] != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+
+    if ads_pairs.size:
+        for u, v in ads_pairs.tolist():
+            ru = _find(idx_map[int(u)])
+            rv = _find(idx_map[int(v)])
+            if ru != rv:
+                parent[rv] = ru
+    return {int(a): _find(i) for i, a in enumerate(ads_indices.tolist())}
+
+
+def detect_substrate_reconstruction(
+    atoms: Atoms | SysGraph,
+    reference: SubstrateReference | Atoms | SysGraph,
+    *,
+    is_adsorbate: np.ndarray
+    | Sequence[bool]
+    | Sequence[int]
+    | int
+    | None = None,
+    disp_threshold: float = 0.5,
+    parse_bonds: Mapping[str, Any] | None = None,
+    pair_overrides: Mapping[tuple[int, int], float] | None = None,
+) -> SubstrateReconstructionReport:
+    """Detect substrate bond rearrangement or large atomic displacements.
+
+    Compares the substrate atoms in ``atoms`` against ``reference`` under the
+    minimum-image convention (accounting for global translations and atom
+    reordering) and reports broken/formed substrate-substrate bonds, atoms
+    displaced beyond ``disp_threshold``, and atoms with altered substrate
+    coordination numbers.
+    """
+    if not np.isfinite(disp_threshold) or float(disp_threshold) < 0.0:
+        raise ValueError(
+            f"disp_threshold must be finite >= 0, got {disp_threshold!r}."
+        )
+    ref_obj = (
+        reference
+        if isinstance(reference, SubstrateReference)
+        else SubstrateReference.from_substrate(
+            reference,
+            parse_bonds=parse_bonds,
+            pair_overrides=pair_overrides,
+        )
+    )
+    if (
+        is_adsorbate is None
+        and getattr(atoms, "is_adsorbate", None) is None
+        and not (
+            isinstance(getattr(atoms, "info", None), Mapping)
+            and "n_substrate" in getattr(atoms, "info", {})
+        )
+        and len(atoms) == len(ref_obj.numbers)
+    ):
+        ads_mask = np.zeros(len(atoms), dtype=bool)
+    else:
+        ads_mask = _resolve_adsorbate_mask(atoms, is_adsorbate)
+    numbers, positions, cell, pbc = _extract_arrays(atoms)
+    sub_indices = np.flatnonzero(~ads_mask)
+    if len(sub_indices) == 0:
+        return SubstrateReconstructionReport(
+            reconstructed=False,
+            broken_bonds=(),
+            formed_bonds=(),
+            max_displacement=0.0,
+            displaced_atoms=(),
+            cn_changed_atoms=(),
+        )
+    sub_nums = numbers[sub_indices]
+    sub_pos = positions[sub_indices]
+    mapped, _, _ = ref_obj._map_indices_with_disp(sub_nums, sub_pos)
+
+    ref_pos_matched = ref_obj.positions[mapped]
+    periodic = bool(np.any(pbc & np.any(cell != 0.0, axis=1)))
+    if periodic:
+        full_c, inv_c, ortho_c, svec_c, sreach_c, hh_c = (
+            ref_obj._get_cell_info()
+            if ref_obj.matches_cell(cell, pbc)
+            else (None, None, None, None, 0.0, 0.0)
+        )
+        raw_vecs, _ = _mic_vectors(
+            sub_pos - ref_pos_matched,
+            cell,
+            pbc,
+            full=full_c,
+            inv_full=inv_c,
+            is_ortho=ortho_c,
+            shift_vecs=svec_c,
+            shift_reach=sreach_c,
+            half_h_min=hh_c,
+        )
+        # Remove median translation (e.g. uniform slab shift) before measuring
+        # per-atom reconstruction displacements.
+        med_shift = np.median(raw_vecs, axis=0)
+        _, disp = _mic_vectors(
+            raw_vecs - med_shift,
+            cell,
+            pbc,
+            full=full_c,
+            inv_full=inv_c,
+            is_ortho=ortho_c,
+            shift_vecs=svec_c,
+            shift_reach=sreach_c,
+            half_h_min=hh_c,
+        )
+    else:
+        # Align non-periodic clusters rigidly by Kabsch before measuring
+        # internal displacements.
+        c_cur = sub_pos - sub_pos.mean(axis=0)
+        c_ref = ref_pos_matched - ref_pos_matched.mean(axis=0)
+        if len(sub_pos) >= 3:
+            u_m, _, vt_m = np.linalg.svd(c_cur.T @ c_ref)
+            rot = vt_m.T @ u_m.T
+            if np.linalg.det(rot) < 0.0:
+                vt_m[-1, :] *= -1.0
+                rot = vt_m.T @ u_m.T
+            c_cur = c_cur @ rot.T
+        disp = np.linalg.norm(c_cur - c_ref, axis=1)
+
+    max_disp = float(np.max(disp)) if disp.size else 0.0
+    displaced = tuple(
+        sorted(
+            int(sub_indices[i])
+            for i in np.flatnonzero(disp > float(disp_threshold)).tolist()
+        )
+    )
+
+    ref_global_pairs = _clean_substrate_global_pairs(
+        sub_indices=sub_indices,
+        numbers=numbers,
+        positions=positions,
+        cell=cell,
+        pbc=pbc,
+        ref_obj=ref_obj,
+        mapped=mapped,
+        sub_pairs_local=None,
+        parse_bonds=parse_bonds,
+        pair_overrides=pair_overrides,
+    )
+    actual_local_pairs = _bond_pairs_general(
+        sub_nums,
+        sub_pos,
+        cell,
+        pbc,
+        parse_bonds=parse_bonds,
+        pair_overrides=pair_overrides,
+        return_distances=False,
+    )
+    if actual_local_pairs.size:
+        u_a = sub_indices[actual_local_pairs[:, 0]]
+        v_a = sub_indices[actual_local_pairs[:, 1]]
+        actual_set = {
+            (int(min(a, b)), int(max(a, b)))
+            for a, b in zip(u_a.tolist(), v_a.tolist(), strict=True)
+        }
+    else:
+        actual_set = set()
+    ref_set = {
+        (int(min(a, b)), int(max(a, b))) for a, b in ref_global_pairs.tolist()
+    }
+    broken = tuple(sorted(ref_set - actual_set))
+    formed = tuple(sorted(actual_set - ref_set))
+
+    actual_cn = (
+        np.bincount(actual_local_pairs.ravel(), minlength=len(sub_indices))
+        if actual_local_pairs.size
+        else np.zeros(len(sub_indices), dtype=np.int64)
+    )
+    ref_cn = ref_obj.cn0[mapped]
+    cn_changed = tuple(
+        sorted(
+            int(sub_indices[i])
+            for i in np.flatnonzero(actual_cn != ref_cn).tolist()
+        )
+    )
+    reconstructed = bool(broken or formed or displaced)
+    return SubstrateReconstructionReport(
+        reconstructed=reconstructed,
+        broken_bonds=broken,
+        formed_bonds=formed,
+        max_displacement=max_disp,
+        displaced_atoms=displaced,
+        cn_changed_atoms=cn_changed,
+    )
 
 
 def _compute_color_strides(
@@ -177,9 +417,13 @@ def local_adsorption_key(
     reference: SubstrateReference | Atoms | SysGraph | None = None,
     substrate_color: Literal["wl", "cn", "element"] = "wl",
     substrate_topology: Literal["none", "binding", "shell"] = "none",
+    substrate_bonds: Literal["reference", "actual"] = "reference",
     include_hbonds: bool = True,
+    distinguish_inter_adsorbate_hbond: bool = False,
     hbond_range: tuple[float, float] = (1.25, 2.20),
     hbond_min_angle: float | None = None,
+    detect_reconstruction: bool = False,
+    reconstruction_disp_threshold: float = 0.5,
     parse_bonds: Mapping[str, Any] | None = None,
     pair_overrides: Mapping[tuple[int, int], float] | None = None,
     method: Literal["bliss", "nauty", "wl"] = "bliss",
@@ -199,9 +443,13 @@ def local_adsorption_key(
     reference: SubstrateReference | Atoms | SysGraph | None = None,
     substrate_color: Literal["wl", "cn", "element"] = "wl",
     substrate_topology: Literal["none", "binding", "shell"] = "none",
+    substrate_bonds: Literal["reference", "actual"] = "reference",
     include_hbonds: bool = True,
+    distinguish_inter_adsorbate_hbond: bool = False,
     hbond_range: tuple[float, float] = (1.25, 2.20),
     hbond_min_angle: float | None = None,
+    detect_reconstruction: bool = False,
+    reconstruction_disp_threshold: float = 0.5,
     parse_bonds: Mapping[str, Any] | None = None,
     pair_overrides: Mapping[tuple[int, int], float] | None = None,
     method: Literal["bliss", "nauty", "wl"] = "bliss",
@@ -220,9 +468,13 @@ def local_adsorption_key(
     reference: SubstrateReference | Atoms | SysGraph | None = None,
     substrate_color: Literal["wl", "cn", "element"] = "wl",
     substrate_topology: Literal["none", "binding", "shell"] = "none",
+    substrate_bonds: Literal["reference", "actual"] = "reference",
     include_hbonds: bool = True,
+    distinguish_inter_adsorbate_hbond: bool = False,
     hbond_range: tuple[float, float] = (1.25, 2.20),
     hbond_min_angle: float | None = None,
+    detect_reconstruction: bool = False,
+    reconstruction_disp_threshold: float = 0.5,
     parse_bonds: Mapping[str, Any] | None = None,
     pair_overrides: Mapping[tuple[int, int], float] | None = None,
     method: Literal["bliss", "nauty", "wl"] = "bliss",
@@ -253,10 +505,25 @@ def local_adsorption_key(
         substrate_topology: Clean-substrate edge context added to the local
             motif: ``"none"`` (default, v4.1.0 compatible), ``"binding"``, or
             ``"shell"``.
+        substrate_bonds: Source of substrate-substrate edges when
+            ``substrate_topology != "none"`` or ``reference`` is provided:
+            ``"reference"`` (default, uses clean-substrate bonds) or
+            ``"actual"`` (perceives current substrate bonds to capture
+            reconstruction).
         include_hbonds: Include typed H-bond edges for polar adsorbate H atoms.
+        distinguish_inter_adsorbate_hbond: When True, assign distinct virtual
+            vertex colours to adsorbate-substrate, intramolecular adsorbate,
+            and inter-adsorbate (distinct component) H-bonds. Defaults to
+            False (v4.1.0 compatible).
         hbond_range: ``(r_min, r_max)`` H-bond distance window in Angstrom.
         hbond_min_angle: Optional minimum ``D-H...A`` angle in degrees
             (e.g. ``120.0``). ``None`` disables the angle filter.
+        detect_reconstruction: When True and ``reference`` is supplied, run
+            :func:`detect_substrate_reconstruction`, incorporate reconstructed
+            substrate CN/edges into the motif key, and attach the report to
+            :class:`LocalAdsorptionMotif`.
+        reconstruction_disp_threshold: Displacement threshold (A) forwarded to
+            :func:`detect_substrate_reconstruction`.
         parse_bonds: Bond-perception configuration.
         pair_overrides: Optional ``{(Z_a, Z_b): cutoff_A}`` overrides for raw
             bond perception.
@@ -277,6 +544,11 @@ def local_adsorption_key(
             "substrate_topology must be 'none', 'binding', or 'shell', "
             f"got {substrate_topology!r}."
         )
+    if substrate_bonds not in ("reference", "actual"):
+        raise ValueError(
+            "substrate_bonds must be 'reference' or 'actual', "
+            f"got {substrate_bonds!r}."
+        )
     if hbond_min_angle is not None and not (
         0.0 <= float(hbond_min_angle) <= 180.0
     ):
@@ -294,6 +566,7 @@ def local_adsorption_key(
     ref_max_disp = float("inf")
     mapped: np.ndarray | None = None
     sub_pairs_local: np.ndarray | None = None
+    recon_report: SubstrateReconstructionReport | None = None
     if len(sub_indices) == 0:
         cn_sub = np.empty(0, dtype=np.int64)
         wl_sub = np.empty(0, dtype=np.int64)
@@ -310,16 +583,42 @@ def local_adsorption_key(
         mapped, ref_max_disp, ref_direct = ref_obj._map_indices_with_disp(
             numbers[sub_indices], positions[sub_indices]
         )
-        cn_sub = ref_obj.cn0[mapped]
-        if ref_obj.wl_ids is not None:
-            wl_sub = ref_obj.wl_ids[mapped]
-        elif ref_obj.pairs0 is not None:
-            _, _, wl_ids_ref = _wl_hashes_and_ranks(
-                ref_obj.numbers, ref_obj.pairs0
+        if detect_reconstruction:
+            recon_report = detect_substrate_reconstruction(
+                atoms,
+                ref_obj,
+                is_adsorbate=ads_mask,
+                disp_threshold=reconstruction_disp_threshold,
+                parse_bonds=parse_bonds,
+                pair_overrides=pair_overrides,
             )
-            wl_sub = wl_ids_ref[mapped]
+        use_actual_sub = substrate_bonds == "actual" or (
+            recon_report is not None and recon_report.reconstructed
+        )
+        if use_actual_sub:
+            sub_pairs_local = _bond_pairs_general(
+                numbers[sub_indices],
+                positions[sub_indices],
+                cell,
+                pbc,
+                parse_bonds=parse_bonds,
+                pair_overrides=pair_overrides,
+                return_distances=False,
+            )
+            cn_sub, _, wl_sub = _wl_hashes_and_ranks(
+                numbers[sub_indices], sub_pairs_local
+            )
         else:
-            wl_sub = ref_obj.wl_rank[mapped]
+            cn_sub = ref_obj.cn0[mapped]
+            if ref_obj.wl_ids is not None:
+                wl_sub = ref_obj.wl_ids[mapped]
+            elif ref_obj.pairs0 is not None:
+                _, _, wl_ids_ref = _wl_hashes_and_ranks(
+                    ref_obj.numbers, ref_obj.pairs0
+                )
+                wl_sub = wl_ids_ref[mapped]
+            else:
+                wl_sub = ref_obj.wl_rank[mapped]
     else:
         sub_pairs_local = _bond_pairs_general(
             numbers[sub_indices],
@@ -461,14 +760,17 @@ def local_adsorption_key(
     ]
 
     if substrate_topology != "none" and partners:
+        use_actual_edges = substrate_bonds == "actual" or (
+            recon_report is not None and recon_report.reconstructed
+        )
         sub_global_pairs = _clean_substrate_global_pairs(
             sub_indices=sub_indices,
             numbers=numbers,
             positions=positions,
             cell=cell,
             pbc=pbc,
-            ref_obj=ref_obj,
-            mapped=mapped,
+            ref_obj=None if use_actual_edges else ref_obj,
+            mapped=None if use_actual_edges else mapped,
             sub_pairs_local=sub_pairs_local,
             parse_bonds=parse_bonds,
             pair_overrides=pair_overrides,
@@ -493,6 +795,12 @@ def local_adsorption_key(
                     if u in shell_set and v in shell_set:
                         edges.append((v_map[u], v_map[v]))
 
+    ads_comp_map = (
+        _ads_component_ids(ads_indices, ads_pairs)
+        if (distinguish_inter_adsorbate_hbond or return_details)
+        else {}
+    )
+    inter_hb_sorted: list[tuple[int, int]] = []
     hb_sorted: list[tuple[int, int]] = []
     if include_hbonds and len(ads_indices) > 0:
         hb_lo, hb_hi = float(hbond_range[0]), float(hbond_range[1])
@@ -631,9 +939,45 @@ def local_adsorption_key(
                             v_map[acc_atom] = len(colors)
                             colors.append(_atom_color(acc_atom))
                         hb_node = len(colors)
-                        colors.append(hbond_color)
+                        is_inter = False
+                        if ads_mask[acc_atom]:
+                            if ads_comp_map and (
+                                ads_comp_map.get(h_atom)
+                                != ads_comp_map.get(acc_atom)
+                            ):
+                                is_inter = True
+                                inter_hb_sorted.append((h_atom, acc_atom))
+                            if distinguish_inter_adsorbate_hbond:
+                                hb_col = (
+                                    hbond_color + 2
+                                    if is_inter
+                                    else hbond_color + 1
+                                )
+                            else:
+                                hb_col = hbond_color
+                        else:
+                            hb_col = hbond_color
+                        colors.append(hb_col)
                         edges.append((v_map[h_atom], hb_node))
                         edges.append((hb_node, v_map[acc_atom]))
+
+    if recon_report is not None and recon_report.reconstructed:
+        # Attach an explicit reconstruction marker node tied to affected
+        # substrate atoms present in the local motif (or isolated marker if
+        # reconstruction occurred outside the direct binding shell) so
+        # reconstructed and unreconstructed states never collide.
+        recon_color = hbond_color + 3
+        recon_node = len(colors)
+        colors.append(recon_color)
+        affected_sub = (
+            set(recon_report.displaced_atoms)
+            | set(recon_report.cn_changed_atoms)
+            | {a for pair in recon_report.broken_bonds for a in pair}
+            | {a for pair in recon_report.formed_bonds for a in pair}
+        )
+        for sub_a in sorted(affected_sub):
+            if sub_a in v_map:
+                edges.append((v_map[sub_a], recon_node))
 
     key = _canonical_digest(
         len(colors),
@@ -651,6 +995,11 @@ def local_adsorption_key(
         hbond_pairs=tuple(hb_sorted),
         n_ads_components=_count_ads_components(ads_indices, ads_pairs),
         is_desorbed=(len(partners) == 0 and not has_sub_hbond),
+        inter_adsorbate_hbonds=tuple(inter_hb_sorted),
+        substrate_reconstructed=(
+            None if recon_report is None else recon_report.reconstructed
+        ),
+        reconstruction_report=recon_report,
     )
 
 
@@ -681,9 +1030,13 @@ def local_adsorption_keys(
     reference: SubstrateReference | Atoms | SysGraph | None = None,
     substrate_color: Literal["wl", "cn", "element"] = "wl",
     substrate_topology: Literal["none", "binding", "shell"] = "none",
+    substrate_bonds: Literal["reference", "actual"] = "reference",
     include_hbonds: bool = True,
+    distinguish_inter_adsorbate_hbond: bool = False,
     hbond_range: tuple[float, float] = (1.25, 2.20),
     hbond_min_angle: float | None = None,
+    detect_reconstruction: bool = False,
+    reconstruction_disp_threshold: float = 0.5,
     parse_bonds: Mapping[str, Any] | None = None,
     pair_overrides: Mapping[tuple[int, int], float] | None = None,
     method: Literal["bliss", "nauty", "wl"] = "bliss",
@@ -706,9 +1059,13 @@ def local_adsorption_keys(
     reference: SubstrateReference | Atoms | SysGraph | None = None,
     substrate_color: Literal["wl", "cn", "element"] = "wl",
     substrate_topology: Literal["none", "binding", "shell"] = "none",
+    substrate_bonds: Literal["reference", "actual"] = "reference",
     include_hbonds: bool = True,
+    distinguish_inter_adsorbate_hbond: bool = False,
     hbond_range: tuple[float, float] = (1.25, 2.20),
     hbond_min_angle: float | None = None,
+    detect_reconstruction: bool = False,
+    reconstruction_disp_threshold: float = 0.5,
     parse_bonds: Mapping[str, Any] | None = None,
     pair_overrides: Mapping[tuple[int, int], float] | None = None,
     method: Literal["bliss", "nauty", "wl"] = "bliss",
@@ -730,9 +1087,13 @@ def local_adsorption_keys(
     reference: SubstrateReference | Atoms | SysGraph | None = None,
     substrate_color: Literal["wl", "cn", "element"] = "wl",
     substrate_topology: Literal["none", "binding", "shell"] = "none",
+    substrate_bonds: Literal["reference", "actual"] = "reference",
     include_hbonds: bool = True,
+    distinguish_inter_adsorbate_hbond: bool = False,
     hbond_range: tuple[float, float] = (1.25, 2.20),
     hbond_min_angle: float | None = None,
+    detect_reconstruction: bool = False,
+    reconstruction_disp_threshold: float = 0.5,
     parse_bonds: Mapping[str, Any] | None = None,
     pair_overrides: Mapping[tuple[int, int], float] | None = None,
     method: Literal["bliss", "nauty", "wl"] = "bliss",
@@ -764,9 +1125,13 @@ def local_adsorption_keys(
     worker_kwargs: dict[str, Any] = {
         "substrate_color": substrate_color,
         "substrate_topology": substrate_topology,
+        "substrate_bonds": substrate_bonds,
         "include_hbonds": include_hbonds,
+        "distinguish_inter_adsorbate_hbond": distinguish_inter_adsorbate_hbond,
         "hbond_range": hbond_range,
         "hbond_min_angle": hbond_min_angle,
+        "detect_reconstruction": detect_reconstruction,
+        "reconstruction_disp_threshold": reconstruction_disp_threshold,
         "parse_bonds": parse_bonds,
         "pair_overrides": pair_overrides,
         "method": method,

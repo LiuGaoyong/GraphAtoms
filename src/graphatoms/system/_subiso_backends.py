@@ -50,15 +50,55 @@ def query_igraph(
     induced: bool,
     lad_uniq: np.ndarray | None = None,
     lad_groups: list[np.ndarray] | None = None,
+    must_local_set: frozenset[int] | None = None,
 ) -> tuple[list[Any], bool]:
     if algorithm == "lad":
         assert lad_uniq is not None and lad_groups is not None  # noqa: S101
         where = np.searchsorted(lad_uniq, pc)
-        domains = [lad_groups[w].tolist() for w in where]
-        out = target_g.get_subisomorphisms_lad(
-            pattern=pattern_g, domains=domains, induced=induced
-        )
-        return out, True
+        if must_local_set is None:
+            domains = [lad_groups[w].tolist() for w in where]
+            out = target_g.get_subisomorphisms_lad(
+                pattern=pattern_g, domains=domains, induced=induced
+            )
+            return out, True
+        if not must_local_set:
+            return [], True
+        # Exact disjoint partition over the smallest pattern vertex mapped into
+        # `must_local_set`: pushes the intersection constraint straight into
+        # LAD's domain pruning with zero duplicate embeddings.
+        k = len(pc)
+        base_lists = [lad_groups[w].tolist() for w in where]
+        in_lists = [
+            [v for v in dom if v in must_local_set] for dom in base_lists
+        ]
+        out_lists = [
+            [v for v in dom if v not in must_local_set] for dom in base_lists
+        ]
+        all_rows: list[Any] = []
+        for anchor_p in range(k):
+            if not in_lists[anchor_p]:
+                continue
+            domains_p: list[list[int]] = []
+            possible = True
+            for q in range(k):
+                if q < anchor_p:
+                    dq = out_lists[q]
+                elif q == anchor_p:
+                    dq = in_lists[q]
+                else:
+                    dq = base_lists[q]
+                if not dq:
+                    possible = False
+                    break
+                domains_p.append(dq)
+            if not possible:
+                continue
+            all_rows.extend(
+                target_g.get_subisomorphisms_lad(
+                    pattern=pattern_g, domains=domains_p, induced=induced
+                )
+            )
+        return all_rows, True
     out = target_g.get_subisomorphisms_vf2(
         other=pattern_g, color1=tc_list, color2=pc.tolist()
     )

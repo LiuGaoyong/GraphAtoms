@@ -14,7 +14,11 @@ from graphatoms.geometry.sample import antipodal_fibonacci_lattice
 if TYPE_CHECKING:
     from scipy import sparse as sp
 
-__all__ = ["check_atom_is_inner", "check_atoms_is_inner"]
+__all__ = [
+    "atom_exposure_fraction",
+    "check_atom_is_inner",
+    "check_atoms_is_inner",
+]
 
 
 def _normalize_pbc_mask(
@@ -94,98 +98,148 @@ def check_atom_is_inner(
     if len(idxs_neighbor) == 0:
         return False
 
-    from graphatoms.utils._arrayff import get_arrayff_neighbors
+    if is_per and np.linalg.matrix_rank(cell_arr[periodic]) < int(
+        periodic.sum()
+    ):
+        from ase.neighborlist import primitive_neighbor_list
 
-    r_i = float(COV_R[numbers[index]])
-    r_nbrs = np.asarray(COV_R[numbers[idxs_neighbor]], dtype=float)
-    unit = antipodal_fibonacci_lattice(1000)
-    mesh = p1 = geometry[index] + unit * r_i
-    p2 = np.atleast_2d(geometry[idxs_neighbor])
-    cutoff = float(np.max(r_nbrs)) + r_i
-
-    # For periodic self-images (j == index), exclude the zero-shift self image
-    # (distance == r_i on the own sphere) while keeping non-zero lattice images.
-    self_pos_arr = np.flatnonzero(idxs_neighbor == index)
-    self_tgt = int(self_pos_arr[0]) if self_pos_arr.size else -1
-
-    aff_nbr = get_arrayff_neighbors()
-    if aff_nbr is not None and not is_per:
-        src, tgt, d = aff_nbr.distance_pairs(
-            quantities="ijd",
-            p1=p1,
-            p2=p2,
+        r_i = float(COV_R[numbers[index]])
+        r_nbrs = np.asarray(COV_R[numbers[idxs_neighbor]], dtype=float)
+        unit = antipodal_fibonacci_lattice(1000)
+        p1 = geometry[index] + unit * r_i
+        p2 = np.atleast_2d(geometry[idxs_neighbor])
+        cutoff = float(np.max(r_nbrs)) + r_i
+        self_pos_arr = np.flatnonzero(idxs_neighbor == index)
+        self_tgt = int(self_pos_arr[0]) if self_pos_arr.size else -1
+        all_pos = np.vstack([p1, p2])
+        i_all, j_all, d_all, D_all = primitive_neighbor_list(
+            "ijdD",
+            pbc=periodic,
+            cell=cell_arr,
+            positions=all_pos,
             cutoff=cutoff,
-            cell=None,
         )
-        atom_vec = p2[tgt] - geometry[index]
+        n_mesh = len(p1)
+        cross = (i_all < n_mesh) & (j_all >= n_mesh)
+        src = i_all[cross]
+        tgt = j_all[cross] - n_mesh
+        d = d_all[cross]
+        if len(d) == 0:
+            return False
+        atom_vec = unit[src] * r_i + D_all[cross]
         hemi_ok = np.einsum("ij,ij->i", atom_vec, unit[src]) >= -1e-12
-        disp_ok = hemi_ok
+        if self_tgt >= 0:
+            atom_dist2 = np.einsum("ij,ij->i", atom_vec, atom_vec)
+            disp_ok = hemi_ok & ((tgt != self_tgt) | (atom_dist2 > 1e-12))
+        else:
+            disp_ok = hemi_ok
+        pair_cut = r_i + r_nbrs[tgt]
+        ok = disp_ok & (d <= pair_cut + 1e-12)
+        if not np.any(ok):
+            return False
+        covered = np.zeros(len(p1), dtype=bool)
+        covered[src[ok]] = True
+        return bool(covered.all())
+
+    # Vectorized single-atom evaluation via _eval_atom_exposed_fraction (~50x
+    # faster than building a 1000-point KDTree per atom).
+    full, inv_full = _prepare_inner_cell(cell_arr, periodic)
+    radius = np.asarray(COV_R[numbers], dtype=float)
+    unit_T = _CACHED_UNIT_T
+    indptr = np.zeros(n + 1, dtype=np.intp)
+    indptr[index + 1 :] = len(idxs_neighbor)
+    exposed = _eval_atom_exposed_fraction(
+        np.array([index], dtype=np.intp),
+        indptr,
+        idxs_neighbor.astype(np.intp, copy=False),
+        geometry,
+        radius,
+        full,
+        inv_full,
+        periodic,
+        unit_T,
+        64,
+    )
+    return bool(exposed[0] <= 0.0)
+
+
+_CACHED_UNIT_T: np.ndarray = np.ascontiguousarray(
+    antipodal_fibonacci_lattice(1000).T
+)
+
+
+def _prepare_inner_cell(
+    cell_array: np.ndarray,
+    periodic: np.ndarray,
+) -> tuple[np.ndarray | None, np.ndarray | None]:
+    if not periodic.any():
+        return None, None
+    from ase.geometry import minkowski_reduce
+
+    from graphatoms.geometry._neighbors_builtin import (
+        _orthogonal_periodic_cell,
+    )
+
+    ortho = _orthogonal_periodic_cell(cell_array, periodic)
+    p_idx = np.flatnonzero(periodic)
+    if len(p_idx) >= 2:
+        if len(p_idx) == 3:
+            rcell, _ = minkowski_reduce(ortho)
+            full = np.asarray(rcell, dtype=float)
+        else:
+            rcell, _ = minkowski_reduce(ortho, pbc=periodic)  # type: ignore[arg-type]
+            full = _orthogonal_periodic_cell(
+                np.asarray(rcell, dtype=float), periodic
+            )
     else:
-        from graphatoms.geometry.neighbors import MICKDTree
+        full = ortho
+    return full, np.linalg.inv(full)
 
-        try:
-            tree = MICKDTree(
-                p2,
-                cell=cell_arr if is_per else None,
-                pbc=periodic if is_per else False,
-                cutoff=cutoff,
-            )
-            src, tgt, d, disp = tree.query_all_images(p1, cutoff=cutoff)
-            if len(src):
-                # Vector from atom `index` to neighbor image is
-                # (p1[src] - geometry[index]) + disp = unit[src] * r_i + disp.
-                atom_vec = unit[src] * r_i + disp
-                hemi_ok = np.einsum("ij,ij->i", atom_vec, unit[src]) >= -1e-12
-                if self_tgt >= 0:
-                    atom_dist2 = np.einsum("ij,ij->i", atom_vec, atom_vec)
-                    disp_ok = hemi_ok & (
-                        (tgt != self_tgt) | (atom_dist2 > 1e-12)
-                    )
-                else:
-                    disp_ok = hemi_ok
-            else:
-                disp_ok = np.ones(len(d), dtype=bool)
-        except ValueError:
-            from ase.neighborlist import primitive_neighbor_list
 
-            all_pos = np.vstack([p1, p2])
-            i_all, j_all, d_all, D_all = primitive_neighbor_list(
-                "ijdD",
-                pbc=periodic,
-                cell=cell_arr,
-                positions=all_pos,
-                cutoff=cutoff,
-            )
-            n_mesh = len(p1)
-            cross = (i_all < n_mesh) & (j_all >= n_mesh)
-            src = i_all[cross]
-            tgt = j_all[cross] - n_mesh
-            d = d_all[cross]
-            if len(src):
-                atom_vec = unit[src] * r_i + D_all[cross]
-                hemi_ok = np.einsum("ij,ij->i", atom_vec, unit[src]) >= -1e-12
-                if self_tgt >= 0:
-                    atom_dist2 = np.einsum("ij,ij->i", atom_vec, atom_vec)
-                    disp_ok = hemi_ok & (
-                        (tgt != self_tgt) | (atom_dist2 > 1e-12)
-                    )
-                else:
-                    disp_ok = hemi_ok
-            else:
-                disp_ok = np.ones(len(d), dtype=bool)
+def _spatial_occlusion_csr(
+    numbers: np.ndarray,
+    geometry: np.ndarray,
+    adj: sp.csr_matrix | sp.csr_array,
+    cell_array: np.ndarray,
+    periodic: np.ndarray,
+    occlusion_cutoff: float | None = None,
+) -> sp.csr_matrix:
+    """Augment bonded adjacency with non-bonded occluding spatial neighbors."""
+    from scipy import sparse as sp_mod
 
-    if len(d) == 0:
-        return False
-    # Exact per-neighbor occlusion condition: ||p - x_j|| <= r_i + r_j
-    # (no lower bound `d >= r_j`, so short covalent/oxide bonds occlude
-    # properly even when d_ij < r_i + r_j).
-    pair_cut = r_i + r_nbrs[tgt]
-    ok = disp_ok & (d <= pair_cut + 1e-12)
-    if not np.any(ok):
-        return False
-    covered = np.zeros(len(mesh), dtype=bool)
-    covered[src[ok]] = True
-    return bool(covered.all())
+    from graphatoms.geometry.neighbors import mic_self_pairs_within
+
+    n = len(numbers)
+    if n == 0:
+        return sp_mod.csr_matrix((0, 0), dtype=bool)
+    max_r = float(np.max(COV_R[numbers]))
+    cut = (
+        float(occlusion_cutoff)
+        if occlusion_cutoff is not None
+        else 3.0 * max_r + 1e-6
+    )
+    if not np.isfinite(cut) or cut <= 0.0:
+        raise ValueError(
+            f"occlusion_cutoff must be finite > 0, got {occlusion_cutoff!r}."
+        )
+    i_p, j_p, _ = mic_self_pairs_within(
+        geometry,
+        cell=cell_array if periodic.any() else None,
+        pbc=periodic if periodic.any() else False,
+        cutoff=cut,
+    )
+    if i_p.size == 0:
+        return sp_mod.csr_matrix(adj, dtype=bool)
+    rows = np.concatenate([i_p, j_p])
+    cols = np.concatenate([j_p, i_p])
+    spatial = sp_mod.csr_matrix(
+        (np.ones(len(rows), dtype=bool), (rows, cols)), shape=(n, n)
+    )
+    merged = sp_mod.csr_matrix(adj, dtype=bool) + spatial
+    merged.sum_duplicates()
+    merged.eliminate_zeros()
+    merged.sort_indices()
+    return merged
 
 
 def _accumulate_coverage(
@@ -222,7 +276,7 @@ def _accumulate_coverage(
         covered[s[heads]] |= np.logical_or.reduceat(hit, heads, axis=0)
 
 
-def _eval_atom_indices(
+def _eval_atom_exposed_fraction(
     atom_ids: np.ndarray,
     indptr: np.ndarray,
     indices: np.ndarray,
@@ -234,18 +288,18 @@ def _eval_atom_indices(
     unit_T: np.ndarray,
     dot_step: int,
 ) -> np.ndarray:
-    """Evaluate ``is_inner`` for an arbitrary subset of atom indices."""
+    """Return exposed solid-angle fraction in ``[0.0, 1.0]`` per atom."""
     from graphatoms.geometry.neighbors import lattice_shifts
 
     m = len(atom_ids)
     if m == 0:
-        return np.zeros(0, dtype=bool)
+        return np.zeros(0, dtype=float)
     starts = indptr[atom_ids]
     ends = indptr[atom_ids + 1]
     counts = ends - starts
     total_pairs = int(counts.sum())
     if total_pairs == 0:
-        return np.zeros(m, dtype=bool)
+        return np.ones(m, dtype=float)
     src_local = np.repeat(np.arange(m, dtype=np.intp), counts)
     dst = np.concatenate(
         [
@@ -259,7 +313,7 @@ def _eval_atom_indices(
     if not is_per:
         keep = src_global != dst
         if not np.any(keep):
-            return np.zeros(m, dtype=bool)
+            return np.ones(m, dtype=float)
         src_local = src_local[keep]
         src_global = src_global[keep]
         dst = dst[keep]
@@ -311,10 +365,42 @@ def _eval_atom_indices(
             unit_T,
             dot_step,
         )
-    return has_nbr & covered.all(axis=1)
+    frac_exposed = 1.0 - covered.mean(axis=1)
+    return np.where(has_nbr, frac_exposed, 1.0)
 
 
-def _eval_atom_block(
+def _eval_atom_indices(
+    atom_ids: np.ndarray,
+    indptr: np.ndarray,
+    indices: np.ndarray,
+    geometry: np.ndarray,
+    radius: np.ndarray,
+    full: np.ndarray | None,
+    inv_full: np.ndarray | None,
+    periodic: np.ndarray,
+    unit_T: np.ndarray,
+    dot_step: int,
+    max_exposed_fraction: float = 0.0,
+) -> np.ndarray:
+    """Evaluate ``is_inner`` for an arbitrary subset of atom indices."""
+    exposed = _eval_atom_exposed_fraction(
+        atom_ids,
+        indptr,
+        indices,
+        geometry,
+        radius,
+        full,
+        inv_full,
+        periodic,
+        unit_T,
+        dot_step,
+    )
+    if max_exposed_fraction <= 0.0:
+        return exposed <= 0.0
+    return exposed <= float(max_exposed_fraction) + 1e-12
+
+
+def _eval_atom_block_exposed(
     a0: int,
     a1: int,
     indptr: np.ndarray,
@@ -327,9 +413,9 @@ def _eval_atom_block(
     unit_T: np.ndarray,
     dot_step: int,
 ) -> tuple[int, int, np.ndarray]:
-    """Evaluate ``is_inner`` for contiguous atoms ``[a0, a1)``."""
+    """Evaluate exposed fraction for contiguous atoms ``[a0, a1)``."""
     atom_ids = np.arange(a0, a1, dtype=np.intp)
-    block_res = _eval_atom_indices(
+    block_res = _eval_atom_exposed_fraction(
         atom_ids,
         indptr,
         indices,
@@ -344,7 +430,7 @@ def _eval_atom_block(
     return a0, a1, block_res
 
 
-def check_atoms_is_inner(
+def atom_exposure_fraction(
     numbers: np.ndarray,
     geometry: np.ndarray,
     adjacency_csr_symmetric: sp.csr_matrix | sp.spmatrix | sp.sparray,
@@ -354,31 +440,15 @@ def check_atoms_is_inner(
     *,
     workers: int = 1,
     target_indices: np.ndarray | Sequence[int] | None = None,
+    spatial_occlusion: bool = False,
+    occlusion_cutoff: float | None = None,
 ) -> np.ndarray:
-    """Vectorized :func:`check_atom_is_inner` for every atom at once.
+    """Return continuous exposed solid-angle fraction in ``[0.0, 1.0]``.
 
-    The result matches calling :func:`check_atom_is_inner` for each atom with
-    the matching row of ``adjacency_csr_symmetric`` and the same ``pbc``,
-    while constructing the inversion-symmetric sphere mesh once.
-
-    Args:
-        numbers: ``(N,)`` atomic numbers.
-        geometry: ``(N, 3)`` Cartesian positions.
-        adjacency_csr_symmetric: ``(N, N)`` symmetric adjacency matrix that
-            lists every bond in both directions, e.g. ``m + m.T``.
-        cell: Optional periodic cell.
-        pbc: Optional ``(3,)`` periodic flags or bool. Defaults to ``None``,
-            treating every non-zero cell vector as periodic.
-        chunk_size: Number of ``(atom, neighbor image)`` pairs evaluated per
-            vectorized block. Defaults to ``2048``.
-        workers: Number of worker threads for the chunked dot-product pass
-            (``1`` runs serially, ``<= 0`` uses all CPUs).
-        target_indices: When given, evaluate only these atom indices and
-            return a ``(len(target_indices),)`` boolean array in the same order.
-
-    Returns:
-        ``(N,)`` (or ``(len(target_indices),)``) bool array, ``True`` where
-        the atom is geometrically inner (buried).
+    ``0.0`` means completely occluded (buried inner atom); ``1.0`` means
+    completely unoccluded (isolated atom).  Setting ``spatial_occlusion=True``
+    includes non-bonded spatial neighbors within the overlap shell so
+    subsurface atoms occluded by non-bonded overlayers are recognized.
     """
     from scipy import sparse as sp
 
@@ -423,22 +493,35 @@ def check_atoms_is_inner(
         )
     if int(chunk_size) < 1:
         raise ValueError(f"chunk_size must be >= 1; got {chunk_size}.")
-    if target_arr is not None:
-        if target_arr.size == 0 or n == 0 or adj.nnz == 0:
-            return np.zeros(len(target_arr), dtype=bool)
-    elif n == 0 or adj.nnz == 0:
-        return np.zeros(n, dtype=bool)
     cell_array = np.zeros((3, 3)) if cell is None else np.asarray(cell, float)
     if cell_array.shape != (3, 3):
         raise ValueError(f"cell must have shape (3, 3); got {cell_array.shape}")
     periodic = _normalize_pbc_mask(cell_array, pbc)
+
+    if spatial_occlusion and n > 0:
+        adj = _spatial_occlusion_csr(
+            numbers,
+            geometry,
+            adj,
+            cell_array,
+            periodic,
+            occlusion_cutoff=occlusion_cutoff,
+        )
+
+    if target_arr is not None:
+        if target_arr.size == 0 or n == 0 or adj.nnz == 0:
+            return np.ones(len(target_arr), dtype=float)
+    elif n == 0 or adj.nnz == 0:
+        return np.ones(n, dtype=float)
+
     if periodic.any() and np.linalg.matrix_rank(cell_array[periodic]) < int(
         periodic.sum()
     ):
         eval_ids = range(n) if target_arr is None else target_arr.tolist()
         return np.asarray(
             [
-                check_atom_is_inner(
+                0.0
+                if check_atom_is_inner(
                     i,
                     numbers,
                     geometry,
@@ -446,44 +529,15 @@ def check_atoms_is_inner(
                     Cell.new(cell_array),
                     pbc=periodic,
                 )
+                else 1.0
                 for i in eval_ids
             ],
-            dtype=bool,
+            dtype=float,
         )
 
-    if periodic.any():
-        from ase.geometry import minkowski_reduce
-
-        from graphatoms.geometry._neighbors_builtin import (
-            _orthogonal_periodic_cell,
-        )
-
-        ortho = _orthogonal_periodic_cell(cell_array, periodic)
-        # Minkowski-reduce the periodic sub-lattice so severely skewed cells do
-        # not generate hundreds of thousands of lattice shifts.
-        p_idx = np.flatnonzero(periodic)
-        if len(p_idx) >= 2:
-            reduced = ortho.copy()
-            if len(p_idx) == 3:
-                rcell, _ = minkowski_reduce(ortho)
-                reduced = np.asarray(rcell, dtype=float)
-            else:
-                # Reduce the 2D periodic sub-lattice while keeping the
-                # orthogonal non-periodic unit axis untouched.
-                rcell, _ = minkowski_reduce(ortho, pbc=periodic)  # type: ignore[arg-type]
-                reduced = np.asarray(rcell, dtype=float)
-                reduced = _orthogonal_periodic_cell(reduced, periodic)
-            full: np.ndarray | None = reduced
-        else:
-            full = ortho
-        inv_full: np.ndarray | None = np.linalg.inv(full)
-    else:
-        full = None
-        inv_full = None
-
+    full, inv_full = _prepare_inner_cell(cell_array, periodic)
     radius = np.asarray(COV_R[numbers], dtype=float)
-    unit = antipodal_fibonacci_lattice(1000)
-    unit_T = np.ascontiguousarray(unit.T)
+    unit_T = _CACHED_UNIT_T
 
     atom_block = 256
     dot_step = min(int(chunk_size), 64)
@@ -491,10 +545,10 @@ def check_atoms_is_inner(
     indices = adj.indices
     if target_arr is not None:
         m_tot = len(target_arr)
-        result = np.zeros(m_tot, dtype=bool)
+        result = np.ones(m_tot, dtype=float)
         for s0 in range(0, m_tot, atom_block):
             s1 = min(s0 + atom_block, m_tot)
-            result[s0:s1] = _eval_atom_indices(
+            result[s0:s1] = _eval_atom_exposed_fraction(
                 target_arr[s0:s1],
                 indptr,
                 indices,
@@ -508,10 +562,10 @@ def check_atoms_is_inner(
             )
         return result
     blocks = [(a0, min(a0 + atom_block, n)) for a0 in range(0, n, atom_block)]
-    result = np.zeros(n, dtype=bool)
+    result = np.ones(n, dtype=float)
     if workers == 1 or len(blocks) <= 1:
         for a0, a1 in blocks:
-            _, _, block_inner = _eval_atom_block(
+            _, _, block_exp = _eval_atom_block_exposed(
                 a0,
                 a1,
                 indptr,
@@ -524,14 +578,14 @@ def check_atoms_is_inner(
                 unit_T,
                 dot_step,
             )
-            result[a0:a1] = block_inner
+            result[a0:a1] = block_exp
     else:
         from graphatoms.parallel._exec import _thread_executor
 
         n_workers = None if int(workers) <= 0 else int(workers)
         with _thread_executor(nworkers=n_workers, thread_limit=1) as executor:
             futures = executor.map(
-                lambda blk: _eval_atom_block(
+                lambda blk: _eval_atom_block_exposed(
                     blk[0],
                     blk[1],
                     indptr,
@@ -546,9 +600,76 @@ def check_atoms_is_inner(
                 ),
                 blocks,
             )
-            for a0, a1, block_inner in futures:
-                result[a0:a1] = block_inner
+            for a0, a1, block_exp in futures:
+                result[a0:a1] = block_exp
     return result
+
+
+def check_atoms_is_inner(
+    numbers: np.ndarray,
+    geometry: np.ndarray,
+    adjacency_csr_symmetric: sp.csr_matrix | sp.spmatrix | sp.sparray,
+    cell: Cell | np.ndarray | None = None,
+    pbc: np.ndarray | bool | None = None,
+    chunk_size: int = 2048,
+    *,
+    workers: int = 1,
+    target_indices: np.ndarray | Sequence[int] | None = None,
+    max_exposed_fraction: float = 0.0,
+    spatial_occlusion: bool = False,
+    occlusion_cutoff: float | None = None,
+) -> np.ndarray:
+    """Vectorized :func:`check_atom_is_inner` for every atom at once.
+
+    The result matches calling :func:`check_atom_is_inner` for each atom with
+    the matching row of ``adjacency_csr_symmetric`` and the same ``pbc``,
+    while constructing the inversion-symmetric sphere mesh once.
+
+    Args:
+        numbers: ``(N,)`` atomic numbers.
+        geometry: ``(N, 3)`` Cartesian positions.
+        adjacency_csr_symmetric: ``(N, N)`` symmetric adjacency matrix that
+            lists every bond in both directions, e.g. ``m + m.T``.
+        cell: Optional periodic cell.
+        pbc: Optional ``(3,)`` periodic flags or bool. Defaults to ``None``,
+            treating every non-zero cell vector as periodic.
+        chunk_size: Number of ``(atom, neighbor image)`` pairs evaluated per
+            vectorized block. Defaults to ``2048``.
+        workers: Number of worker threads for the chunked dot-product pass
+            (``1`` runs serially, ``<= 0`` uses all CPUs).
+        target_indices: When given, evaluate only these atom indices and
+            return a ``(len(target_indices),)`` boolean array in the same order.
+        max_exposed_fraction: Maximum exposed solid-angle fraction still
+            classified as inner (``0.0`` default requires complete occlusion).
+        spatial_occlusion: If ``True``, include non-bonded spatial neighbors
+            when checking occlusion (e.g. subsurface atoms under overlayers).
+        occlusion_cutoff: Optional cutoff (A) when ``spatial_occlusion=True``.
+
+    Returns:
+        ``(N,)`` (or ``(len(target_indices),)``) bool array, ``True`` where
+        the atom is geometrically inner (buried).
+    """
+    max_exp = float(max_exposed_fraction)
+    if not np.isfinite(max_exp) or not (0.0 <= max_exp <= 1.0):
+        raise ValueError(
+            "max_exposed_fraction must be in [0.0, 1.0], "
+            f"got {max_exposed_fraction!r}."
+        )
+    exposed = atom_exposure_fraction(
+        numbers=numbers,
+        geometry=geometry,
+        adjacency_csr_symmetric=adjacency_csr_symmetric,
+        cell=cell,
+        pbc=pbc,
+        chunk_size=chunk_size,
+        workers=workers,
+        target_indices=target_indices,
+        spatial_occlusion=spatial_occlusion,
+        occlusion_cutoff=occlusion_cutoff,
+    )
+    if max_exp <= 0.0:
+        return exposed <= 0.0
+    return exposed <= max_exp + 1e-12
 
 
 def _complete_cell(cell: np.ndarray, periodic: np.ndarray) -> np.ndarray:

@@ -356,7 +356,7 @@ def generate_adsorption_poses(
     """
     warnings.warn(
         "graphatoms.geometry.generate_adsorption_poses is deprecated; use "
-        "adsorption.generate.generate_adsorption_poses instead.",
+        "adsorption.geometry.generate_adsorption_poses instead.",
         DeprecationWarning,
         stacklevel=2,
     )

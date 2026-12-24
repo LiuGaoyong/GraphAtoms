@@ -411,6 +411,199 @@ def _anchor_index(ref: np.ndarray, ref_colors: np.ndarray) -> int:
     return int(candidates[int(np.argmax(distances))])
 
 
+def _normalize_normal(vec: ArrayLike, name: str) -> np.ndarray:
+    arr = np.asarray(vec, dtype=float).reshape(-1)
+    if arr.shape != (3,) or not np.all(np.isfinite(arr)):
+        raise ValueError(f"{name} must be a finite 3D vector, got {arr.shape}.")
+    norm = float(np.linalg.norm(arr))
+    if norm <= 1e-12:
+        raise ValueError(f"{name} must be non-zero.")
+    return arr / norm
+
+
+def _resolve_normal_guard(
+    normal_ref: ArrayLike | None,
+    normal_cur: ArrayLike | None,
+    max_normal_angle: float | None,
+) -> tuple[np.ndarray, np.ndarray, float] | None:
+    if normal_ref is None and normal_cur is None:
+        return None
+    if normal_ref is None or normal_cur is None:
+        raise ValueError(
+            "Both normal_ref and normal_cur must be provided together."
+        )
+    angle = 90.0 if max_normal_angle is None else float(max_normal_angle)
+    if not np.isfinite(angle) or not (0.0 <= angle <= 180.0):
+        raise ValueError(
+            f"max_normal_angle must be in [0, 180], got {max_normal_angle!r}."
+        )
+    return (
+        _normalize_normal(normal_ref, "normal_ref"),
+        _normalize_normal(normal_cur, "normal_cur"),
+        float(np.cos(np.deg2rad(angle))),
+    )
+
+
+def _normal_orientation_ok(
+    rotation: np.ndarray,
+    n_ref: np.ndarray,
+    n_cur: np.ndarray,
+    min_cos: float,
+) -> bool:
+    return float(np.dot(n_ref, rotation @ n_cur)) >= min_cos - 1e-12
+
+
+def _triad_frame(
+    p0: np.ndarray, p1: np.ndarray, p2: np.ndarray
+) -> np.ndarray | None:
+    v1 = p1 - p0
+    n1 = float(np.linalg.norm(v1))
+    if n1 < 1e-7:
+        return None
+    e1 = v1 / n1
+    v2 = p2 - p0
+    e3_raw = np.cross(e1, v2)
+    n3 = float(np.linalg.norm(e3_raw))
+    if n3 < 1e-6:
+        return None
+    e3 = e3_raw / n3
+    e2 = np.cross(e3, e1)
+    return np.column_stack([e1, e2, e3])
+
+
+def _triad_hungarian_presolve(
+    ref: np.ndarray,
+    cur: np.ndarray,
+    ref_colors: np.ndarray,
+    cur_colors: np.ndarray,
+    delta: float,
+    *,
+    allow_reflection: bool,
+    d_ref: np.ndarray,
+    d_cur: np.ndarray,
+    normal_guard: tuple[np.ndarray, np.ndarray, float] | None = None,
+    max_triads: int = 4096,
+) -> np.ndarray | None:
+    """Fast O(n^3) 3-point rigid-frame + Hungarian + Kabsch pre-solver.
+
+    Eliminates combinatorial DFS blow-up on high-symmetry clusters (e.g.
+    icosahedral Pt55) by aligning a well-conditioned non-collinear reference
+    triad ``(a, b, c)`` to distance-compatible candidate triads and solving
+    the remaining assignment per colour block via ``linear_sum_assignment``.
+    """
+    n = len(ref)
+    if n < 3:
+        return None
+    from scipy.optimize import linear_sum_assignment
+
+    uniq_c, counts_c = np.unique(ref_colors, return_counts=True)
+    count_map = {
+        c: int(cnt)
+        for c, cnt in zip(uniq_c.tolist(), counts_c.tolist(), strict=True)
+    }
+
+    a = _anchor_index(ref, ref_colors)
+    b_cands = [k for k in range(n) if k != a and float(d_ref[a, k]) > 1e-4]
+    if not b_cands:
+        return None
+    b = min(
+        b_cands,
+        key=lambda k: (count_map[ref_colors[k]], -float(d_ref[a, k]), k),
+    )
+
+    v_ab = ref[b] - ref[a]
+    cross_all = np.cross(v_ab[None, :], ref - ref[a])
+    areas = np.linalg.norm(cross_all, axis=1)
+    areas[a] = 0.0
+    areas[b] = 0.0
+    max_area = float(np.max(areas))
+    if max_area < 1e-5:
+        return None
+    c_pool = np.flatnonzero(areas >= 0.25 * max_area).tolist()
+    c = min(
+        c_pool, key=lambda k: (count_map[ref_colors[k]], -float(areas[k]), k)
+    )
+
+    frame_ref = _triad_frame(ref[a], ref[b], ref[c])
+    if frame_ref is None:
+        return None
+
+    threshold = sqrt(2.0) * delta + 1e-12
+    d_ab = float(d_ref[a, b])
+    d_ac = float(d_ref[a, c])
+    d_bc = float(d_ref[b, c])
+
+    color_blocks = [
+        (np.flatnonzero(ref_colors == col), np.flatnonzero(cur_colors == col))
+        for col in uniq_c
+    ]
+    a_cands = np.flatnonzero(cur_colors == ref_colors[a])
+    b_color_mask = cur_colors == ref_colors[b]
+    c_color_mask = cur_colors == ref_colors[c]
+    signs = (1.0, -1.0) if allow_reflection else (1.0,)
+
+    tried = 0
+    for a_c in a_cands.tolist():
+        b_mask = b_color_mask & (np.abs(d_cur[a_c] - d_ab) <= threshold)
+        b_mask[a_c] = False
+        b_list = np.flatnonzero(b_mask)
+        if b_list.size == 0:
+            continue
+        c_mask_a = c_color_mask & (np.abs(d_cur[a_c] - d_ac) <= threshold)
+        c_mask_a[a_c] = False
+        if not np.any(c_mask_a):
+            continue
+        for b_c in b_list.tolist():
+            c_mask = c_mask_a & (np.abs(d_cur[b_c] - d_bc) <= threshold)
+            c_mask[b_c] = False
+            c_list = np.flatnonzero(c_mask)
+            if c_list.size == 0:
+                continue
+            for c_c in c_list.tolist():
+                tried += 1
+                if tried > max_triads:
+                    return None
+                frame_cur = _triad_frame(cur[a_c], cur[b_c], cur[c_c])
+                if frame_cur is None:
+                    continue
+                for sgn in signs:
+                    f_cur = frame_cur.copy()
+                    if sgn < 0.0:
+                        f_cur[:, 2] *= -1.0
+                    rot_init = frame_ref @ f_cur.T
+                    if normal_guard is not None:
+                        n_r, n_c, min_cos = normal_guard
+                        if float(np.dot(n_r, rot_init @ n_c)) < min_cos - 0.5:
+                            continue
+                    cur_aligned = (cur - cur[a_c]) @ rot_init.T + ref[a]
+                    perm = np.empty(n, dtype=int)
+                    for r_idx, c_idx in color_blocks:
+                        if len(r_idx) == 1:
+                            perm[r_idx[0]] = int(c_idx[0])
+                            continue
+                        diff = (
+                            ref[r_idx][:, None, :]
+                            - cur_aligned[c_idx][None, :, :]
+                        )
+                        cost = np.einsum("ijk,ijk->ij", diff, diff)
+                        r_sol, c_sol = linear_sum_assignment(cost)
+                        perm[r_idx[r_sol]] = c_idx[c_sol]
+                    res = _result_from_permutation(
+                        ref,
+                        cur,
+                        perm,
+                        delta,
+                        ambiguous=False,
+                        allow_reflection=allow_reflection,
+                    )
+                    if res.is_valid and (
+                        normal_guard is None
+                        or _normal_orientation_ok(res.rotation, *normal_guard)
+                    ):
+                        return perm
+    return None
+
+
 def _match_permutation(
     ref: np.ndarray,
     cur: np.ndarray,
@@ -422,6 +615,7 @@ def _match_permutation(
     max_branches: int,
     d_ref: np.ndarray | None = None,
     d_cur: np.ndarray | None = None,
+    normal_guard: tuple[np.ndarray, np.ndarray, float] | None = None,
 ) -> np.ndarray | None:
     """Search for a valid permutation using anchors and inner distances."""
     n = len(ref)
@@ -430,12 +624,33 @@ def _match_permutation(
     if n == 0:
         return np.array([], dtype=int)
     if n == 1:
+        if normal_guard is not None and not _normal_orientation_ok(
+            np.eye(3), *normal_guard
+        ):
+            return None
         return np.array([0], dtype=int)
 
     if d_ref is None:
         d_ref = _pairwise_dist(ref)
     if d_cur is None:
         d_cur = _pairwise_dist(cur)
+
+    # Try O(n^3) 3-point triad + Hungarian + Kabsch pre-solver before DFS.
+    if n >= 3:
+        presolved = _triad_hungarian_presolve(
+            ref,
+            cur,
+            ref_colors,
+            cur_colors,
+            delta,
+            allow_reflection=allow_reflection,
+            d_ref=d_ref,
+            d_cur=d_cur,
+            normal_guard=normal_guard,
+        )
+        if presolved is not None:
+            return presolved
+
     threshold = sqrt(2.0) * delta + 1e-12
     anchor = _anchor_index(ref, ref_colors)
 
@@ -492,7 +707,10 @@ def _match_permutation(
                     ambiguous=False,
                     allow_reflection=allow_reflection,
                 )
-                if result.is_valid:
+                if result.is_valid and (
+                    normal_guard is None
+                    or _normal_orientation_ok(result.rotation, *normal_guard)
+                ):
                     return permutation
                 d -= 1
                 pop()
@@ -653,6 +871,9 @@ class ITLEEReference:
         cur_colors: ArrayLike | None = None,
         allow_reflection: bool = False,
         max_branches: int = 200_000,
+        normal_ref: ArrayLike | None = None,
+        normal_cur: ArrayLike | None = None,
+        max_normal_angle: float | None = None,
     ) -> ITLIEEResult | None:
         """Return the first ITLEE-equivalent mapping to ``cur_positions``."""
         cur = _as_positions(cur_positions, "cur_positions")
@@ -660,10 +881,17 @@ class ITLEEReference:
             return None
         if not (np.isfinite(delta) and delta > 0):
             raise ValueError("delta must be finite and positive.")
+        normal_guard = _resolve_normal_guard(
+            normal_ref, normal_cur, max_normal_angle
+        )
         cur_colors_arr = _as_colors(cur_colors, len(cur), "cur_colors")
         if not _same_color_multiset(self.colors, cur_colors_arr):
             return None
         if self.n == 0:
+            if normal_guard is not None and not _normal_orientation_ok(
+                np.eye(3), *normal_guard
+            ):
+                return None
             return _result_from_permutation(
                 self.positions,
                 cur,
@@ -692,6 +920,7 @@ class ITLEEReference:
             max_branches=max_branches,
             d_ref=self.d,
             d_cur=d_cur,
+            normal_guard=normal_guard,
         )
         if permutation is None:
             return None
@@ -726,6 +955,9 @@ def itlee_check_permutation(
     ref_colors: ArrayLike | None = None,
     cur_colors: ArrayLike | None = None,
     allow_reflection: bool = False,
+    normal_ref: ArrayLike | None = None,
+    normal_cur: ArrayLike | None = None,
+    max_normal_angle: float | None = None,
 ) -> ITLIEEResult | None:
     """Validate a known one-to-one mapping with the ITLEE L2 criterion.
 
@@ -738,6 +970,11 @@ def itlee_check_permutation(
         ref_colors: Optional colors of the reference cloud.
         cur_colors: Optional colors of the current cloud.
         allow_reflection: Allow improper rotations (O(3) instead of SO(3)).
+        normal_ref: Optional outward surface normal of the reference site.
+        normal_cur: Optional outward surface normal of the current site.
+        max_normal_angle: Maximum allowed angle (degrees, default ``90.0``
+            when normals are given) between ``normal_ref`` and
+            ``R @ normal_cur`` to prevent 180-degree planar flips.
 
     Returns:
         An :class:`ITLIEEResult` when the mapping is valid, otherwise
@@ -750,6 +987,9 @@ def itlee_check_permutation(
         return None
     if not (np.isfinite(delta) and delta > 0):
         raise ValueError("delta must be finite and positive.")
+    normal_guard = _resolve_normal_guard(
+        normal_ref, normal_cur, max_normal_angle
+    )
     perm = np.asarray(permutation, dtype=int).reshape(-1)
     if len(perm) != len(ref):
         raise ValueError("permutation must have the same length as ref.")
@@ -783,7 +1023,13 @@ def itlee_check_permutation(
         ambiguous=ambiguous,
         allow_reflection=allow_reflection,
     )
-    return result if result.is_valid else None
+    if not result.is_valid:
+        return None
+    if normal_guard is not None and not _normal_orientation_ok(
+        result.rotation, *normal_guard
+    ):
+        return None
+    return result
 
 
 def _itlee_rows_batch(
@@ -791,6 +1037,9 @@ def _itlee_rows_batch(
     cur_blk: np.ndarray,
     delta: float,
     allow_reflection: bool,
+    n_ref: np.ndarray | None = None,
+    n_cur_blk: np.ndarray | None = None,
+    min_cos: float | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Compute ``(valid, rmsd)`` for a batch of aligned candidate clouds."""
     cur_mean = cur_blk.mean(axis=1, keepdims=True)
@@ -810,7 +1059,12 @@ def _itlee_rows_batch(
     distances = np.linalg.norm(ref_c[None] - fitted, axis=-1)
     l2 = np.linalg.norm(distances, axis=1)
     rmsd = np.sqrt(np.mean(distances**2, axis=1))
-    return l2 <= delta + 1e-12, rmsd
+    valid = l2 <= delta + 1e-12
+    if n_ref is not None and n_cur_blk is not None and min_cos is not None:
+        rotated_n = np.einsum("mij,mj->mi", rotation, n_cur_blk)
+        dots = rotated_n @ n_ref
+        valid = valid & (dots >= min_cos - 1e-12)
+    return valid, rmsd
 
 
 def _itlee_rows_rmin_chunk(cur_blk: np.ndarray) -> np.ndarray:
@@ -860,6 +1114,9 @@ def itlee_check_rows(
     *,
     allow_reflection: bool = False,
     workers: int = 1,
+    normal_ref: ArrayLike | None = None,
+    normal_cur: ArrayLike | None = None,
+    max_normal_angle: float | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Vectorised :func:`itlee_check_permutation` for many aligned clouds.
 
@@ -876,6 +1133,11 @@ def itlee_check_rows(
         allow_reflection: Allow improper rotations.
         workers: Worker threads for chunked evaluation (``1`` = serial,
             ``<= 0`` = all CPUs).
+        normal_ref: Optional reference outward normal ``(3,)``.
+        normal_cur: Optional candidate normal(s), shape ``(3,)`` or ``(m, 3)``.
+        max_normal_angle: Maximum allowed angle (degrees, default ``90.0``
+            when normals are given) between ``normal_ref`` and
+            ``R @ normal_cur``.
 
     Returns:
         tuple[np.ndarray, np.ndarray]: ``valid`` (bool, ``(m,)``) and
@@ -893,9 +1155,47 @@ def itlee_check_rows(
     if not (np.isfinite(delta) and delta > 0):
         raise ValueError("delta must be finite and positive.")
     m, k = cur.shape[:2]
+    n_ref_vec: np.ndarray | None = None
+    n_cur_mat: np.ndarray | None = None
+    min_cos_val: float | None = None
+    if normal_ref is not None or normal_cur is not None:
+        if normal_ref is None or normal_cur is None:
+            raise ValueError(
+                "Both normal_ref and normal_cur must be provided together."
+            )
+        angle = 90.0 if max_normal_angle is None else float(max_normal_angle)
+        if not np.isfinite(angle) or not (0.0 <= angle <= 180.0):
+            raise ValueError(
+                "max_normal_angle must be in [0, 180], "
+                f"got {max_normal_angle!r}."
+            )
+        n_ref_vec = _normalize_normal(normal_ref, "normal_ref")
+        nc_raw = np.asarray(normal_cur, dtype=float)
+        if nc_raw.ndim == 1:
+            nc_u = _normalize_normal(nc_raw, "normal_cur")
+            n_cur_mat = np.broadcast_to(nc_u[None, :], (m, 3)).copy()
+        elif nc_raw.shape == (m, 3):
+            norms = np.linalg.norm(nc_raw, axis=1, keepdims=True)
+            if not np.all(np.isfinite(nc_raw)) or np.any(norms <= 1e-12):
+                raise ValueError("normal_cur rows must be finite and non-zero.")
+            n_cur_mat = nc_raw / norms
+        else:
+            raise ValueError(
+                f"normal_cur must have shape (3,) or ({m}, 3), "
+                f"got {nc_raw.shape}."
+            )
+        min_cos_val = float(np.cos(np.deg2rad(angle)))
+
     if m == 0:
         return np.zeros(0, dtype=bool), np.zeros(0)
     if k == 0:
+        if (
+            n_ref_vec is not None
+            and n_cur_mat is not None
+            and min_cos_val is not None
+        ):
+            ok0 = (n_cur_mat @ n_ref_vec) >= min_cos_val - 1e-12
+            return ok0, np.zeros(m)
         return np.ones(m, dtype=bool), np.zeros(m)
 
     # Ambiguity warning, as in the scalar version (r_min of both clouds).
@@ -937,7 +1237,15 @@ def itlee_check_rows(
     batch_chunk = 1024
     ranges = [(st, min(st + batch_chunk, m)) for st in range(0, m, batch_chunk)]
     if len(ranges) == 1:
-        return _itlee_rows_batch(ref_c, cur, delta, allow_reflection)
+        return _itlee_rows_batch(
+            ref_c,
+            cur,
+            delta,
+            allow_reflection,
+            n_ref_vec,
+            n_cur_mat,
+            min_cos_val,
+        )
     if workers != 1:
         from graphatoms.parallel._exec import _thread_executor
 
@@ -945,13 +1253,27 @@ def itlee_check_rows(
         with _thread_executor(nworkers=n_workers, thread_limit=1) as executor:
             results = executor.map(
                 lambda rg: _itlee_rows_batch(
-                    ref_c, cur[rg[0] : rg[1]], delta, allow_reflection
+                    ref_c,
+                    cur[rg[0] : rg[1]],
+                    delta,
+                    allow_reflection,
+                    n_ref_vec,
+                    None if n_cur_mat is None else n_cur_mat[rg[0] : rg[1]],
+                    min_cos_val,
                 ),
                 ranges,
             )
     else:
         results = [
-            _itlee_rows_batch(ref_c, cur[st:sp_], delta, allow_reflection)
+            _itlee_rows_batch(
+                ref_c,
+                cur[st:sp_],
+                delta,
+                allow_reflection,
+                n_ref_vec,
+                None if n_cur_mat is None else n_cur_mat[st:sp_],
+                min_cos_val,
+            )
             for st, sp_ in ranges
         ]
     valid = np.concatenate([r[0] for r in results])
@@ -968,13 +1290,16 @@ def itlee_equiv(
     cur_colors: ArrayLike | None = None,
     allow_reflection: bool = False,
     max_branches: int = 200_000,
+    normal_ref: ArrayLike | None = None,
+    normal_cur: ArrayLike | None = None,
+    max_normal_angle: float | None = None,
 ) -> ITLIEEResult | None:
     """Return the first ITLEE-equivalent mapping between two point clouds.
 
     The two clouds must have the same number of atoms and the same colour
     multiset.  The search uses a sorted-inner-distance fingerprint as a
-    necessary prefilter, then anchor/distance-guided backtracking and
-    orthogonal Procrustes.
+    necessary prefilter, then 3-point rigid-frame + Hungarian pre-solving,
+    anchor/distance-guided backtracking and orthogonal Procrustes.
 
     Args:
         ref_positions: Reference point cloud, shape ``(n, 3)``.
@@ -985,6 +1310,11 @@ def itlee_equiv(
         allow_reflection: Allow improper rotations (O(3)).
         max_branches: Maximum number of search branches before failing
             closed.
+        normal_ref: Optional reference outward normal ``(3,)``.
+        normal_cur: Optional current outward normal ``(3,)``.
+        max_normal_angle: Maximum allowed angle (degrees, default ``90.0``
+            when normals are given) between ``normal_ref`` and
+            ``R @ normal_cur`` to prevent 180-degree planar flips.
 
     Returns:
         An :class:`ITLIEEResult` or ``None``.
@@ -995,6 +1325,9 @@ def itlee_equiv(
         return None
     if not (np.isfinite(delta) and delta > 0):
         raise ValueError("delta must be finite and positive.")
+    normal_guard = _resolve_normal_guard(
+        normal_ref, normal_cur, max_normal_angle
+    )
 
     ref_colors_arr = _as_colors(ref_colors, len(ref), "ref_colors")
     cur_colors_arr = _as_colors(cur_colors, len(cur), "cur_colors")
@@ -1002,6 +1335,10 @@ def itlee_equiv(
         return None
 
     if len(ref) == 0:
+        if normal_guard is not None and not _normal_orientation_ok(
+            np.eye(3), *normal_guard
+        ):
+            return None
         return _result_from_permutation(
             ref,
             cur,
@@ -1018,4 +1355,7 @@ def itlee_equiv(
         cur_colors=cur_colors_arr,
         allow_reflection=allow_reflection,
         max_branches=max_branches,
+        normal_ref=normal_ref,
+        normal_cur=normal_cur,
+        max_normal_angle=max_normal_angle,
     )

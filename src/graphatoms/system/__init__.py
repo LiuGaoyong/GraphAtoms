@@ -19,19 +19,24 @@ if TYPE_CHECKING:
     from graphatoms.system.cluster import Cluster
     from graphatoms.system.gas import Gas
     from graphatoms.system.graph import SysGraph
+    from graphatoms.system.itlee_match import match_local_itlee
     from graphatoms.system.local_key import (
         LocalAdsorptionMotif,
+        SubstrateReconstructionReport,
         SubstrateReference,
+        detect_substrate_reconstruction,
         local_adsorption_key,
         local_adsorption_keys,
         marked_core_key,
         rigid_substrate_bliss_key,
     )
+    from graphatoms.system.subiso import CatalogMatcher
     from graphatoms.system.system import System
 
 _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "BondGraph": ("graphatoms.system.bonds", "BondGraph"),
     "Box": ("graphatoms.system.atoms", "Box"),
+    "CatalogMatcher": ("graphatoms.system.subiso", "CatalogMatcher"),
     "Cluster": ("graphatoms.system.cluster", "Cluster"),
     "Energetics": ("graphatoms.system.atoms", "Energetics"),
     "Gas": ("graphatoms.system.gas", "Gas"),
@@ -41,12 +46,20 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     ),
     "Matter": ("graphatoms.system.atoms", "Matter"),
     "Structure": ("graphatoms.system.atoms", "Structure"),
+    "SubstrateReconstructionReport": (
+        "graphatoms.system.local_key",
+        "SubstrateReconstructionReport",
+    ),
     "SubstrateReference": (
         "graphatoms.system.local_key",
         "SubstrateReference",
     ),
     "SysGraph": ("graphatoms.system.graph", "SysGraph"),
     "System": ("graphatoms.system.system", "System"),
+    "detect_substrate_reconstruction": (
+        "graphatoms.system.local_key",
+        "detect_substrate_reconstruction",
+    ),
     "local_adsorption_key": (
         "graphatoms.system.local_key",
         "local_adsorption_key",
@@ -56,6 +69,7 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
         "local_adsorption_keys",
     ),
     "marked_core_key": ("graphatoms.system.local_key", "marked_core_key"),
+    "match_local_itlee": ("graphatoms.system.itlee_match", "match_local_itlee"),
     "rigid_substrate_bliss_key": (
         "graphatoms.system.local_key",
         "rigid_substrate_bliss_key",
@@ -65,18 +79,22 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
 __all__ = [
     "BondGraph",
     "Box",
+    "CatalogMatcher",
     "Cluster",
     "Energetics",
     "Gas",
     "LocalAdsorptionMotif",
     "Matter",
     "Structure",
+    "SubstrateReconstructionReport",
     "SubstrateReference",
     "SysGraph",
     "System",
+    "detect_substrate_reconstruction",
     "local_adsorption_key",
     "local_adsorption_keys",
     "marked_core_key",
+    "match_local_itlee",
     "rigid_substrate_bliss_key",
 ]
 

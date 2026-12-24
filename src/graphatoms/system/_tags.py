@@ -10,11 +10,11 @@ from types import MappingProxyType
 from typing import TYPE_CHECKING, Annotated, Any, Self, override
 
 import numpy as np
-from ase.geometry import find_mic
 from pydantic import Field, model_validator
 from scipy import sparse as sp
 
 from graphatoms.base import NDArray, OurFrozenModel, numpy_validator
+from graphatoms.geometry.neighbors import displacements_mic
 
 if TYPE_CHECKING:
     from graphatoms.system.graph import SysGraph
@@ -177,10 +177,10 @@ def _unwrap_component(
             if visited[v]:
                 continue
             visited[v] = True
-            delta, _ = find_mic(
+            delta = displacements_mic(
                 raw[v] - raw[u],
                 cell,
-                pbc=pbc,  # type: ignore[arg-type]
+                pbc,
             )
             out[v] = out[u] + delta
             members.append(v)
@@ -201,7 +201,7 @@ def _unwrap_periodic_cluster_positions(obj: SysGraph) -> np.ndarray:
     if not obj.is_periodic or obj.natoms == 0:
         return raw
     n = obj.natoms
-    cell = obj.ase_cell
+    cell = obj.ase_cell.array
     pbc = obj.ase_pbc
     out = raw.copy()
     visited = np.zeros(n, dtype=bool)
@@ -221,10 +221,10 @@ def _unwrap_periodic_cluster_positions(obj: SysGraph) -> np.ndarray:
             if visited[ci]:
                 core_unwrapped[k] = out[ci]
             else:
-                delta, _ = find_mic(
+                delta = displacements_mic(
                     raw[ci] - anchor,
                     cell,
-                    pbc=pbc,  # type: ignore[arg-type]
+                    pbc,
                 )
                 core_unwrapped[k] = anchor + delta
         ref_pt = core_unwrapped.mean(axis=0)
@@ -234,10 +234,10 @@ def _unwrap_periodic_cluster_positions(obj: SysGraph) -> np.ndarray:
                 continue
             members = _unwrap_component(root, raw, out, visited, adj, cell, pbc)
             centroid = out[members].mean(axis=0)
-            diff, _ = find_mic(
+            diff = displacements_mic(
                 centroid - ref_pt,
                 cell,
-                pbc=pbc,  # type: ignore[arg-type]
+                pbc,
             )
             shift = ref_pt + diff - centroid
             if np.any(shift != 0.0):
@@ -269,10 +269,10 @@ def _unwrap_periodic_cluster_positions(obj: SysGraph) -> np.ndarray:
         if c_i == anchor_idx:
             continue
         centroid = out[members].mean(axis=0)
-        diff, _ = find_mic(
+        diff = displacements_mic(
             centroid - ref_pt,
             cell,
-            pbc=pbc,  # type: ignore[arg-type]
+            pbc,
         )
         shift = ref_pt + diff - centroid
         if np.any(shift != 0.0):

@@ -59,6 +59,7 @@ class System(SysGraph):
         active: np.ndarray | None = None,
         reduce_method: Literal["wl", "bliss"] = "bliss",
         return_orbits: Literal[False] = False,
+        respect_tags: bool = False,
     ) -> np.ndarray: ...
 
     @overload
@@ -70,6 +71,7 @@ class System(SysGraph):
         active: np.ndarray | None = None,
         reduce_method: Literal["wl", "bliss"] = "bliss",
         return_orbits: Literal[True],
+        respect_tags: bool = False,
     ) -> tuple[np.ndarray, np.ndarray, list[list[tuple[int, ...]]]]: ...
 
     def get_site_core(
@@ -80,6 +82,7 @@ class System(SysGraph):
         active: np.ndarray | None = None,
         reduce_method: Literal["wl", "bliss"] = "bliss",
         return_orbits: bool = False,
+        respect_tags: bool = False,
     ) -> (
         np.ndarray | tuple[np.ndarray, np.ndarray, list[list[tuple[int, ...]]]]
     ):
@@ -95,6 +98,9 @@ class System(SysGraph):
             reduce_method: ``"bliss"`` (default) or ``"wl"``.
             return_orbits: If True, return
                 ``(unique_masks, orbit_counts, orbit_groups)``.
+            respect_tags: If True, include per-atom tags (``is_adsorbate``,
+                ``is_outer``, ``is_core``, ``is_fix``) in BLISS automorphism
+                colouring so tagged atoms are never mapped onto untagged ones.
         """
         mask_arg = self._effective_site_mask(
             active=active,
@@ -107,12 +113,14 @@ class System(SysGraph):
                 active=mask_arg,
                 max_ncore=max_ncore,
                 reduce_method=reduce_method,
+                respect_tags=respect_tags,
             )
         reps, counts, groups = _analysis_site_with_orbits(
             self,
             active=mask_arg,
             max_ncore=max_ncore,
             reduce_method=reduce_method,
+            respect_tags=respect_tags,
         )
         result = _sites_to_bool_matrix(reps, len(self))
         return result, counts, groups
@@ -126,6 +134,7 @@ class System(SysGraph):
         active: np.ndarray | None = None,
         reduce_method: Literal["wl", "bliss"] = "bliss",
         return_orbits: Literal[False] = False,
+        respect_tags: bool = False,
     ) -> np.ndarray: ...
 
     @overload
@@ -137,6 +146,7 @@ class System(SysGraph):
         active: np.ndarray | None = None,
         reduce_method: Literal["wl", "bliss"] = "bliss",
         return_orbits: Literal[True],
+        respect_tags: bool = False,
     ) -> tuple[np.ndarray, np.ndarray, list[list[tuple[int, ...]]]]: ...
 
     def get_site_core_idx(
@@ -147,6 +157,7 @@ class System(SysGraph):
         active: np.ndarray | None = None,
         reduce_method: Literal["wl", "bliss"] = "bliss",
         return_orbits: bool = False,
+        respect_tags: bool = False,
     ) -> (
         np.ndarray | tuple[np.ndarray, np.ndarray, list[list[tuple[int, ...]]]]
     ):
@@ -161,6 +172,7 @@ class System(SysGraph):
             active=mask_arg,
             max_ncore=max_ncore,
             reduce_method=reduce_method,
+            respect_tags=respect_tags,
         )
         width = max(1, int(max_ncore))
         if not sites:
@@ -184,6 +196,7 @@ class System(SysGraph):
         exclude_adsorbate_atoms: bool = False,
         reduce_method: Literal["wl", "bliss"] = "bliss",
         return_orbits: Literal[False] = False,
+        respect_tags: bool = False,
     ) -> dict[int, np.ndarray]: ...
 
     @overload
@@ -196,6 +209,7 @@ class System(SysGraph):
         exclude_adsorbate_atoms: bool = False,
         reduce_method: Literal["wl", "bliss"] = "bliss",
         return_orbits: Literal[True],
+        respect_tags: bool = False,
     ) -> tuple[
         dict[int, np.ndarray],
         dict[int, np.ndarray],
@@ -211,6 +225,7 @@ class System(SysGraph):
         exclude_adsorbate_atoms: bool = False,
         reduce_method: Literal["wl", "bliss"] = "bliss",
         return_orbits: bool = False,
+        respect_tags: bool = False,
     ) -> (
         dict[int, np.ndarray]
         | tuple[
@@ -231,6 +246,7 @@ class System(SysGraph):
             max_ncore=max_ncore,
             reduce_method=reduce_method,
             require_outer=surface_only,
+            respect_tags=respect_tags,
         )
         grouped_sites: dict[int, list[tuple[int, ...]]] = {
             k: [] for k in range(1, int(max_ncore) + 1)

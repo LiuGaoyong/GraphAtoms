@@ -10,7 +10,7 @@ Issues = "https://github.com/LiuGaoyong/GraphAtoms/issues/"
 Changelog = "https://github.com/LiuGaoyong/GraphAtoms/blob/main/CHANGELOG.md"
 [project]
 name = "graphatoms"
-version = "4.2.0"
+version = "4.2.1"
 readme = "README.md"
 description = "The Chemical Core Class for Graph Theory Analysis."
 authors = [{ name = "LiuGaoyong", email = "liugaoyong_88@163.com" }]

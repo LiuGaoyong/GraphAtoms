@@ -87,12 +87,14 @@ class AseSqliteDB(DatabaseABC):
         use_positions_uuid: bool = False,
         key_method: Literal["bliss", "bliss_sparse"] = "bliss",
         read_only: bool = False,
+        single_writer: bool = False,
     ) -> None:
         """Open or create the database."""
         super().__init__(
             append=append,
             use_positions_uuid=use_positions_uuid,
             key_method=key_method,
+            single_writer=single_writer,
         )
         path = Path(path)
         if not path.name.endswith(".db"):
@@ -114,6 +116,9 @@ class AseSqliteDB(DatabaseABC):
         with self.__session() as db, db.managed_connection() as con:
             if not self.__read_only and db.connection is not None:
                 db.connection.execute("PRAGMA journal_mode=WAL")
+                db.connection.execute("PRAGMA synchronous=NORMAL")
+                db.connection.execute("PRAGMA cache_size=-65536")
+                db.connection.execute("PRAGMA temp_store=MEMORY")
             cur = con.execute("SELECT unique_id FROM systems")
             self.__keys: set[str] = {str(r[0]) for r in cur.fetchall()}
 
@@ -146,6 +151,10 @@ class AseSqliteDB(DatabaseABC):
             try:
                 if db.connection is not None:
                     db.connection.execute("PRAGMA busy_timeout=30000")
+                    if not self.__read_only:
+                        db.connection.execute("PRAGMA synchronous=NORMAL")
+                        db.connection.execute("PRAGMA cache_size=-65536")
+                        db.connection.execute("PRAGMA temp_store=MEMORY")
             except BaseException:
                 with contextlib.suppress(Exception):
                     db.__exit__(None, None, None)
@@ -239,7 +248,130 @@ class AseSqliteDB(DatabaseABC):
         with self.__lock:
             if key in self.__keys:
                 return True
+            if self.single_writer:
+                return False
         return self._probe_key_on_disk(key)
+
+    @override
+    def _contains_many(self, keys: Iterable[str]) -> set[str]:
+        key_list = list(dict.fromkeys(keys))
+        if not key_list:
+            return set()
+        with self.__lock:
+            found = {k for k in key_list if k in self.__keys}
+            if self.single_writer or len(found) == len(key_list):
+                return found
+        missing = [k for k in key_list if k not in found]
+        disk_found: set[str] = set()
+        chunk_size = 900
+        with self.__session() as db:
+            assert db.connection is not None  # noqa: S101
+            for start in range(0, len(missing), chunk_size):
+                chunk = missing[start : start + chunk_size]
+                placeholders = ",".join("?" * len(chunk))
+                cur = db.connection.execute(
+                    f"SELECT unique_id FROM systems "
+                    f"WHERE unique_id IN ({placeholders})",
+                    chunk,
+                )
+                for r in cur.fetchall():
+                    disk_found.add(str(r[0]))
+        if disk_found:
+            with self.__lock:
+                self.__keys.update(disk_found)
+        return found | disk_found
+
+    @override
+    def _delete_many(self, keys: list[str]) -> int:
+        if self.__read_only:
+            raise PermissionError("Cannot delete from a read-only AseSqliteDB.")
+        if not keys:
+            return 0
+        deleted = 0
+        chunk_size = 900
+        with self.__lock, self.__session() as db:
+            assert db.connection is not None  # noqa: S101
+            table_names = db._get_external_table_names() + all_tables[::-1]
+            try:
+                for start in range(0, len(keys), chunk_size):
+                    chunk = keys[start : start + chunk_size]
+                    placeholders = ",".join("?" * len(chunk))
+                    cur = db.connection.execute(
+                        f"SELECT id, unique_id FROM systems "
+                        f"WHERE unique_id IN ({placeholders})",
+                        chunk,
+                    )
+                    rows = cur.fetchall()
+                    if not rows:
+                        continue
+                    ids = [int(r[0]) for r in rows]
+                    uids = [str(r[1]) for r in rows]
+                    db.change_count = 0
+                    db._delete(db.connection.cursor(), ids, tables=table_names)
+                    deleted += len(uids)
+                    self.__keys.difference_update(uids)
+                db.connection.commit()
+            except BaseException:
+                with contextlib.suppress(Exception):
+                    db.connection.rollback()
+                raise
+        return deleted
+
+    @override
+    def compact(self) -> None:
+        if self.__read_only:
+            raise PermissionError("Cannot compact a read-only AseSqliteDB.")
+        with self.__lock, self.__session() as db:
+            assert db.connection is not None  # noqa: S101
+            db.connection.commit()
+            db.connection.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+            db.connection.execute("VACUUM")
+
+    @override
+    def query(
+        self,
+        *,
+        formula: str | None = None,
+        natoms: int | None = None,
+        energy_min: float | None = None,
+        energy_max: float | None = None,
+        cls: type[T_Graph] = SysGraph,  # type: ignore[assignment]
+        batch_size: int = 256,
+    ) -> list[tuple[str, T_Graph]]:
+        clauses: list[str] = []
+        params: list[Any] = []
+        if natoms is not None:
+            clauses.append("natoms = ?")
+            params.append(int(natoms))
+        if energy_min is not None:
+            clauses.append("energy IS NOT NULL AND energy >= ?")
+            params.append(float(energy_min))
+        if energy_max is not None:
+            clauses.append("energy IS NOT NULL AND energy <= ?")
+            params.append(float(energy_max))
+        if formula is not None:
+            clauses.append("unique_id LIKE ?")
+            params.append(f"{formula}-%")
+        where = f" WHERE {' AND '.join(clauses)}" if clauses else ""
+        with self.__session() as db:
+            assert db.connection is not None  # noqa: S101
+            cur = db.connection.execute(
+                f"SELECT unique_id FROM systems{where} ORDER BY unique_id",
+                params,
+            )
+            matched_keys = [str(r[0]) for r in cur.fetchall()]
+            if not matched_keys:
+                return []
+            out: list[tuple[str, T_Graph]] = []
+            for start in range(0, len(matched_keys), max(1, int(batch_size))):
+                chunk = matched_keys[start : start + max(1, int(batch_size))]
+                loaded = self.get_many_graphs(chunk, cls=cls)
+                for k in chunk:
+                    g = loaded[k]
+                    if formula is not None and g.formula != formula:
+                        continue
+                    out.append((k, g))
+            return out
 
     @override
     def __iter__(self) -> Iterator[str]:
@@ -275,14 +407,31 @@ class AseSqliteDB(DatabaseABC):
         key_list = list(keys)
         if not key_list:
             return {}
+        unique_keys = list(dict.fromkeys(key_list))
+        existing = self._contains_many(unique_keys)
+        for key in unique_keys:
+            if key not in existing:
+                raise KeyError(key)
+        out: dict[str, T_Graph] = {}
+        chunk_size = 900
         with self.__session() as db:
-            out: dict[str, T_Graph] = {}
-            for key in key_list:
-                if not self._contains(key):
-                    raise KeyError(key)
-                atoms = self.__row2atoms(db.get(unique_id=key))
-                out[key] = cls.from_ase(atoms, parse_bonds=None)
-            return out
+            assert db.connection is not None  # noqa: S101
+            for start in range(0, len(unique_keys), chunk_size):
+                chunk = unique_keys[start : start + chunk_size]
+                placeholders = ",".join("?" * len(chunk))
+                cur = db.connection.execute(
+                    f"SELECT id, unique_id FROM systems "
+                    f"WHERE unique_id IN ({placeholders})",
+                    chunk,
+                )
+                id_map = {str(r[1]): int(r[0]) for r in cur.fetchall()}
+                for key in chunk:
+                    row_id = id_map.get(key)
+                    if row_id is None:
+                        raise KeyError(key)
+                    atoms = self.__row2atoms(db._get_row(row_id))
+                    out[key] = cls.from_ase(atoms, parse_bonds=None)
+        return out
 
     @property
     @override

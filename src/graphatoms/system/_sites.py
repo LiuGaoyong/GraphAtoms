@@ -50,7 +50,68 @@ def _validate_site_args(
     return active_in
 
 
-def _is_valid_geometric_cycle(
+def _filter_buried_cavity_cycles(
+    cycles: list[tuple[int, ...]],
+    centroids: np.ndarray,
+    normals: np.ndarray,
+    all_positions: np.ndarray,
+    cell: np.ndarray | None,
+    pbc: np.ndarray | None,
+    *,
+    probe_reach: float = 4.5,
+    chunk_size: int = 2048,
+) -> list[tuple[int, ...]]:
+    """Drop cycles enclosed on both sides within ``probe_reach``."""
+    m = len(cycles)
+    if m == 0 or len(all_positions) < 12:
+        return cycles
+    from graphatoms.geometry.neighbors import MICKDTree
+
+    is_per = cell is not None and pbc is not None and bool(np.any(pbc))
+    tree = MICKDTree(
+        all_positions,
+        cell=cell if is_per else None,
+        pbc=pbc if is_per else False,
+        cutoff=float(probe_reach),
+    )
+    max_k = max(len(c) for c in cycles)
+    kept: list[tuple[int, ...]] = []
+    for start in range(0, m, chunk_size):
+        stop = min(start + chunk_size, m)
+        c_chunk = centroids[start:stop]
+        n_chunk = normals[start:stop]
+        b = stop - start
+        cyc_arr = np.full((b, max_k), -1, dtype=np.intp)
+        for loc, cyc in enumerate(cycles[start:stop]):
+            cyc_arr[loc, : len(cyc)] = cyc
+
+        q_idx, j_orig, dists, disp = tree.query_all_images(
+            c_chunk, cutoff=float(probe_reach)
+        )
+        has_pos = np.zeros(b, dtype=bool)
+        has_neg = np.zeros(b, dtype=bool)
+        if q_idx.size:
+            in_cyc = np.any(cyc_arr[q_idx] == j_orig[:, None], axis=1)
+            valid = (~in_cyc) & (dists > 0.5) & (dists <= float(probe_reach))
+            if np.any(valid):
+                qv = q_idx[valid]
+                dv = dists[valid]
+                vv = disp[valid] / dv[:, None]
+                proj = np.einsum("ij,ij->i", vv, n_chunk[qv])
+                pos_hits = proj >= 0.70710678
+                neg_hits = proj <= -0.70710678
+                if np.any(pos_hits):
+                    has_pos[qv[pos_hits]] = True
+                if np.any(neg_hits):
+                    has_neg[qv[neg_hits]] = True
+        buried = has_pos & has_neg
+        for loc, cyc in enumerate(cycles[start:stop]):
+            if not buried[loc]:
+                kept.append(cyc)
+    return kept
+
+
+def _valid_cycle_geometry(
     cyc: tuple[int, ...],
     adj_sets: list[set[int]],
     positions: np.ndarray,
@@ -58,17 +119,17 @@ def _is_valid_geometric_cycle(
     pbc: np.ndarray | None,
     slab_proj: np.ndarray | None,
     slab_span: float,
-) -> bool:
-    """Reject winding periodic, collinear, and slab-spanning vertical cycles."""
+) -> tuple[np.ndarray, np.ndarray] | None:
+    """Validate a cycle and return ``(centroid, normal)`` or ``None``."""
     k = len(cyc)
     if k < 3:
-        return True
+        return None
     # Filter vertical cycles spanning opposite faces of a thin 2-layer slab
     # (where all atoms are outer).
     if slab_proj is not None and slab_span > 1.0:
         z_vals = slab_proj[list(cyc)]
         if float(z_vals.max() - z_vals.min()) >= 0.75 * slab_span:
-            return False
+            return None
 
     # Reconstruct cyclic vertex order (every chordless cycle is 2-regular).
     cyc_set = set(cyc)
@@ -82,11 +143,11 @@ def _is_valid_geometric_cycle(
                 nxt = nb
                 break
         if nxt < 0:
-            return False
+            return None
         order.append(nxt)
         prev, cur = cur, nxt
     if order[0] not in adj_sets[order[-1]]:
-        return False
+        return None
 
     pts = np.empty((k, 3), dtype=float)
     pts[0] = positions[order[0]]
@@ -104,8 +165,6 @@ def _is_valid_geometric_cycle(
         # near half-cell only when all edges remain short and non-collinear.
         closure = mic_edges.sum(axis=0)
         if float(np.linalg.norm(closure)) > 0.25:
-            # Verify whether flipping one half-cell edge closes the cycle
-            # (e.g. a real 2x2 fcc111 hollow triangle vs a collinear 3x3 ring).
             closed = False
             for r in range(k):
                 alt = mic_edges.copy()
@@ -115,17 +174,57 @@ def _is_valid_geometric_cycle(
                     closed = True
                     break
             if not closed:
-                return False
+                return None
         for idx in range(k - 1):
             pts[idx + 1] = pts[idx] + mic_edges[idx]
     else:
         for idx in range(1, k):
             pts[idx] = positions[order[idx]]
 
-    # Reject collinear / zero-area degenerate cycles.
-    centered = pts - pts.mean(axis=0)
-    s = np.linalg.svd(centered, compute_uv=False)
-    return bool(s.size >= 2 and float(s[1]) >= 0.25)
+    # Reject collinear / zero-area degenerate cycles and extract normal.
+    centroid = pts.mean(axis=0)
+    centered = pts - centroid
+    _, s, vt = np.linalg.svd(centered, full_matrices=True)
+    if not (s.size >= 2 and float(s[1]) >= 0.25):
+        return None
+    normal = vt[2]
+    n_norm = float(np.linalg.norm(normal))
+    if n_norm < 1e-8:
+        return None
+    return centroid, normal / n_norm
+
+
+def _is_valid_geometric_cycle(
+    cyc: tuple[int, ...],
+    adj_sets: list[set[int]],
+    positions: np.ndarray,
+    cell: np.ndarray | None,
+    pbc: np.ndarray | None,
+    slab_proj: np.ndarray | None,
+    slab_span: float,
+    *,
+    mask_buried_cavity: bool = False,
+) -> bool:
+    """Reject winding, collinear, buried-cavity, and slab-spanning cycles."""
+    if len(cyc) < 3:
+        return True
+    geom = _valid_cycle_geometry(
+        cyc, adj_sets, positions, cell, pbc, slab_proj, slab_span
+    )
+    if geom is None:
+        return False
+    if not mask_buried_cavity:
+        return True
+    centroid, normal = geom
+    kept = _filter_buried_cavity_cycles(
+        [cyc],
+        centroid.reshape(1, 3),
+        normal.reshape(1, 3),
+        positions,
+        cell,
+        pbc,
+    )
+    return bool(kept)
 
 
 def _collect_site_tuples(
@@ -195,17 +294,43 @@ def _collect_site_tuples(
                 proj_arr = pos @ u_perp
                 slab_proj = proj_arr
                 slab_span = float(proj_arr.max() - proj_arr.min())
+            valid_cycles: list[tuple[int, ...]] = []
+            centroids_list: list[np.ndarray] = []
+            normals_list: list[np.ndarray] = []
             for cyc in raw_cycles:
-                if _is_valid_geometric_cycle(
-                    cyc, adj_sets, pos, cell, pbc, slab_proj, slab_span
-                ):
-                    sites.append(cyc)
+                geom = _valid_cycle_geometry(
+                    cyc,
+                    adj_sets,
+                    pos,
+                    cell,
+                    pbc,
+                    slab_proj,
+                    slab_span,
+                )
+                if geom is not None:
+                    valid_cycles.append(cyc)
+                    centroids_list.append(geom[0])
+                    normals_list.append(geom[1])
+            if valid_cycles:
+                if require_outer and n >= 12:
+                    valid_cycles = _filter_buried_cavity_cycles(
+                        valid_cycles,
+                        np.vstack(centroids_list),
+                        np.vstack(normals_list),
+                        pos,
+                        cell,
+                        pbc,
+                    )
+                sites.extend(valid_cycles)
     return sites
 
 
 def _orbit_groups_bliss(
     sys: System,
     unique_sites: list[tuple[int, ...]],
+    *,
+    respect_tags: bool = False,
+    active: np.ndarray | None = None,
 ) -> list[list[int]]:
     """Group candidate tuples into orbits of the coloured automorphism group."""
     n = len(unique_sites)
@@ -214,6 +339,18 @@ def _orbit_groups_bliss(
     g = sys.get_igraph()
     cn = sys.CN_MATRIX
     base_colors = _CN_STRIDE * cn + np.asarray(sys.numbers, dtype=np.int64)
+    if respect_tags:
+        tag_bits = np.zeros(len(sys), dtype=np.int64)
+        for bit, field in enumerate(
+            ("is_adsorbate", "is_outer", "is_core", "is_fix")
+        ):
+            arr = getattr(sys, field, None)
+            if arr is not None:
+                tag_bits |= np.asarray(arr, dtype=np.int64) << bit
+        base_colors = (tag_bits << 32) | base_colors
+    if active is not None:
+        active_bits = np.asarray(active, dtype=np.int64)
+        base_colors = (active_bits << 40) | base_colors
     _, dense_colors = np.unique(base_colors, return_inverse=True)
     gens = g.automorphism_group(color=dense_colors.astype(int).tolist())
     if not gens:
@@ -270,6 +407,7 @@ def _analysis_site_with_orbits(
     *,
     reduce_method: Literal["wl", "bliss"] = "bliss",
     require_outer: bool = True,
+    respect_tags: bool = False,
 ) -> tuple[list[tuple[int, ...]], np.ndarray, list[list[tuple[int, ...]]]]:
     """Return ``(representatives, orbit_counts, orbit_groups)``."""
     active_arr = _validate_site_args(
@@ -320,7 +458,12 @@ def _analysis_site_with_orbits(
             if site not in seen:
                 seen.add(site)
                 unique_sites.append(site)
-        orbits = _orbit_groups_bliss(sys, unique_sites)
+        orbits = _orbit_groups_bliss(
+            sys,
+            unique_sites,
+            respect_tags=respect_tags,
+            active=active_arr if active is not None else None,
+        )
         orb_entries = [
             (unique_sites[min(orb)], [unique_sites[i] for i in sorted(orb)])
             for orb in orbits
@@ -350,10 +493,15 @@ def _analysis_site_indices(
     max_ncore: int = 3,
     *,
     reduce_method: Literal["wl", "bliss"] = "bliss",
+    respect_tags: bool = False,
 ) -> list[tuple[int, ...]]:
     """Return unique site-core index tuples in deterministic sorted order."""
     reps, _, _ = _analysis_site_with_orbits(
-        sys, active=active, max_ncore=max_ncore, reduce_method=reduce_method
+        sys,
+        active=active,
+        max_ncore=max_ncore,
+        reduce_method=reduce_method,
+        respect_tags=respect_tags,
     )
     return reps
 
@@ -379,6 +527,7 @@ def analysis_site(
     max_ncore: int = 3,
     *,
     reduce_method: Literal["wl", "bliss"] = "bliss",
+    respect_tags: bool = False,
 ) -> np.ndarray:
     """A helper function for analysis of `graphatoms.system.System`."""
     chosen = _analysis_site_indices(
@@ -386,5 +535,6 @@ def analysis_site(
         active=active,
         max_ncore=max_ncore,
         reduce_method=reduce_method,
+        respect_tags=respect_tags,
     )
     return _sites_to_bool_matrix(chosen, len(sys))

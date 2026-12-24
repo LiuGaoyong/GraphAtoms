@@ -12,6 +12,7 @@ if TYPE_CHECKING:
     from .hdf5 import AseH5DB
     from .memory import DictDB
     from .migrate import migrate_keys
+    from .packed_h5 import PackedH5DB
     from .sqlite import AseSqliteDB
 
 _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
@@ -20,6 +21,7 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "DatabaseABC": ("graphatoms.system.database.abc", "DatabaseABC"),
     "DictDB": ("graphatoms.system.database.memory", "DictDB"),
     "DirDB": ("graphatoms.system.database.folder", "DirDB"),
+    "PackedH5DB": ("graphatoms.system.database.packed_h5", "PackedH5DB"),
     "migrate_keys": ("graphatoms.system.database.migrate", "migrate_keys"),
 }
 
@@ -29,11 +31,22 @@ __all__ = [
     "DatabaseABC",
     "DictDB",
     "DirDB",
+    "PackedH5DB",
     "get_db",
     "migrate_keys",
 ]
 
-FORMATS = ("dict", "folder", "dir", "directory", "hdf5", "h5", "sqlite")
+FORMATS = (
+    "dict",
+    "folder",
+    "dir",
+    "directory",
+    "hdf5",
+    "h5",
+    "packed_h5",
+    "packed_hdf5",
+    "sqlite",
+)
 
 
 def __getattr__(name: str) -> Any:
@@ -60,12 +73,16 @@ def get_db(
     shard_depth: int = 1,
     key_method: Literal["bliss", "bliss_sparse"] = "bliss",
     read_only: bool = False,
+    single_writer: bool = False,
+    compression: str | None = None,
+    compress: bool = False,
+    use_index: bool = False,
 ) -> DatabaseABC:
     """Open (or create) a database.
 
     Args:
         format: One of ``dict``, ``folder``/``dir``/``directory``,
-            ``hdf5``/``h5`` or ``sqlite``.
+            ``hdf5``/``h5``, ``packed_h5``/``packed_hdf5``, or ``sqlite``.
         path: File or folder for the on-disk formats. With ``prefix`` it is
             the parent folder instead.
         prefix: Optional file/folder name inside ``path``.
@@ -77,8 +94,16 @@ def get_db(
             backends (``0``, ``1`` default, or ``2``).
         key_method: Canonical key method (``"bliss"`` default or
             ``"bliss_sparse"``).
-        read_only: If ``True`` (supported for ``sqlite`` and ``hdf5``), open
-            an existing database strictly read-only without modifying it.
+        read_only: If ``True`` (supported for ``sqlite`` and ``packed_h5``),
+            open an existing database strictly read-only without modifying it.
+        single_writer: Trust the in-memory key cache without per-key disk
+            probes (safe when a single process owns writes).
+        compression: Optional HDF5 dataset compression (e.g. ``"lzf"`` or
+            ``"gzip"``) for ``hdf5`` / ``packed_h5``.
+        compress: If ``True``, write compressed ``.npz`` files in ``folder``
+            backends.
+        use_index: If ``True``, persist a ``.index.sqlite`` manifest in
+            ``folder`` backends to avoid ``rglob`` on cold open.
 
     Raises:
         ValueError: For an unknown ``format`` or a missing ``path``.
@@ -95,6 +120,7 @@ def get_db(
             append=append,
             use_positions_uuid=use_positions_uuid,
             key_method=key_method,
+            single_writer=single_writer,
         )
     if path is None:
         raise ValueError(f"A path is required for format {format!r}.")
@@ -110,6 +136,21 @@ def get_db(
             use_positions_uuid=use_positions_uuid,
             key_method=key_method,
             read_only=read_only,
+            single_writer=single_writer,
+        )
+    if fmt in ("packed_h5", "packed_hdf5"):
+        from .packed_h5 import PackedH5DB
+
+        if prefix is not None:
+            path = path / f"{prefix}.h5"
+        return PackedH5DB(
+            path,
+            append=append,
+            use_positions_uuid=use_positions_uuid,
+            key_method=key_method,
+            single_writer=single_writer,
+            compression="lzf" if compression is None else compression,
+            read_only=read_only,
         )
     if fmt in ("hdf5", "h5"):
         from .hdf5 import AseH5DB
@@ -121,6 +162,8 @@ def get_db(
             append=append,
             use_positions_uuid=use_positions_uuid,
             key_method=key_method,
+            single_writer=single_writer,
+            compression=compression,
         )
     from .folder import DirDB
 
@@ -132,4 +175,7 @@ def get_db(
         use_positions_uuid=use_positions_uuid,
         shard_depth=shard_depth,
         key_method=key_method,
+        single_writer=single_writer,
+        compress=compress,
+        use_index=use_index,
     )

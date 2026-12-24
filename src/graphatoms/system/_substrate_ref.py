@@ -186,6 +186,61 @@ class SubstrateReference:
             object.__setattr__(self, "wl_ids", None)
         object.__setattr__(self, "_cache", {})
 
+    def to_array_bundle(self) -> dict[str, Any]:
+        """Serialize into a pure-array / POD dictionary for shared memory."""
+        return {
+            "numbers": self.numbers,
+            "positions": self.positions,
+            "cell": self.cell,
+            "pbc": self.pbc,
+            "cn0": self.cn0,
+            "wl_rank": self.wl_rank,
+            "wl_ids": self.wl_ids,
+            "pairs0": self.pairs0,
+            "dist0": self.dist0,
+            "bond_rule_signature": self.bond_rule_signature,
+        }
+
+    @classmethod
+    def from_array_bundle(cls, bundle: Mapping[str, Any]) -> Self:
+        """Reconstruct a :class:`SubstrateReference` from an array bundle."""
+        required = ("numbers", "positions", "pbc", "cn0", "wl_rank")
+        missing = [k for k in required if k not in bundle]
+        if missing:
+            raise KeyError(
+                f"SubstrateReference array bundle missing keys: {missing}."
+            )
+        cell_raw = bundle.get("cell")
+        wl_ids_raw = bundle.get("wl_ids")
+        pairs0_raw = bundle.get("pairs0")
+        dist0_raw = bundle.get("dist0")
+        return cls(
+            numbers=np.asarray(bundle["numbers"], dtype=np.int64),
+            positions=np.asarray(bundle["positions"], dtype=float),
+            cell=(
+                None if cell_raw is None else np.asarray(cell_raw, dtype=float)
+            ),
+            pbc=np.asarray(bundle["pbc"], dtype=bool).reshape(3),
+            cn0=np.asarray(bundle["cn0"], dtype=np.int64),
+            wl_rank=np.asarray(bundle["wl_rank"], dtype=np.int64),
+            wl_ids=(
+                None
+                if wl_ids_raw is None
+                else np.asarray(wl_ids_raw, dtype=np.int64)
+            ),
+            pairs0=(
+                None
+                if pairs0_raw is None
+                else np.asarray(pairs0_raw, dtype=np.int32).reshape(-1, 2)
+            ),
+            dist0=(
+                None
+                if dist0_raw is None
+                else np.asarray(dist0_raw, dtype=np.float32).ravel()
+            ),
+            bond_rule_signature=bundle.get("bond_rule_signature"),
+        )
+
     def matches_bond_rule(
         self,
         parse_bonds: Mapping[str, Any] | None = None,
@@ -452,8 +507,40 @@ class SubstrateReference:
                 return np.arange(n_sub, dtype=np.int64), float("inf"), False
 
         # Fallback: arbitrary numbering, rotations (non-periodic), or shifts.
-        from ase.geometry import get_distances
         from scipy.optimize import linear_sum_assignment
+
+        full: np.ndarray | None = None
+        inv_full: np.ndarray | None = None
+        is_ortho: bool | None = None
+        s_vecs: np.ndarray | None = None
+        s_reach = 0.0
+        hh_min = 0.0
+        if periodic:
+            full, inv_full, is_ortho, s_vecs, s_reach, hh_min = (
+                self._get_cell_info()
+            )
+
+        def _pairwise_mic_dist(p_a: np.ndarray, p_b: np.ndarray) -> np.ndarray:
+            na, nb = len(p_a), len(p_b)
+            if na == 0 or nb == 0:
+                return np.empty((na, nb), dtype=float)
+            diff_ab = (p_b[None, :, :] - p_a[:, None, :]).reshape(-1, 3)
+            if periodic:
+                assert self.cell is not None  # noqa: S101
+                _, d_flat = _mic_vectors(
+                    diff_ab,
+                    self.cell,
+                    self.pbc,
+                    full=full,
+                    inv_full=inv_full,
+                    is_ortho=is_ortho,
+                    shift_vecs=s_vecs,
+                    shift_reach=s_reach,
+                    half_h_min=hh_min,
+                )
+            else:
+                d_flat = np.linalg.norm(diff_ab, axis=1)
+            return d_flat.reshape(na, nb)
 
         if not periodic:
             exact_map, aligned = _align_nonperiodic_positions(
@@ -465,7 +552,6 @@ class SubstrateReference:
             # Operate in the orthogonalized lattice fractional frame so
             # rotated cells (e.g. vacuum along Cartesian x or y) align
             # non-periodic and periodic components along true lattice axes.
-            full, inv_full, _, _, _, _ = self._get_cell_info()
             non_pbc = ~self.pbc
             if full is not None and inv_full is not None:
                 f_cur = pos @ inv_full
@@ -495,7 +581,22 @@ class SubstrateReference:
                 )
                 proj_cur = aligned[:, z_axis]
                 proj_ref = self.positions[:, z_axis]
-            anchor = int(np.argmax(proj_cur))
+            # Pick a low-displacement / bottom-layer anchor instead of the
+            # top-most surface atom (which often reconstructs on adsorption).
+            if np.any(non_pbc):
+                z_min = float(np.min(proj_cur))
+                bottom_pool = np.flatnonzero(proj_cur <= z_min + 0.5)
+                if bottom_pool.size == 0:
+                    bottom_pool = np.arange(n_sub, dtype=np.intp)
+                u_z, cnt_z = np.unique(nums[bottom_pool], return_counts=True)
+                rarest_z = u_z[int(np.argmin(cnt_z))]
+                rarest_pool = bottom_pool[nums[bottom_pool] == rarest_z]
+                anchor = int(rarest_pool[int(np.argmin(proj_cur[rarest_pool]))])
+            else:
+                u_z, cnt_z = np.unique(nums, return_counts=True)
+                rarest_z = u_z[int(np.argmin(cnt_z))]
+                rarest_pool = np.flatnonzero(nums == rarest_z)
+                anchor = int(rarest_pool[0])
             z_anc = float(proj_cur[anchor])
             cand_ref = np.flatnonzero(
                 (self.numbers == nums[anchor])
@@ -505,9 +606,19 @@ class SubstrateReference:
                     else np.ones(n_sub, dtype=bool)
                 )
             )
+            if len(cand_ref) == 0:
+                cand_ref = np.flatnonzero(self.numbers == nums[anchor])
             if len(cand_ref) > 0:
                 best_shift = np.zeros(3, dtype=float)
                 best_score = float("inf")
+                uniq_z = np.unique(nums)
+                z_groups = [
+                    (
+                        np.flatnonzero(nums == z_el),
+                        np.flatnonzero(self.numbers == z_el),
+                    )
+                    for z_el in uniq_z
+                ]
                 for r_idx in cand_ref:
                     trial_shift = self.positions[r_idx] - aligned[anchor]
                     if np.any(non_pbc):
@@ -517,17 +628,12 @@ class SubstrateReference:
                             trial_shift = f_sh @ full
                         else:
                             trial_shift = np.where(self.pbc, trial_shift, 0.0)
-                    _, d_trial = get_distances(
-                        aligned + trial_shift,
-                        self.positions,
-                        cell=self.cell,
-                        pbc=self.pbc,
-                    )
+                    shifted = aligned + trial_shift
                     score = 0.0
-                    for z_el in np.unique(nums):
-                        s_m = nums == z_el
-                        r_m = self.numbers == z_el
-                        d_sub = d_trial[np.ix_(s_m, r_m)]
+                    for s_idx, r_el_idx in z_groups:
+                        d_sub = _pairwise_mic_dist(
+                            shifted[s_idx], self.positions[r_el_idx]
+                        )
                         min_sq = np.min(d_sub, axis=1) ** 2
                         score += float(np.mean(min_sq))
                     if score < best_score:
@@ -539,11 +645,8 @@ class SubstrateReference:
         for z in np.unique(nums):
             sub_idx = np.flatnonzero(nums == z)
             ref_idx = np.flatnonzero(self.numbers == z)
-            _, dist_mat = get_distances(
-                aligned[sub_idx],
-                self.positions[ref_idx],
-                cell=self.cell if periodic else None,
-                pbc=self.pbc if periodic else None,
+            dist_mat = _pairwise_mic_dist(
+                aligned[sub_idx], self.positions[ref_idx]
             )
             row_ind, col_ind = linear_sum_assignment(dist_mat * dist_mat)
             mapping[sub_idx[row_ind]] = ref_idx[col_ind]

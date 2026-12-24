@@ -71,9 +71,11 @@ benchmarks/          # performance benchmarks and comparison scripts
   `object.__setattr__` outside validators; build a new instance instead.
 - Validate user input with explicit exceptions (`ValueError`, `TypeError`),
   not `assert`.
-- Every bug fix comes with a regression test. Performance changes come with
-  before/after numbers from `benchmarks/` and a check that results are
-  unchanged.
+- Every bug fix comes with a targeted test for the fixed behavior; name test
+  files and functions after the feature or invariant under test, without
+  specific version numbers or `regression`/`regressions` wording. Performance
+  changes come with before/after numbers from `benchmarks/` and a check that
+  results are unchanged.
 - Keep `README.md` and `CHANGELOG.md` in sync with public API changes.
   Whenever updating `CHANGELOG.md`, check the published releases on PyPI
   (`https://pypi.org/pypi/graphatoms/json`) so released version headings,

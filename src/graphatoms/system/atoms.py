@@ -1,7 +1,8 @@
 from abc import abstractmethod
 from collections.abc import Sequence
 from functools import cached_property
-from typing import TYPE_CHECKING, Annotated, Any, Self, override
+import math
+from typing import TYPE_CHECKING, Annotated, Any, Literal, Self, override
 
 import numpy as np
 from ase import Atoms
@@ -9,7 +10,7 @@ from ase.calculators.calculator import Calculator
 from ase.cell import Cell
 from ase.geometry import cell as cellutils
 from ase.symbols import Symbols
-from ase.units import invcm
+from ase.units import _c, _hplanck, _k, invcm, kB
 from pydantic import (
     NonNegativeFloat,
     PositiveFloat,
@@ -265,17 +266,88 @@ class Energetics(OurFrozenModel):
         # numerical Hessian noise above -fqmin in the second lowest mode.
         return ordered.size == 1 or bool(ordered[1] > thresh)
 
-    def _selected_vib_energies(self, fqmin: float) -> np.ndarray:
+    def _selected_vib_freqs_cm(
+        self,
+        fqmin: float,
+        low_freq_treatment: Literal["drop", "clamp", "grimme"] = "drop",
+    ) -> np.ndarray:
+        if low_freq_treatment not in ("drop", "clamp", "grimme"):
+            raise ValueError(
+                "low_freq_treatment must be 'drop', 'clamp', or 'grimme', "
+                f"got {low_freq_treatment!r}."
+            )
         if self.frequencies is None:
             return np.empty(0, dtype=float)
         freqs = np.asarray(self.frequencies, dtype=float).ravel()
-        return freqs[freqs >= abs(float(fqmin))] * invcm
+        fmin = abs(float(fqmin))
+        if low_freq_treatment == "drop":
+            return freqs[freqs >= fmin]
+        pos = freqs[freqs > 0.0]
+        if low_freq_treatment == "clamp":
+            return np.maximum(pos, fmin)
+        return pos
+
+    def _selected_vib_energies(
+        self,
+        fqmin: float,
+        low_freq_treatment: Literal["drop", "clamp", "grimme"] = "drop",
+    ) -> np.ndarray:
+        return (
+            self._selected_vib_freqs_cm(
+                fqmin, low_freq_treatment=low_freq_treatment
+            )
+            * invcm
+        )
+
+    @staticmethod
+    def _grimme_qrrho_entropy(
+        freqs_cm: np.ndarray,
+        temp: float,
+        fqmin: float,
+        *,
+        alpha: float = 4.0,
+        b_av: float = 1e-44,
+    ) -> float:
+        """Grimme (2012) quasi-RRHO vibrational entropy in eV/K."""
+        if freqs_cm.size == 0 or temp <= 0.0:
+            return 0.0
+        t_val = float(temp)
+        c_cm = _c * 100.0  # speed of light in cm/s
+        nu0 = abs(float(fqmin))
+        s_total = 0.0
+        for f_cm in freqs_cm.tolist():
+            if f_cm <= 0.0:
+                continue
+            ev = f_cm * invcm
+            x = ev / (kB * t_val)
+            if x > 700.0:
+                s_vib = 0.0
+            else:
+                ex = math.exp(x)
+                s_vib = kB * (x / (ex - 1.0) - math.log1p(-math.exp(-x)))
+            nu_hz = f_cm * c_cm
+            mu = _hplanck / (8.0 * math.pi * math.pi * nu_hz)
+            mu_eff = (mu * float(b_av)) / (mu + float(b_av))
+            arg = (
+                8.0 * (math.pi**3) * mu_eff * _k * t_val / (_hplanck * _hplanck)
+            )
+            s_rot = kB * (0.5 + 0.5 * math.log(max(arg, 1e-300)))
+            w = 1.0 / (1.0 + (nu0 / f_cm) ** float(alpha))
+            s_total += w * s_vib + (1.0 - w) * s_rot
+        return float(s_total)
 
     @validate_call
-    def _get_thermo(self, fqmin: PositiveFloat = 50.0) -> Any:
+    def _get_thermo(
+        self,
+        fqmin: PositiveFloat = 50.0,
+        *,
+        low_freq_treatment: Literal["drop", "clamp", "grimme"] = "drop",
+    ) -> Any:
         from ase.thermochemistry import HarmonicThermo
 
-        evib = self._selected_vib_energies(float(fqmin))
+        evib = self._selected_vib_energies(
+            float(fqmin), low_freq_treatment=low_freq_treatment
+        )
         return HarmonicThermo(
             vib_energies=evib,  # type: ignore
             potentialenergy=self.E,
@@ -288,20 +360,28 @@ class Energetics(OurFrozenModel):
         *,
         fqmin: PositiveFloat = 50.0,
         temp: NonNegativeFloat = 300,
+        low_freq_treatment: Literal["drop", "clamp", "grimme"] = "drop",
     ) -> float:
         """Calculate the change in internal energy due to vibrations (0 -> T).
 
         Args:
             fqmin: Frequency threshold in cm^-1. Defaults to 50.0.
             temp: Temperature in Kelvin. Defaults to 300.
+            low_freq_treatment: Treatment of low-frequency real modes:
+                ``"drop"`` (default, discard ``< fqmin``), ``"clamp"``
+                (Truhlar floor at ``fqmin``), or ``"grimme"`` (Grimme qRRHO).
 
         Returns:
             Vibrational internal energy contribution ``U_vib(T) - ZPE`` in eV.
         """
-        evib = self._selected_vib_energies(float(fqmin))
+        evib = self._selected_vib_energies(
+            float(fqmin), low_freq_treatment=low_freq_treatment
+        )
         if evib.size == 0 or float(temp) == 0.0:
             return 0.0
-        thermo: BaseThermoChem = self._get_thermo(fqmin=fqmin)  # type: ignore
+        thermo: BaseThermoChem = self._get_thermo(
+            fqmin=fqmin, low_freq_treatment=low_freq_treatment
+        )  # type: ignore
         return float(
             thermo.get_vib_energy_contribution(temperature=float(temp))
         )
@@ -312,20 +392,45 @@ class Energetics(OurFrozenModel):
         *,
         fqmin: PositiveFloat = 50.0,
         temp: NonNegativeFloat = 300,
+        low_freq_treatment: Literal["drop", "clamp", "grimme"] = "drop",
+        grimme_alpha: PositiveFloat = 4.0,
+        grimme_b_av: PositiveFloat = 1e-44,
     ) -> float:
         """Calculate the vibrational entropy contribution.
 
         Args:
             fqmin: Frequency threshold in cm^-1. Defaults to 50.0.
             temp: Temperature in Kelvin. Defaults to 300.
+            low_freq_treatment: ``"drop"`` (default), ``"clamp"`` (Truhlar),
+                or ``"grimme"`` (Grimme quasi-RRHO).
+            grimme_alpha: Damping exponent for ``low_freq_treatment="grimme"``.
+            grimme_b_av: Average molecular moment of inertia (kg m^2) for
+                ``low_freq_treatment="grimme"``.
 
         Returns:
             Vibrational entropy in eV/K.
         """
-        evib = self._selected_vib_energies(float(fqmin))
-        if evib.size == 0 or float(temp) == 0.0:
+        if float(temp) == 0.0:
             return 0.0
-        thermo: BaseThermoChem = self._get_thermo(fqmin=fqmin)  # type: ignore
+        if low_freq_treatment == "grimme":
+            freqs = self._selected_vib_freqs_cm(
+                float(fqmin), low_freq_treatment="grimme"
+            )
+            return self._grimme_qrrho_entropy(
+                freqs,
+                float(temp),
+                float(fqmin),
+                alpha=float(grimme_alpha),
+                b_av=float(grimme_b_av),
+            )
+        evib = self._selected_vib_energies(
+            float(fqmin), low_freq_treatment=low_freq_treatment
+        )
+        if evib.size == 0:
+            return 0.0
+        thermo: BaseThermoChem = self._get_thermo(
+            fqmin=fqmin, low_freq_treatment=low_freq_treatment
+        )  # type: ignore
         return float(
             thermo.get_vib_entropy_contribution(
                 temperature=float(temp),
@@ -339,22 +444,29 @@ class Energetics(OurFrozenModel):
         *,
         fqmin: PositiveFloat = 50.0,
         temp: NonNegativeFloat = 300,
+        low_freq_treatment: Literal["drop", "clamp", "grimme"] = "drop",
     ) -> float:
         """Calculate the internal energy / enthalpy in the harmonic limit.
 
         Args:
             fqmin: Frequency threshold in cm^-1. Defaults to 50.0.
             temp: Temperature in Kelvin. Defaults to 300.
+            low_freq_treatment: ``"drop"`` (default), ``"clamp"``, or
+                ``"grimme"``.
 
         Returns:
             Harmonic enthalpy in eV.
         """
-        evib = self._selected_vib_energies(float(fqmin))
+        evib = self._selected_vib_energies(
+            float(fqmin), low_freq_treatment=low_freq_treatment
+        )
         if evib.size == 0:
             return float(self.E)
         if float(temp) == 0.0:
             return float(self.E + 0.5 * float(np.sum(evib)))
-        thermo: HarmonicThermo = self._get_thermo(fqmin=fqmin)  # type: ignore
+        thermo: HarmonicThermo = self._get_thermo(
+            fqmin=fqmin, low_freq_treatment=low_freq_treatment
+        )  # type: ignore
         return float(
             thermo.get_internal_energy(temperature=float(temp), verbose=False)
         )
@@ -365,20 +477,41 @@ class Energetics(OurFrozenModel):
         *,
         fqmin: PositiveFloat = 50.0,
         temp: NonNegativeFloat = 300,
+        low_freq_treatment: Literal["drop", "clamp", "grimme"] = "drop",
+        grimme_alpha: PositiveFloat = 4.0,
+        grimme_b_av: PositiveFloat = 1e-44,
     ) -> float:
-        """Calculate the entropy in the harmonic approximation.
+        """Calculate the entropy in the harmonic or Grimme qRRHO approximation.
 
         Args:
             fqmin: Frequency threshold in cm^-1. Defaults to 50.0.
             temp: Temperature in Kelvin. Defaults to 300.
+            low_freq_treatment: ``"drop"`` (default), ``"clamp"``, or
+                ``"grimme"``.
+            grimme_alpha: Damping exponent for ``"grimme"``.
+            grimme_b_av: Average moment of inertia (kg m^2) for ``"grimme"``.
 
         Returns:
-            Harmonic entropy in eV/K.
+            Entropy in eV/K.
         """
-        evib = self._selected_vib_energies(float(fqmin))
-        if evib.size == 0 or float(temp) == 0.0:
+        if float(temp) == 0.0:
             return 0.0
-        thermo: HarmonicThermo = self._get_thermo(fqmin=fqmin)  # type: ignore
+        if low_freq_treatment == "grimme":
+            return self.get_vibrational_entropy_contribution(
+                fqmin=fqmin,
+                temp=temp,
+                low_freq_treatment="grimme",
+                grimme_alpha=grimme_alpha,
+                grimme_b_av=grimme_b_av,
+            )
+        evib = self._selected_vib_energies(
+            float(fqmin), low_freq_treatment=low_freq_treatment
+        )
+        if evib.size == 0:
+            return 0.0
+        thermo: HarmonicThermo = self._get_thermo(
+            fqmin=fqmin, low_freq_treatment=low_freq_treatment
+        )  # type: ignore
         return float(
             thermo.get_entropy(
                 temperature=float(temp),
@@ -392,25 +525,116 @@ class Energetics(OurFrozenModel):
         *,
         fqmin: PositiveFloat = 50.0,
         temp: NonNegativeFloat = 300,
+        low_freq_treatment: Literal["drop", "clamp", "grimme"] = "drop",
+        grimme_alpha: PositiveFloat = 4.0,
+        grimme_b_av: PositiveFloat = 1e-44,
     ) -> float:
         """Calculate the Helmholtz (harmonic) or Gibbs (ideal-gas) free energy.
 
         Args:
             fqmin: Frequency threshold in cm^-1. Defaults to 50.0.
             temp: Temperature in Kelvin. Defaults to 300.
+            low_freq_treatment: ``"drop"`` (default), ``"clamp"``, or
+                ``"grimme"``.
+            grimme_alpha: Damping exponent for ``"grimme"``.
+            grimme_b_av: Average moment of inertia (kg m^2) for ``"grimme"``.
 
         Returns:
             Free energy in eV.
         """
-        evib = self._selected_vib_energies(float(fqmin))
+        evib = self._selected_vib_energies(
+            float(fqmin), low_freq_treatment=low_freq_treatment
+        )
         if evib.size == 0:
             return float(self.E)
         if float(temp) == 0.0:
             return float(self.E + 0.5 * float(np.sum(evib)))
-        thermo: HarmonicThermo = self._get_thermo(fqmin=fqmin)  # type: ignore
+        if low_freq_treatment == "grimme":
+            u_int = self.get_enthalpy(
+                fqmin=fqmin, temp=temp, low_freq_treatment="grimme"
+            )
+            s_tot = self.get_entropy(
+                fqmin=fqmin,
+                temp=temp,
+                low_freq_treatment="grimme",
+                grimme_alpha=grimme_alpha,
+                grimme_b_av=grimme_b_av,
+            )
+            return float(u_int - float(temp) * s_tot)
+        thermo: HarmonicThermo = self._get_thermo(
+            fqmin=fqmin, low_freq_treatment=low_freq_treatment
+        )  # type: ignore
         return float(
             thermo.get_helmholtz_energy(temperature=float(temp), verbose=False)
         )
+
+    def harmonic_tst_prefactor(
+        self,
+        ts: "Energetics",
+        *,
+        temp: float = 300.0,
+        fqmin: float = 50.0,
+        low_freq_treatment: Literal["drop", "clamp", "grimme"] = "drop",
+        mode: Literal["eyring", "vineyard"] = "eyring",
+        grimme_alpha: float = 4.0,
+        grimme_b_av: float = 1e-44,
+    ) -> float:
+        """Compute the harmonic TST attempt frequency (in s^-1) to ``ts``.
+
+        Args:
+            ts: Transition-state :class:`Energetics` instance carrying real
+                vibrational frequencies (plus its imaginary reaction mode).
+            temp: Temperature in Kelvin (used for ``mode="eyring"``).
+            fqmin: Soft-mode threshold in cm^-1.
+            low_freq_treatment: ``"drop"``, ``"clamp"``, or ``"grimme"``.
+            mode: ``"eyring"`` returns
+                ``(k_B T / h) * exp((S_TS - S_IS) / k_B)``; ``"vineyard"``
+                returns the classical Vineyard product ratio
+                ``prod(nu_IS) / prod(nu_TS)`` in s^-1.
+            grimme_alpha: Damping exponent for ``low_freq_treatment="grimme"``.
+            grimme_b_av: Average moment of inertia for ``"grimme"``.
+
+        Returns:
+            Attempt prefactor in ``s^-1``.
+        """
+        if mode not in ("eyring", "vineyard"):
+            raise ValueError(
+                f"mode must be 'eyring' or 'vineyard', got {mode!r}."
+            )
+        if not np.isfinite(temp) or float(temp) <= 0.0:
+            raise ValueError(f"temp must be finite > 0, got {temp!r}.")
+        if mode == "vineyard":
+            f_is = self._selected_vib_freqs_cm(
+                float(fqmin), low_freq_treatment=low_freq_treatment
+            )
+            f_ts = ts._selected_vib_freqs_cm(
+                float(fqmin), low_freq_treatment=low_freq_treatment
+            )
+            if f_is.size == 0:
+                raise ValueError(
+                    "Initial state has no valid positive vibrational modes."
+                )
+            c_cm = _c * 100.0
+            log_ratio = float(np.sum(np.log(f_is))) - float(
+                np.sum(np.log(f_ts))
+            )
+            return float(c_cm * math.exp(log_ratio))
+        s_is = self.get_entropy(
+            fqmin=fqmin,
+            temp=temp,
+            low_freq_treatment=low_freq_treatment,
+            grimme_alpha=grimme_alpha,
+            grimme_b_av=grimme_b_av,
+        )
+        s_ts = ts.get_entropy(
+            fqmin=fqmin,
+            temp=temp,
+            low_freq_treatment=low_freq_treatment,
+            grimme_alpha=grimme_alpha,
+            grimme_b_av=grimme_b_av,
+        )
+        kt_over_h = (_k * float(temp)) / _hplanck
+        return float(kt_over_h * math.exp((s_ts - s_is) / kB))
 
 
 class Matter(OurFrozenModel):

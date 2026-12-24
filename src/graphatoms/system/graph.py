@@ -16,7 +16,6 @@ from typing import (
 
 import numpy as np
 from ase import Atoms
-from ase.geometry import find_mic
 from ase.symbols import Symbols
 from numpy.typing import ArrayLike
 from pydantic import ValidationInfo, field_validator
@@ -28,7 +27,10 @@ from graphatoms.geometry.itlee import (
     ITLEEReference,
     ITLEEResult,
 )
-from graphatoms.geometry.neighbors import SpatialNeighborIndex
+from graphatoms.geometry.neighbors import (
+    SpatialNeighborIndex,
+    displacements_mic,
+)
 from graphatoms.system._canonical import (
     canonical_key_from_arrays,
     distance_signature_from_arrays,
@@ -173,11 +175,7 @@ class SysGraph(BondGraph, Structure, AtomTag, GasMixin):
             raise ValueError("The `pair` is None, so there are no bonds.")
         delta = self.positions[self.target] - self.positions[self.source]
         if self.is_periodic:
-            delta, _ = find_mic(
-                delta,
-                self.ase_cell,
-                pbc=self.ase_pbc,  # type: ignore[arg-type]
-            )
+            delta = displacements_mic(delta, self.ase_cell.array, self.ase_pbc)
         return np.linalg.norm(delta, axis=1).astype("float32")
 
     def get_distance_signature(self, distance_digits: int = 2) -> str:

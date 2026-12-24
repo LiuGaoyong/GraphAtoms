@@ -3,11 +3,10 @@
 from collections.abc import Iterable, Iterator, Mapping
 from typing import Literal, TypeVar, override
 
-import numpy as np
 from ase import Atoms
 
 from graphatoms.system import SysGraph
-from graphatoms.system.database.abc import DatabaseABC
+from graphatoms.system.database.abc import DatabaseABC, _max_coord_diff
 
 T_Graph = TypeVar("T_Graph", bound=SysGraph)
 
@@ -24,12 +23,14 @@ class DictDB(DatabaseABC):
         append: bool = True,
         use_positions_uuid: bool = False,
         key_method: Literal["bliss", "bliss_sparse"] = "bliss",
+        single_writer: bool = False,
     ) -> None:
         """Initialize the database."""
         super().__init__(
             append=append,
             use_positions_uuid=use_positions_uuid,
             key_method=key_method,
+            single_writer=single_writer,
         )
         self.__data: dict[str, SysGraph] = {}
 
@@ -40,6 +41,18 @@ class DictDB(DatabaseABC):
     @override
     def _contains(self, key: str) -> bool:
         return key in self.__data
+
+    @override
+    def _contains_many(self, keys: Iterable[str]) -> set[str]:
+        return {k for k in keys if k in self.__data}
+
+    @override
+    def _delete_many(self, keys: list[str]) -> int:
+        deleted = 0
+        for k in keys:
+            if self.__data.pop(k, None) is not None:
+                deleted += 1
+        return deleted
 
     @override
     def __iter__(self) -> Iterator[str]:
@@ -81,12 +94,12 @@ class DictDB(DatabaseABC):
     def _check_same(
         self, key: str, value: SysGraph, check_threshold: float
     ) -> None:
-        vdiff = value.positions - self.__data[key].positions
-        if not np.all(np.abs(vdiff) < check_threshold):
+        max_diff = _max_coord_diff(value, self.__data[key].positions)
+        if not (max_diff < check_threshold):
             raise ValueError(
                 f"A record with key {key!r} already exists but its "
                 "positions differ from the new value by up to "
-                f"{np.max(np.abs(vdiff)):.4f} Angstrom (threshold "
+                f"{max_diff:.4f} Angstrom (threshold "
                 f"{check_threshold} Angstrom)."
             )
 

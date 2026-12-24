@@ -1,6 +1,7 @@
 """The database class based on HDF5 file."""
 
 import contextlib
+import os
 import threading
 import uuid
 from collections.abc import Iterable, Iterator, Mapping
@@ -12,7 +13,7 @@ from ase import Atoms
 
 from graphatoms.system import SysGraph
 
-from .abc import DatabaseABC
+from .abc import DatabaseABC, _max_coord_diff
 
 if TYPE_CHECKING:
     import h5py
@@ -64,6 +65,9 @@ class AseH5DB(DatabaseABC):
         append: bool = True,
         use_positions_uuid: bool = False,
         key_method: Literal["bliss", "bliss_sparse"] = "bliss",
+        single_writer: bool = False,
+        compression: str | None = None,
+        compression_opts: int | None = None,
     ) -> None:
         """Open or create the database."""
         h5py = _h5py()
@@ -71,6 +75,7 @@ class AseH5DB(DatabaseABC):
             append=append,
             use_positions_uuid=use_positions_uuid,
             key_method=key_method,
+            single_writer=single_writer,
         )
         path = Path(path)
         if not path.name.endswith(".h5"):
@@ -81,9 +86,17 @@ class AseH5DB(DatabaseABC):
             )
         path.parent.mkdir(parents=True, exist_ok=True)
         if not path.exists():
-            with h5py.File(path, "w", libver="latest"):
+            with h5py.File(
+                path,
+                "w",
+                libver="latest",
+                fs_strategy="fsm",
+                fs_persist=True,
+            ):
                 pass
         self.__path = path
+        self.__compression = compression
+        self.__compression_opts = compression_opts
         self.__lock = threading.RLock()
         self.__local = threading.local()
         with self.__open("r") as f:
@@ -143,6 +156,11 @@ class AseH5DB(DatabaseABC):
                         self.__local.session_mode = None
 
     @contextlib.contextmanager
+    def _batch_session(self, *, write: bool = False) -> Iterator["AseH5DB"]:
+        with self.session(mode="a" if write else "r"):
+            yield self
+
+    @contextlib.contextmanager
     def _file_handle(self, mode: Literal["r", "a"]) -> Iterator[Any]:
         fh = getattr(self.__local, "session_file", None)
         cur_mode = getattr(self.__local, "session_mode", None)
@@ -189,6 +207,8 @@ class AseH5DB(DatabaseABC):
         with self.__lock:
             if key in self.__keys:
                 return True
+            if self.single_writer:
+                return False
             if key in (".", "..") or "/" in key or "\x00" in key or not key:
                 return False
             with self._file_handle("r") as f:
@@ -196,6 +216,82 @@ class AseH5DB(DatabaseABC):
                     self.__keys.add(key)
                     return True
             return False
+
+    @override
+    def _contains_many(self, keys: Iterable[str]) -> set[str]:
+        key_list = list(dict.fromkeys(keys))
+        if not key_list:
+            return set()
+        with self.__lock:
+            found = {k for k in key_list if k in self.__keys}
+            if self.single_writer or len(found) == len(key_list):
+                return found
+            missing = [
+                k
+                for k in key_list
+                if k not in found
+                and k
+                and k not in (".", "..")
+                and "/" not in k
+                and "\x00" not in k
+            ]
+            if not missing:
+                return found
+            with self._file_handle("r") as f:
+                for k in missing:
+                    if k in f:
+                        self.__keys.add(k)
+                        found.add(k)
+            return found
+
+    @override
+    def _delete_many(self, keys: list[str]) -> int:
+        deleted = 0
+        with self.__lock, self._file_handle("a") as f:
+            for k in keys:
+                if (
+                    k
+                    and k not in (".", "..")
+                    and "/" not in k
+                    and "\x00" not in k
+                    and k in f
+                ):
+                    del f[k]
+                    self.__keys.discard(k)
+                    deleted += 1
+            if deleted:
+                f.flush()
+        return deleted
+
+    @override
+    def compact(self) -> None:
+        h5py = _h5py()
+        with self.__lock:
+            if getattr(self.__local, "session_file", None) is not None:
+                raise RuntimeError(
+                    "Close active AseH5DB.session() before calling compact()."
+                )
+            tmp_path = self.__path.with_name(
+                f".{self.__path.name}.compact.{uuid.uuid4().hex}.h5"
+            )
+            try:
+                with (
+                    self.__open("r") as src,
+                    h5py.File(
+                        tmp_path,
+                        "w",
+                        libver="latest",
+                        fs_strategy="fsm",
+                        fs_persist=True,
+                    ) as dst,
+                ):
+                    for key in src.keys():  # noqa: SIM118
+                        src.copy(key, dst)
+                os.replace(tmp_path, self.__path)
+            except BaseException:
+                with contextlib.suppress(OSError):
+                    tmp_path.unlink()
+                raise
 
     @override
     def __iter__(self) -> Iterator[str]:
@@ -253,12 +349,12 @@ class AseH5DB(DatabaseABC):
         self, key: str, value: SysGraph, check_threshold: float
     ) -> None:
         old_pos = self.get_graph(key).positions
-        vdiff = value.positions - old_pos
-        if not np.all(np.abs(vdiff) < check_threshold):
+        max_diff = _max_coord_diff(value, old_pos)
+        if not (max_diff < check_threshold):
             raise ValueError(
                 f"A record with key {key!r} already exists but its "
                 "positions differ from the new value by up to "
-                f"{np.max(np.abs(vdiff)):.4f} Angstrom (threshold "
+                f"{max_diff:.4f} Angstrom (threshold "
                 f"{check_threshold} Angstrom)."
             )
 
@@ -292,7 +388,22 @@ class AseH5DB(DatabaseABC):
                     group = f.create_group(tmp_name)
                     staged.append((key, tmp_name))
                     for k, v in payload.items():
-                        group.create_dataset(k, data=v)
+                        arr_v = np.asarray(v)
+                        if (
+                            self.__compression is not None
+                            and arr_v.ndim > 0
+                            and arr_v.size > 0
+                        ):
+                            ds_kw: dict[str, Any] = {
+                                "compression": self.__compression
+                            }
+                            if self.__compression_opts is not None:
+                                ds_kw["compression_opts"] = (
+                                    self.__compression_opts
+                                )
+                            group.create_dataset(k, data=v, **ds_kw)
+                        else:
+                            group.create_dataset(k, data=v)
             except BaseException:
                 for _, tmp_name in staged:
                     with contextlib.suppress(Exception):

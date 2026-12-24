@@ -260,6 +260,46 @@ def _dispatch_get_match_mode(
             diam = _pattern_diameter_bound(pattern)
             indptr, csr_idx = target._neighbor_csr()
             subset_idxs, _ = k_hop_neighbors(must_idxs, diam, indptr, csr_idx)
+        elif (
+            getattr(pattern, "positions", None) is not None
+            and getattr(target, "positions", None) is not None
+            and pattern.natoms >= 2
+        ):
+            # Disconnected co-adsorbate pattern: use PBC-aware spatial radius
+            # around must_intersect instead of scanning the full surface.
+            from graphatoms.geometry.neighbors import (
+                MICKDTree,
+                displacements_mic,
+            )
+
+            p_pos = np.asarray(pattern.positions, dtype=float)
+            if pattern.is_periodic:
+                p_pos = p_pos[0] + displacements_mic(
+                    p_pos - p_pos[0], pattern.ase_cell.array, pattern.ase_pbc
+                )
+            p_span = float(
+                np.max(
+                    np.linalg.norm(
+                        p_pos[:, None, :] - p_pos[None, :, :], axis=-1
+                    )
+                )
+            )
+            tol_pad = (
+                float(tolerance)
+                if (tolerance is not None and float(tolerance) > 0.0)
+                else 0.0
+            )
+            sp_cut = p_span + tol_pad + 2.5
+            is_per_t = bool(target.is_periodic)
+            t_pos = np.asarray(target.positions, dtype=float)
+            t_tree = MICKDTree(
+                t_pos,
+                cell=target.ase_cell.array if is_per_t else None,
+                pbc=target.ase_pbc if is_per_t else False,
+                cutoff=sp_cut,
+            )
+            _, hit_j, _ = t_tree.query_points(t_pos[must_idxs], cutoff=sp_cut)
+            subset_idxs = np.unique(np.concatenate([must_idxs, hit_j]))
 
     if subset_idxs is not None:
         _validate_match_args(
@@ -372,6 +412,11 @@ def _dispatch_get_match_mode(
                 "target_graph": target_sub.get_igraph(),
                 "pattern_graph": pattern.get_igraph(),
             }
+        must_local_arr: np.ndarray | None = None
+        if must_mask is not None:
+            must_local_arr = np.flatnonzero(must_mask[idxs])
+            if must_local_arr.size == 0:
+                return None
         rows = subgraph_isomorphisms(
             target_sub.P,
             target_colors,
@@ -380,13 +425,12 @@ def _dispatch_get_match_mode(
             backend=backend,
             algorithm=algo,
             induced=induced,
+            must_intersect=must_local_arr,
             **kw,
         )
         if len(rows) == 0:
             return None
         rows_global = idxs[rows]
-        if must_mask is not None:
-            rows_global = rows_global[np.any(must_mask[rows_global], axis=1)]
         return _format_match_result(
             rows_global,
             natoms=target.natoms,
