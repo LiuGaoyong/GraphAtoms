@@ -279,6 +279,8 @@ class Energetics(OurFrozenModel):
         if self.frequencies is None:
             return np.empty(0, dtype=float)
         freqs = np.asarray(self.frequencies, dtype=float).ravel()
+        if not bool(np.all(np.isfinite(freqs))):
+            raise ValueError("frequencies must contain only finite values.")
         fmin = abs(float(fqmin))
         if low_freq_treatment == "drop":
             return freqs[freqs >= fmin]
@@ -613,6 +615,12 @@ class Energetics(OurFrozenModel):
             if f_is.size == 0:
                 raise ValueError(
                     "Initial state has no valid positive vibrational modes."
+                )
+            if f_is.size != f_ts.size + 1:
+                raise ValueError(
+                    "Vineyard prefactor requires len(f_is) == len(f_ts) + 1 "
+                    f"(got {f_is.size} IS modes and {f_ts.size} TS modes). "
+                    "Use mode='eyring' or adjust fqmin/low_freq_treatment."
                 )
             c_cm = _c * 100.0
             log_ratio = float(np.sum(np.log(f_is))) - float(

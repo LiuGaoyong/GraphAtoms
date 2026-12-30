@@ -395,14 +395,16 @@ class Gas(System):
         )
 
     def _clamped_gas_vib_energies(
-        self, fqmin: float, *, clamp: bool = True
+        self, fqmin: float, *, clamp: bool = True, drop: bool = False
     ) -> np.ndarray:
-        """Return selected vibrational energies (eV), optionally clamped."""
+        """Return selected vibrational energies (eV), clamped or dropped."""
         selected = self._selected_gas_vib_freqs()
         if selected.size == 0:
             return np.empty(0, dtype=float)
-        if clamp:
-            floor = abs(float(fqmin))
+        floor = abs(float(fqmin))
+        if drop:
+            selected = selected[selected >= floor]
+        elif clamp:
             selected = np.maximum(selected, floor)
         return selected * invcm
 
@@ -417,9 +419,10 @@ class Gas(System):
     ) -> Any:
         from ase.thermochemistry import IdealGasThermo
 
-        effective_clamp = clamp_vib and low_freq_treatment != "drop"
+        effective_clamp = clamp_vib and low_freq_treatment == "clamp"
+        effective_drop = clamp_vib and low_freq_treatment == "drop"
         evib = self._clamped_gas_vib_energies(
-            float(fqmin), clamp=effective_clamp
+            float(fqmin), clamp=effective_clamp, drop=effective_drop
         )
         return IdealGasThermo(
             atoms=Atoms(self.numbers, self._unwrapped_positions),
@@ -484,12 +487,15 @@ class Gas(System):
                 b_av=float(grimme_b_av),
             )
         clamp = low_freq_treatment == "clamp"
-        evib = self._clamped_gas_vib_energies(float(fqmin), clamp=clamp)
+        drop = low_freq_treatment == "drop"
+        evib = self._clamped_gas_vib_energies(
+            float(fqmin), clamp=clamp, drop=drop
+        )
         if evib.size == 0:
             return 0.0
         thermo: IdealGasThermo = self._get_thermo(
             fqmin=fqmin,
-            clamp_vib=clamp,
+            clamp_vib=True,
             low_freq_treatment=low_freq_treatment,
         )  # type: ignore
         return float(
@@ -563,7 +569,7 @@ class Gas(System):
         """
         if low_freq_treatment == "grimme":
             thermo: IdealGasThermo = self._get_thermo(
-                fqmin=fqmin, clamp_vib=False, low_freq_treatment="drop"
+                fqmin=fqmin, clamp_vib=False, low_freq_treatment="grimme"
             )  # type: ignore
             s_total = float(
                 thermo.get_entropy(
@@ -585,9 +591,8 @@ class Gas(System):
                 grimme_b_av=grimme_b_av,
             )
             return float(s_total - s_vib_harm + s_vib_qrrho)
-        clamp = low_freq_treatment == "clamp"
         thermo = self._get_thermo(
-            fqmin=fqmin, clamp_vib=clamp, low_freq_treatment=low_freq_treatment
+            fqmin=fqmin, clamp_vib=True, low_freq_treatment=low_freq_treatment
         )
         return float(
             thermo.get_entropy(

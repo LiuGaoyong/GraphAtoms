@@ -99,9 +99,16 @@ def _update_local_geometry[SysT: "SysGraph"](
             parse_bonds=parse_bonds,
             deep=deep,
             exclude_energetics=exclude_energetics,
+            update_is_outer=update_is_outer,
         )
-        if obj.is_outer is not None and update_is_outer:
-            new_outer = _compute_full_is_outer(updated)
+        if parse_bonds is None and obj.is_outer is not None and update_is_outer:
+            # update_geometry only re-derives is_outer when bonds are parsed;
+            # positions still moved, so refresh it from the kept bond graph.
+            new_outer = (
+                np.zeros(n, dtype=bool)
+                if obj.is_gas
+                else _compute_full_is_outer(updated)
+            )
             return updated.model_copy(update={"is_outer": new_outer})
         return updated
 
@@ -309,24 +316,27 @@ def _update_local_geometry[SysT: "SysGraph"](
     dct.update(obj._extra_subclass_fields(deep=deep))
 
     if obj.is_outer is not None and update_is_outer:
-        affected_parts = [chg]
-        if old_incident.size:
-            affected_parts.append(old_incident.ravel().astype(np.intp))
-        if new_incident.size:
-            affected_parts.append(new_incident.ravel().astype(np.intp))
-        io_targets = np.unique(np.concatenate(affected_parts))
-        sym = _build_symmetric_csr(merged_pair, n)
-        inner_local = check_atoms_is_inner(
-            numbers=nums,
-            geometry=new_pos,
-            adjacency_csr_symmetric=sym,
-            cell=cell_arr if obj.is_periodic else None,
-            pbc=pbc_arr if obj.is_periodic else None,
-            target_indices=io_targets,
-        )
-        new_outer = np.array(obj.is_outer, dtype=bool, copy=True)
-        new_outer[io_targets] = ~inner_local
-        dct["is_outer"] = new_outer
+        if obj.is_gas:
+            dct["is_outer"] = np.zeros(n, dtype=bool)
+        else:
+            affected_parts = [chg]
+            if old_incident.size:
+                affected_parts.append(old_incident.ravel().astype(np.intp))
+            if new_incident.size:
+                affected_parts.append(new_incident.ravel().astype(np.intp))
+            io_targets = np.unique(np.concatenate(affected_parts))
+            sym = _build_symmetric_csr(merged_pair, n)
+            inner_local = check_atoms_is_inner(
+                numbers=nums,
+                geometry=new_pos,
+                adjacency_csr_symmetric=sym,
+                cell=cell_arr if obj.is_periodic else None,
+                pbc=pbc_arr if obj.is_periodic else None,
+                target_indices=io_targets,
+            )
+            new_outer = np.array(obj.is_outer, dtype=bool, copy=True)
+            new_outer[io_targets] = ~inner_local
+            dct["is_outer"] = new_outer
 
     if obj.coordination is not None:
         if obj.is_fix is None:
@@ -528,26 +538,29 @@ def _update_adsorption[SysT: "SysGraph"](
                 [obj.is_fix, np.zeros(n_gas, dtype=bool)]
             )
         if obj.is_outer is not None:
-            new_outer = np.concatenate(
-                [obj.is_outer, np.ones(n_gas, dtype=bool)]
-            )
-            if new_incident.size:
-                bound_sub = new_incident[new_incident[:, 0] < n_old, 0]
-                added_atoms = np.arange(n_old, n_new, dtype=np.intp)
-                io_targets = np.unique(
-                    np.concatenate([bound_sub.astype(np.intp), added_atoms])
+            if obj.is_gas:
+                dct_fast["is_outer"] = np.zeros(n_new, dtype=bool)
+            else:
+                new_outer = np.concatenate(
+                    [obj.is_outer, np.ones(n_gas, dtype=bool)]
                 )
-                sym = _build_symmetric_csr(merged_pair, n_new)
-                inner_targets = check_atoms_is_inner(
-                    numbers=new_nums.astype(int),
-                    geometry=new_pos,
-                    adjacency_csr_symmetric=sym,
-                    cell=cell_arr if obj.is_periodic else None,
-                    pbc=pbc_arr if obj.is_periodic else None,
-                    target_indices=io_targets,
-                )
-                new_outer[io_targets] = ~inner_targets
-            dct_fast["is_outer"] = new_outer
+                if new_incident.size:
+                    bound_sub = new_incident[new_incident[:, 0] < n_old, 0]
+                    added_atoms = np.arange(n_old, n_new, dtype=np.intp)
+                    io_targets = np.unique(
+                        np.concatenate([bound_sub.astype(np.intp), added_atoms])
+                    )
+                    sym = _build_symmetric_csr(merged_pair, n_new)
+                    inner_targets = check_atoms_is_inner(
+                        numbers=new_nums.astype(int),
+                        geometry=new_pos,
+                        adjacency_csr_symmetric=sym,
+                        cell=cell_arr if obj.is_periodic else None,
+                        pbc=pbc_arr if obj.is_periodic else None,
+                        target_indices=io_targets,
+                    )
+                    new_outer[io_targets] = ~inner_targets
+                dct_fast["is_outer"] = new_outer
         if obj.coordination is not None:
             if obj.is_fix is None:
                 raise ValueError(
@@ -591,7 +604,7 @@ def _update_adsorption[SysT: "SysGraph"](
         "cell": obj.cell,
         "pbc": obj.pbc,
     }
-    if parse_bonds is None and obj.pair is not None:
+    if obj.pair is not None:
         dct["pair"] = np.array(obj.pair, copy=deep)
         if obj.distance is not None:
             dct["distance"] = np.array(obj.distance, copy=deep)
@@ -603,7 +616,12 @@ def _update_adsorption[SysT: "SysGraph"](
             obj.is_adsorbate, np.ones(n_gas, dtype=bool)
         )
     if obj.is_outer is not None:
-        dct["is_outer"] = np.append(obj.is_outer, np.ones(n_gas, dtype=bool))
+        gas_outer = (
+            np.zeros(n_gas, dtype=bool)
+            if obj.is_gas
+            else np.ones(n_gas, dtype=bool)
+        )
+        dct["is_outer"] = np.append(obj.is_outer, gas_outer)
     if obj.is_core is not None:
         dct["is_core"] = np.append(
             obj.is_core, np.full(n_gas, bool(mark_as_core), dtype=bool)
@@ -621,18 +639,14 @@ def _update_adsorption[SysT: "SysGraph"](
         return type(obj).from_dict(dct, parse_bonds=None)
 
     built = type(obj).from_dict(dct, parse_bonds=None)
-    if obj.distance is not None:
+    if obj.distance is not None and built.distance is None:
         built = built.model_copy(update={"distance": np.empty(0, "float32")})
-    updated = built.update_geometry(
+    return built.update_geometry(
         built.positions,
         parse_bonds=parse_bonds,
         deep=deep,
         **kwargs,
     )
-    if obj.is_outer is not None:
-        new_outer = _compute_full_is_outer(updated)
-        updated = updated.model_copy(update={"is_outer": new_outer})
-    return updated
 
 
 def _remove_atoms[SysT: "SysGraph"](
@@ -735,42 +749,47 @@ def _remove_atoms[SysT: "SysGraph"](
         raise ValueError("All atoms are fixed.")
 
     if obj.is_outer is not None and update_is_outer:
-        p_arr = (
-            new_pair
-            if new_pair is not None
-            else np.empty((0, 2), dtype=np.int32)
-        )
-        cell_arr = obj.ase_cell.array if obj.is_periodic else np.zeros((3, 3))
-        pbc_arr = (
-            np.asarray(obj.ase_pbc, dtype=bool).reshape(3)
-            if obj.is_periodic
-            else np.zeros(3, dtype=bool)
-        )
-        if local_update:
-            if touched_new.size:
-                sym = _build_symmetric_csr(p_arr, n_new)
-                inner_t = check_atoms_is_inner(
-                    numbers=new_nums.astype(int),
-                    geometry=new_pos,
-                    adjacency_csr_symmetric=sym,
-                    cell=cell_arr if obj.is_periodic else None,
-                    pbc=pbc_arr if obj.is_periodic else None,
-                    target_indices=touched_new,
-                )
-                dct["is_outer"][touched_new] = ~inner_t
+        if obj.is_gas:
+            dct["is_outer"] = np.zeros(n_new, dtype=bool)
         else:
-            if p_arr.size:
-                sym = _build_symmetric_csr(p_arr, n_new)
-                inner_all = check_atoms_is_inner(
-                    numbers=new_nums.astype(int),
-                    geometry=new_pos,
-                    adjacency_csr_symmetric=sym,
-                    cell=cell_arr if obj.is_periodic else None,
-                    pbc=pbc_arr if obj.is_periodic else None,
-                )
-                dct["is_outer"] = ~inner_all
+            p_arr = (
+                new_pair
+                if new_pair is not None
+                else np.empty((0, 2), dtype=np.int32)
+            )
+            cell_arr = (
+                obj.ase_cell.array if obj.is_periodic else np.zeros((3, 3))
+            )
+            pbc_arr = (
+                np.asarray(obj.ase_pbc, dtype=bool).reshape(3)
+                if obj.is_periodic
+                else np.zeros(3, dtype=bool)
+            )
+            if local_update:
+                if touched_new.size:
+                    sym = _build_symmetric_csr(p_arr, n_new)
+                    inner_t = check_atoms_is_inner(
+                        numbers=new_nums.astype(int),
+                        geometry=new_pos,
+                        adjacency_csr_symmetric=sym,
+                        cell=cell_arr if obj.is_periodic else None,
+                        pbc=pbc_arr if obj.is_periodic else None,
+                        target_indices=touched_new,
+                    )
+                    dct["is_outer"][touched_new] = ~inner_t
             else:
-                dct["is_outer"] = np.ones(n_new, dtype=bool)
+                if p_arr.size:
+                    sym = _build_symmetric_csr(p_arr, n_new)
+                    inner_all = check_atoms_is_inner(
+                        numbers=new_nums.astype(int),
+                        geometry=new_pos,
+                        adjacency_csr_symmetric=sym,
+                        cell=cell_arr if obj.is_periodic else None,
+                        pbc=pbc_arr if obj.is_periodic else None,
+                    )
+                    dct["is_outer"] = ~inner_all
+                else:
+                    dct["is_outer"] = np.ones(n_new, dtype=bool)
 
     if obj.coordination is not None:
         # Decrement stored coordination by exact number of broken bonds per
@@ -895,6 +914,7 @@ def _update_geometry[SysT: "SysGraph"](
     parse_bonds: Mapping[str, Any] | None = _DEFAULT_PARSE_BONDS,
     deep: bool = True,
     exclude_energetics: bool = True,
+    update_is_outer: bool = True,
 ) -> SysT:
     """Return a copy with new positions and a re-derived bond graph."""
     dct: dict[str, Any] = {
@@ -926,10 +946,39 @@ def _update_geometry[SysT: "SysGraph"](
         dct["distance"] = new_base.get_bond_distance_from_positions()
     if new_base.pair is not None:
         dct["pair"] = new_base.pair
-    if obj.is_outer is not None and parse_bonds is not None:
-        dct["is_outer"] = _compute_full_is_outer(new_base)
+    if obj.is_outer is not None and parse_bonds is not None and update_is_outer:
+        dct["is_outer"] = (
+            np.zeros(obj.natoms, dtype=bool)
+            if obj.is_gas
+            else _compute_full_is_outer(new_base)
+        )
     if obj.coordination is not None:
         if obj.is_fix is None:
             raise ValueError("Please provide `is_fix` when updating a Cluster.")
-        dct["coordination"] = np.where(obj.is_fix, obj.CN, new_base.CN)
+        n = obj.natoms
+        old_int_cn = (
+            np.bincount(obj.P.ravel(), minlength=n).astype(np.int64)
+            if (obj.pair is not None and obj.P.size)
+            else np.zeros(n, dtype=np.int64)
+        )
+        new_int_cn = (
+            np.bincount(new_base.P.ravel(), minlength=n).astype(np.int64)
+            if (new_base.pair is not None and new_base.P.size)
+            else np.zeros(n, dtype=np.int64)
+        )
+        updated_cn = np.asarray(obj.coordination, dtype=np.int64) + (
+            new_int_cn - old_int_cn
+        )
+        if updated_cn.size and int(updated_cn.max()) > 255:
+            raise ValueError(
+                f"Coordination number {int(updated_cn.max())} exceeds "
+                "uint8 limit (255)."
+            )
+        if updated_cn.size and int(updated_cn.min()) < 0:
+            raise ValueError(
+                "Updated coordination became negative "
+                f"({int(updated_cn.min())}); the stored `coordination` is "
+                "inconsistent with the bond graph."
+            )
+        dct["coordination"] = updated_cn.astype(np.uint8)
     return type(obj).from_dict(dct)

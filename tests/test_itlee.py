@@ -343,3 +343,103 @@ def test_itlee_check_rows_matches_scalar(allow_reflection) -> None:
         assert v == (one is not None)
         if one is not None:
             assert r == pytest.approx(one.rmsd, abs=1e-12)
+
+
+def test_itlee_normal_guard_handles_rank_degenerate_point_clouds() -> None:
+    from graphatoms.geometry.itlee import (
+        itlee_check_permutation,
+        itlee_check_rows,
+        itlee_equiv,
+    )
+
+    # Rank-0 (single atom): shortest-arc aligns arbitrary normals.
+    p1 = np.array([[0.0, 0.0, 0.0]])
+    res1 = itlee_equiv(
+        p1,
+        p1 + 1.0,
+        delta=0.1,
+        normal_ref=[0.0, 0.0, 1.0],
+        normal_cur=[0.0, 0.0, -1.0],
+        max_normal_angle=30.0,
+    )
+    assert res1 is not None
+    assert (
+        float(np.dot([0.0, 0.0, 1.0], res1.rotation @ [0.0, 0.0, -1.0])) > 0.999
+    )
+
+    # Rank-1 bond along z cannot flip -z -> +z with a fixed permutation.
+    p_z = np.array([[0.0, 0.0, 0.0], [0.0, 0.0, 2.0]])
+    assert (
+        itlee_check_permutation(
+            p_z,
+            p_z,
+            [0, 1],
+            delta=0.1,
+            normal_ref=[0.0, 0.0, 1.0],
+            normal_cur=[0.0, 0.0, -1.0],
+            max_normal_angle=60.0,
+        )
+        is None
+    )
+    # Rank-1 bond along x: a 180-degree axial spin aligns -z -> +z.
+    p_x = np.array([[0.0, 0.0, 0.0], [2.0, 0.0, 0.0]])
+    res_x = itlee_check_permutation(
+        p_x,
+        p_x,
+        [0, 1],
+        delta=0.1,
+        normal_ref=[0.0, 0.0, 1.0],
+        normal_cur=[0.0, 0.0, -1.0],
+        max_normal_angle=30.0,
+    )
+    assert res_x is not None
+    assert (
+        float(np.dot([0.0, 0.0, 1.0], res_x.rotation @ [0.0, 0.0, -1.0]))
+        > 0.999
+    )
+
+    # Near-planar rank-3 ripple under O(3): the opposite-handed solution
+    # satisfies the normal guard while staying within delta.
+    ref_np = np.array(
+        [
+            [0.0, 0.0, 0.0],
+            [2.0, 0.0, 0.0],
+            [1.0, 1.8, 0.01],
+            [1.0, -1.2, -0.01],
+        ]
+    )
+    cur_np = ref_np.copy()
+    cur_np[:, 1] *= -1.0
+    cur_np[:, 2] *= -1.0
+    kwargs = {
+        "allow_reflection": True,
+        "normal_ref": [0.0, 0.0, 1.0],
+        "normal_cur": [0.0, 0.0, 1.0],
+        "max_normal_angle": 45.0,
+    }
+    res_np = itlee_check_permutation(
+        ref_np, cur_np, [0, 1, 2, 3], delta=0.2, **kwargs
+    )
+    assert res_np is not None
+    assert (
+        float(np.dot([0.0, 0.0, 1.0], res_np.rotation @ [0.0, 0.0, 1.0])) > 0.99
+    )
+    valid_batch, _ = itlee_check_rows(
+        ref_np, cur_np[None, :, :], delta=0.2, **kwargs
+    )
+    assert valid_batch.tolist() == [True]
+
+
+def test_itlee_check_rows_warns_when_candidate_collapses_below_delta() -> None:
+    from graphatoms.geometry.itlee import itlee_check_rows
+
+    ref = np.array([[0.0, 0.0, 0.0], [2.5, 0.0, 0.0], [0.0, 2.5, 0.0]])
+    collapsed = np.array(
+        [
+            ref,
+            [[0.0, 0.0, 0.0], [0.1, 0.0, 0.0], [0.0, 2.5, 0.0]],
+        ]
+    )
+    with pytest.warns(RuntimeWarning, match="ambiguous"):
+        ok, _ = itlee_check_rows(ref, collapsed, delta=0.3)
+    assert bool(ok[0]) and not bool(ok[1])

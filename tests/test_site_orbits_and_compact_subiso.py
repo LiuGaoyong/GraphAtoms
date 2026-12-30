@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, Literal
 
 import numpy as np
 from ase.build import fcc111
@@ -169,3 +169,130 @@ def test_compact_int32_count_distinct_sites_and_local_matching() -> None:
         only_count=True,
     )
     assert cnt_local == count_match_sites(expected_rows)
+
+
+def test_small_cell_fourfold_hollow_is_detected() -> None:
+    from ase.build import fcc100
+
+    from graphatoms.system._sites import analysis_site
+
+    # 2x2 fcc(100): the 4-fold hollow has two edges on half-cell faces.
+    slab100 = System.from_ase(
+        fcc100("Pt", size=(2, 2, 3), vacuum=10.0),
+        parse_atoms_is_outer_or_not=True,
+    )
+    sites = analysis_site(slab100, max_ncore=4)
+    assert int(np.sum(sites.sum(axis=1) == 4)) >= 1
+
+
+def test_wl_respect_tags_separates_tagged_atoms() -> None:
+    from ase.build import fcc100
+
+    from graphatoms.system._sites import analysis_site
+
+    slab100 = System.from_ase(
+        fcc100("Pt", size=(2, 2, 3), vacuum=10.0),
+        parse_atoms_is_outer_or_not=True,
+    )
+    ads_tag = np.zeros(len(slab100), dtype=bool)
+    ads_tag[int(np.argmax(slab100.positions[:, 2]))] = True
+    tagged = slab100.model_copy(update={"is_adsorbate": ads_tag})
+    s_notag = analysis_site(
+        tagged, max_ncore=1, reduce_method="wl", respect_tags=False
+    )
+    s_tag = analysis_site(
+        tagged, max_ncore=1, reduce_method="wl", respect_tags=True
+    )
+    assert len(s_tag) > len(s_notag)
+
+
+def _site_orbit_table(
+    s: System, reduce_method: Literal["wl", "bliss"]
+) -> dict[str, Any]:
+    cores, counts, _ = s.get_site_cores(
+        max_ncore=3, reduce_method=reduce_method, return_orbits=True
+    )
+    return {
+        str(k): [np.asarray(v).tolist(), np.asarray(counts[k]).tolist()]
+        for k, v in sorted(cores.items())
+    }
+
+
+def test_site_orbits_and_order_match_legacy_output() -> None:
+    from ase.build import add_adsorbate, molecule
+    from ase.cluster import Octahedron
+
+    pt_co = fcc111("Pt", size=(3, 3, 3), vacuum=10.0)
+    add_adsorbate(pt_co, molecule("CO"), 1.9, "fcc")
+    s_co = System.from_ase(pt_co, parse_atoms_is_outer_or_not=True)
+    assert _site_orbit_table(s_co, "bliss") == {
+        "1": [[[27], [22], [1], [0], [8], [20], [4]], [1, 3, 6, 1, 1, 3, 1]],
+        "2": [
+            [
+                [0, 1],
+                [1, 7],
+                [1, 8],
+                [1, 4],
+                [20, 24],
+                [22, 23],
+                [20, 22],
+                [1, 3],
+                [1, 2],
+            ],
+            [6, 3, 6, 6, 3, 3, 6, 3, 3],
+        ],
+        "3": [
+            [
+                [1, 7, 8],
+                [20, 24, 26],
+                [1, 3, 4],
+                [0, 1, 3],
+                [0, 1, 7],
+                [1, 2, 4],
+                [20, 22, 23],
+                [1, 2, 8],
+                [22, 23, 25],
+            ],
+            [3, 1, 3, 3, 3, 3, 3, 3, 1],
+        ],
+    }
+    assert _site_orbit_table(s_co, "wl") == {
+        "1": [[[27], [4], [0], [8], [22], [1], [20]], [1, 1, 1, 1, 3, 6, 3]],
+        "2": [
+            [
+                [22, 23],
+                [1, 4],
+                [1, 2],
+                [1, 7],
+                [0, 1],
+                [1, 8],
+                [20, 22],
+                [20, 24],
+                [1, 3],
+            ],
+            [3, 6, 3, 3, 6, 6, 6, 3, 3],
+        ],
+        "3": [
+            [
+                [22, 23, 25],
+                [1, 2, 4],
+                [1, 7, 8],
+                [1, 3, 4],
+                [1, 2, 8],
+                [20, 24, 26],
+                [0, 1, 3],
+                [20, 22, 23],
+                [0, 1, 7],
+            ],
+            [1, 3, 3, 3, 3, 1, 3, 3, 3],
+        ],
+    }
+
+    s_oct = System.from_ase(
+        Octahedron("Pt", 4, 1), parse_atoms_is_outer_or_not=True
+    )
+    assert _site_orbit_table(s_oct, "bliss") == {
+        "1": [[[9], [0]], [8, 24]],
+        "2": [[[0, 9], [0, 1], [0, 4]], [48, 24, 12]],
+        "3": [[[0, 1, 9], [0, 4, 9]], [24, 24]],
+    }

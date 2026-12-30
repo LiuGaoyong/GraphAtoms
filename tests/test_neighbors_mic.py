@@ -269,3 +269,22 @@ def test_check_atom_is_inner_builtin_matches_vectorized_and_arrayff(
             np.testing.assert_array_equal(builtin_per_atom, aff_per_atom)
     monkeypatch.delenv(ENV_VAR, raising=False)
     _reset_arrayff_cache()
+
+
+def test_builtin_mickdtree_includes_exact_cutoff_and_fills_k() -> None:
+    from graphatoms.geometry._neighbors_builtin import (
+        MICKDTree as BuiltinMICKDTree,
+    )
+
+    pts = np.array([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]])
+    cell = np.diag([2.0, 2.0, 2.0])
+    tree = BuiltinMICKDTree(pts, cell=cell, pbc=True, cutoff=3.0)
+    assert tree.has_any_within(
+        np.array([[0.0, 0.0, 3.0]]), radii=3.0, strict=False
+    )
+    dists_k2, idx_k2 = tree.query_nearest(
+        np.array([[0.0, 0.0, 0.0]]), k=2, distance_upper_bound=3.0
+    )
+    assert idx_k2.shape == (1, 2)
+    assert set(idx_k2[0].tolist()) == {0, 1}
+    assert np.all(np.isfinite(dists_k2[0]))

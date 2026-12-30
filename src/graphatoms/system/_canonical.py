@@ -28,6 +28,9 @@ __all__ = [
 
 _ZERO_BLOCK = bytes(1 << 20)
 _EDGE_VERTEX_COLOR_OFFSET = 1_000_000_000
+# Upper bound on scaled quantized bond lengths for the legacy integer edge
+# colour encoding (keeps OFFSET + value safely inside int64).
+_LEGACY_EDGE_COLOR_LIMIT = float(2**62)
 
 
 def _iter_edges(pair: np.ndarray, step: int = 8192):
@@ -228,19 +231,33 @@ def _canonical_edge_weighted_key(
             if method == "bliss"
             else canonical_key_sparse(g, colors, edges=edges)
         )
-    q = np.round(
-        np.asarray(distances, dtype=np.float64).ravel(), distance_digits
-    )
-    if len(q) != m:
+    d_raw = np.asarray(distances, dtype=np.float64).ravel()
+    if len(d_raw) != m:
         raise ValueError(
-            f"distances length ({len(q)}) does not match edges ({m})."
+            f"distances length ({len(d_raw)}) does not match edges ({m})."
         )
+    if not np.all(np.isfinite(d_raw)) or bool(np.any(d_raw < 0.0)):
+        raise ValueError("`distances` must be finite and non-negative.")
+    q = np.round(d_raw, distance_digits)
     q = np.where(q == 0.0, 0.0, q)
-    # Encode quantized bond length deterministically as an integer color
-    # offset above any atom colour.
-    scale = 10**distance_digits
-    q_int = np.rint(q * scale).astype(np.int64)
-    edge_colors = _EDGE_VERTEX_COLOR_OFFSET + q_int
+    # Encode quantized bond lengths as integer colours above any atom colour.
+    # Whenever the scaled values fit in int64 this is byte-identical to the
+    # historical encoding; only the (previously overflowing) large
+    # ``distance_digits`` regime switches to compact ranks plus a digest of
+    # the sorted weight table so distinct weights never collide.
+    with np.errstate(over="ignore", invalid="ignore"):
+        scaled = q * float(10**distance_digits)
+    legacy_ok = bool(np.all(np.isfinite(scaled))) and (
+        float(scaled.max(initial=0.0)) < _LEGACY_EDGE_COLOR_LIMIT
+    )
+    weight_table: np.ndarray | None = None
+    if legacy_ok:
+        edge_colors = _EDGE_VERTEX_COLOR_OFFSET + np.rint(scaled).astype(
+            np.int64
+        )
+    else:
+        weight_table, inv_q = np.unique(q, return_inverse=True)
+        edge_colors = _EDGE_VERTEX_COLOR_OFFSET + inv_q.astype(np.int64)
     all_colors = np.concatenate(
         [np.asarray(colors, dtype=np.int64), edge_colors]
     )
@@ -253,13 +270,24 @@ def _canonical_edge_weighted_key(
     )
     total_n = n + m
     if method == "nauty":
-        return canonical_key_nauty(total_n, sub_edges, all_colors)
-    from igraph import Graph as IGraph
+        struct_key = canonical_key_nauty(total_n, sub_edges, all_colors)
+    else:
+        from igraph import Graph as IGraph
 
-    g = IGraph(n=total_n, edges=_iter_edges(sub_edges), directed=False)
-    if method == "bliss_sparse":
-        return canonical_key_sparse(g, all_colors, edges=sub_edges)
-    return canonical_key(g, all_colors, edges=sub_edges)
+        g = IGraph(n=total_n, edges=_iter_edges(sub_edges), directed=False)
+        if method == "bliss_sparse":
+            struct_key = canonical_key_sparse(g, all_colors, edges=sub_edges)
+        else:
+            struct_key = canonical_key(g, all_colors, edges=sub_edges)
+    if weight_table is None:
+        return struct_key
+    # Bind the sorted quantized weight table into the final digest so distinct
+    # weight values sharing the same rank ordering never collide.
+    h = hashlib.blake2b(digest_size=16, person=b"GraphAtoms")
+    h.update(struct_key.encode("ascii"))
+    h.update(struct.pack("<QQ", int(distance_digits), len(weight_table)))
+    h.update(np.ascontiguousarray(weight_table, dtype="<f8").tobytes())
+    return h.hexdigest()
 
 
 def wl_hashes_from_arrays(

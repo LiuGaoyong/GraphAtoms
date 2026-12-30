@@ -152,6 +152,8 @@ def _valid_cycle_geometry(
     pts = np.empty((k, 3), dtype=float)
     pts[0] = positions[order[0]]
     if cell is not None and pbc is not None and bool(np.any(pbc)):
+        import itertools
+
         from graphatoms.geometry.neighbors import displacements_mic
 
         vecs = np.empty((k, 3), dtype=float)
@@ -160,19 +162,51 @@ def _valid_cycle_geometry(
             v = order[(idx + 1) % k]
             vecs[idx] = positions[v] - positions[u]
         mic_edges = displacements_mic(vecs, cell, pbc)
-        # Check winding closure. On 2x2 cells a valid triangle can have an edge
-        # sitting right on a +-0.5 fractional face; allow sign flip on edges
-        # near half-cell only when all edges remain short and non-collinear.
+        # Check winding closure. On small cells (e.g. 2x2 fcc(100) / fcc(111)),
+        # one or more cycle edges may sit right on a +-0.5 Wigner-Seitz face
+        # where an alternative periodic image has essentially identical length.
+        # Only allow switching edges that genuinely sit near a Wigner-Seitz
+        # boundary (|len(e + L) - len(e)| <= 0.15 A), never arbitrary non-half-
+        # cell edges (which would falsely accept true periodic winding loops).
         closure = mic_edges.sum(axis=0)
         if float(np.linalg.norm(closure)) > 0.25:
-            closed = False
+            ranges = [(-1, 0, 1) if bool(pbc[a]) else (0,) for a in range(3)]
+            nz_shifts = np.asarray(
+                [s for s in itertools.product(*ranges) if any(s)],
+                dtype=float,
+            )
+            lat_vecs = nz_shifts @ cell
+            edge_alts: list[list[np.ndarray]] = []
             for r in range(k):
-                alt = mic_edges.copy()
-                alt[r] = -alt[r]
-                if float(np.linalg.norm(alt.sum(axis=0))) <= 0.25:
-                    mic_edges = alt
+                e_r = mic_edges[r]
+                len_r = float(np.linalg.norm(e_r))
+                cands_r = [e_r]
+                if lat_vecs.size:
+                    shifted = e_r[None, :] + lat_vecs
+                    s_lens = np.linalg.norm(shifted, axis=1)
+                    tied = np.flatnonzero(np.abs(s_lens - len_r) <= 0.15)
+                    for t_idx in tied.tolist():
+                        cands_r.append(shifted[t_idx])
+                edge_alts.append(cands_r)
+            total_combos = 1
+            for lst in edge_alts:
+                total_combos *= len(lst)
+            closed = False
+            # Bound the image search (<= 256 combinations covers cycles of up
+            # to 4 edges with <= 4 tied images each); larger ambiguous
+            # cycles are rejected rather than enumerated.
+            if 1 < total_combos <= 256:
+                best_norm = float("inf")
+                best_edges: np.ndarray | None = None
+                for combo in itertools.product(*edge_alts):
+                    alt = np.asarray(combo, dtype=float)
+                    c_norm = float(np.linalg.norm(alt.sum(axis=0)))
+                    if c_norm <= 0.25 and c_norm < best_norm:
+                        best_norm = c_norm
+                        best_edges = alt
+                if best_edges is not None:
+                    mic_edges = best_edges
                     closed = True
-                    break
             if not closed:
                 return None
         for idx in range(k - 1):
@@ -325,18 +359,13 @@ def _collect_site_tuples(
     return sites
 
 
-def _orbit_groups_bliss(
+def _site_bliss_colors(
     sys: System,
-    unique_sites: list[tuple[int, ...]],
     *,
     respect_tags: bool = False,
     active: np.ndarray | None = None,
-) -> list[list[int]]:
-    """Group candidate tuples into orbits of the coloured automorphism group."""
-    n = len(unique_sites)
-    if n == 0:
-        return []
-    g = sys.get_igraph()
+) -> list[int]:
+    """Return dense BLISS vertex colors for site orbit/canonical ordering."""
     cn = sys.CN_MATRIX
     base_colors = _CN_STRIDE * cn + np.asarray(sys.numbers, dtype=np.int64)
     if respect_tags:
@@ -352,7 +381,25 @@ def _orbit_groups_bliss(
         active_bits = np.asarray(active, dtype=np.int64)
         base_colors = (active_bits << 40) | base_colors
     _, dense_colors = np.unique(base_colors, return_inverse=True)
-    gens = g.automorphism_group(color=dense_colors.astype(int).tolist())
+    return dense_colors.astype(int).tolist()
+
+
+def _orbit_groups_bliss(
+    sys: System,
+    unique_sites: list[tuple[int, ...]],
+    *,
+    respect_tags: bool = False,
+    active: np.ndarray | None = None,
+) -> list[list[int]]:
+    """Group candidate tuples into orbits of the coloured automorphism group."""
+    n = len(unique_sites)
+    if n == 0:
+        return []
+    g = sys._igraph_ref()
+    color_list = _site_bliss_colors(
+        sys, respect_tags=respect_tags, active=active
+    )
+    gens = g.automorphism_group(color=color_list)
     if not gens:
         return [[i] for i in range(n)]
 
@@ -420,7 +467,28 @@ def _analysis_site_with_orbits(
         return [], np.empty(0, dtype=np.int64), []
 
     if reduce_method == "wl":
-        atom_hashes = sys.hashes
+        if respect_tags:
+            # Opt-in: fold per-atom tags into the WL initial colours so tagged
+            # atoms never share a hash with untagged ones. The default path
+            # keeps ``sys.hashes`` (v4.2.1 byte-compatible ordering).
+            from graphatoms.system._local_bonds import _wl_hashes_and_ranks
+
+            cn = sys.CN_MATRIX
+            init_colors = _CN_STRIDE * cn + np.asarray(
+                sys.numbers, dtype=np.int64
+            )
+            tag_bits = np.zeros(len(sys), dtype=np.int64)
+            for bit, field in enumerate(
+                ("is_adsorbate", "is_outer", "is_core", "is_fix")
+            ):
+                arr = getattr(sys, field, None)
+                if arr is not None:
+                    tag_bits |= np.asarray(arr, dtype=np.int64) << bit
+            init_colors = (tag_bits << 32) | init_colors
+            _, _, wl_ids = _wl_hashes_and_ranks(init_colors, sys.P, depth=3)
+            atom_hashes = [f"{int(x):014x}" for x in wl_ids.tolist()]
+        else:
+            atom_hashes = sys.hashes
         indptr, indices = sys._neighbor_csr()
         grouped: dict[str, list[tuple[int, ...]]] = {}
         for site in sites:
@@ -468,6 +536,8 @@ def _analysis_site_with_orbits(
             (unique_sites[min(orb)], [unique_sites[i] for i in sorted(orb)])
             for orb in orbits
         ]
+        # Orbit ordering is part of the public output; keep the historical
+        # marked-core canonical ordering for byte-compatible results.
         if len(orb_entries) <= 256:
             keyed = [
                 (marked_core_key(sys, rep), rep, grp)

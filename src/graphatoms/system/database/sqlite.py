@@ -20,6 +20,24 @@ from graphatoms.system import SysGraph
 
 from .abc import DatabaseABC
 
+
+def _formula_species_counts(formula: str) -> dict[int, int] | None:
+    """Return ``{Z: count}`` for a chemical formula, or None if unparsable."""
+    from ase.data import atomic_numbers
+    from ase.formula import Formula
+
+    try:
+        counts = Formula(formula).count()
+    except (ValueError, KeyError):
+        return None
+    if not counts:
+        return None
+    try:
+        return {int(atomic_numbers[s]): int(n) for s, n in counts.items()}
+    except KeyError:
+        return None
+
+
 T_Graph = TypeVar("T_Graph", bound=SysGraph)
 
 __all__ = ["AseSqliteDB"]
@@ -113,6 +131,10 @@ class AseSqliteDB(DatabaseABC):
         self.__lock = threading.RLock()
         self.__local = threading.local()
         self.__active_sessions: list[SQLite3Database] = []
+        self.__disk_sig: tuple[
+            tuple[int, int, int, int] | None,
+            tuple[int, int, int, int] | None,
+        ] = (None, None)
         with self.__session() as db, db.managed_connection() as con:
             if not self.__read_only and db.connection is not None:
                 db.connection.execute("PRAGMA journal_mode=WAL")
@@ -121,6 +143,56 @@ class AseSqliteDB(DatabaseABC):
                 db.connection.execute("PRAGMA temp_store=MEMORY")
             cur = con.execute("SELECT unique_id FROM systems")
             self.__keys: set[str] = {str(r[0]) for r in cur.fetchall()}
+        self.__disk_sig = self._disk_sig()
+
+    def _disk_sig(
+        self,
+    ) -> tuple[
+        tuple[int, int, int, int] | None,
+        tuple[int, int, int, int] | None,
+    ]:
+        def _st(p: Path) -> tuple[int, int, int, int] | None:
+            try:
+                s = os.stat(p)
+            except OSError:
+                return None
+            return (s.st_dev, s.st_ino, s.st_mtime_ns, s.st_size)
+
+        return (_st(self.__path), _st(Path(f"{self.__path}-wal")))
+
+    def _ensure_fresh_keys(self) -> None:
+        """Refresh cached keys when an external writer changed the DB."""
+        if self.single_writer:
+            return
+        db_local: SQLite3Database | None = getattr(
+            self.__local, "session_db", None
+        )
+        if db_local is not None and db_local.connection is not None:
+            dv = int(
+                db_local.connection.execute("PRAGMA data_version").fetchone()[0]
+            )
+            prev_dv = getattr(self.__local, "data_version", None)
+            if prev_dv is None:
+                self.__local.data_version = dv
+            elif dv != prev_dv:
+                cur = db_local.connection.execute(
+                    "SELECT unique_id FROM systems"
+                )
+                with self.__lock:
+                    self.__keys = {str(r[0]) for r in cur.fetchall()}
+                    self.__disk_sig = self._disk_sig()
+                self.__local.data_version = dv
+                return
+        sig = self._disk_sig()
+        if sig == self.__disk_sig:
+            return
+        with self.__session() as db:
+            assert db.connection is not None  # noqa: S101
+            cur = db.connection.execute("SELECT unique_id FROM systems")
+            keys = {str(r[0]) for r in cur.fetchall()}
+        with self.__lock:
+            self.__keys = keys
+            self.__disk_sig = self._disk_sig()
 
     def __connect(self) -> SQLite3Database:
         if self.__read_only:
@@ -240,11 +312,13 @@ class AseSqliteDB(DatabaseABC):
 
     @override
     def __len__(self) -> int:
+        self._ensure_fresh_keys()
         with self.__lock:
             return len(self.__keys)
 
     @override
     def _contains(self, key: str) -> bool:
+        self._ensure_fresh_keys()
         with self.__lock:
             if key in self.__keys:
                 return True
@@ -257,6 +331,7 @@ class AseSqliteDB(DatabaseABC):
         key_list = list(dict.fromkeys(keys))
         if not key_list:
             return set()
+        self._ensure_fresh_keys()
         with self.__lock:
             found = {k for k in key_list if k in self.__keys}
             if self.single_writer or len(found) == len(key_list):
@@ -309,8 +384,11 @@ class AseSqliteDB(DatabaseABC):
                     db.change_count = 0
                     db._delete(db.connection.cursor(), ids, tables=table_names)
                     deleted += len(uids)
-                    self.__keys.difference_update(uids)
                 db.connection.commit()
+                # Only drop cached keys once the deletion is durable so a
+                # rolled-back delete never desynchronizes the key cache.
+                self.__keys.difference_update(keys)
+                self.__disk_sig = self._disk_sig()
             except BaseException:
                 with contextlib.suppress(Exception):
                     db.connection.rollback()
@@ -326,6 +404,7 @@ class AseSqliteDB(DatabaseABC):
             db.connection.commit()
             db.connection.execute("PRAGMA wal_checkpoint(TRUNCATE)")
             db.connection.execute("VACUUM")
+            self.__disk_sig = self._disk_sig()
 
     @override
     def query(
@@ -350,8 +429,23 @@ class AseSqliteDB(DatabaseABC):
             clauses.append("energy IS NOT NULL AND energy <= ?")
             params.append(float(energy_max))
         if formula is not None:
-            clauses.append("unique_id LIKE ?")
-            params.append(f"{formula}-%")
+            # Keys are not guaranteed to start with the formula, so prefilter
+            # on ASE's ``species`` table (exact per-element counts plus the
+            # number of distinct elements); ``g.formula`` is still verified.
+            species = _formula_species_counts(formula)
+            if species is not None:
+                clauses.append("natoms = ?")
+                params.append(sum(species.values()))
+                for z_el, cnt in sorted(species.items()):
+                    clauses.append(
+                        "id IN (SELECT id FROM species WHERE Z = ? AND n = ?)"
+                    )
+                    params.extend([z_el, cnt])
+                clauses.append(
+                    "(SELECT COUNT(*) FROM species s "
+                    "WHERE s.id = systems.id) = ?"
+                )
+                params.append(len(species))
         where = f" WHERE {' AND '.join(clauses)}" if clauses else ""
         with self.__session() as db:
             assert db.connection is not None  # noqa: S101
@@ -375,6 +469,7 @@ class AseSqliteDB(DatabaseABC):
 
     @override
     def __iter__(self) -> Iterator[str]:
+        self._ensure_fresh_keys()
         with self.__lock:
             keys = sorted(self.__keys)
         return iter(keys)
@@ -384,7 +479,12 @@ class AseSqliteDB(DatabaseABC):
         if not self._contains(key):
             raise KeyError(key)
         with self.__session() as db:
-            return self.__row2atoms(db.get(unique_id=key))
+            try:
+                return self.__row2atoms(db.get(unique_id=key))
+            except KeyError:
+                with self.__lock:
+                    self.__keys.discard(key)
+                raise
 
     @override
     def get_graph(
@@ -428,6 +528,8 @@ class AseSqliteDB(DatabaseABC):
                 for key in chunk:
                     row_id = id_map.get(key)
                     if row_id is None:
+                        with self.__lock:
+                            self.__keys.discard(key)
                         raise KeyError(key)
                     atoms = self.__row2atoms(db._get_row(row_id))
                     out[key] = cls.from_ase(atoms, parse_bonds=None)
@@ -457,6 +559,10 @@ class AseSqliteDB(DatabaseABC):
             assert db.connection is not None  # noqa: S101 - type narrowing
             table_names = db._get_external_table_names() + all_tables[::-1]
             try:
+                # Acquire write lock immediately so concurrent WAL writers wait
+                # on busy_timeout instead of deadlocking on read->write upgrade.
+                if not db.connection.in_transaction:
+                    db.connection.execute("BEGIN IMMEDIATE")
                 for key, value in items:
                     # Keep ASE's managed_connection from auto-committing
                     # mid-batch every 5000 writes.
@@ -510,3 +616,4 @@ class AseSqliteDB(DatabaseABC):
                     db.connection.rollback()
                 raise
             self.__keys.update(key for key, _ in items)
+            self.__disk_sig = self._disk_sig()

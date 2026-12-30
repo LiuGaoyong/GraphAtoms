@@ -279,7 +279,9 @@ for key in db:
     print(key, stored.formula)
 ```
 
-Supported formats: `dict` (default), `folder`/`dir`, `hdf5`/`h5`, `sqlite`.
+Supported formats: `dict` (default), `folder`/`dir`, `hdf5`/`h5`,
+`packed_h5`/`packed_hdf5`, `sqlite`. Pass `read_only=True` to `get_db()` to
+open existing `sqlite`, `hdf5`, or `packed_h5` databases strictly read-only.
 Records can be read directly as `SysGraph` subclasses via
 `db.get_graph(key, cls=System)` / `db.get_many_graphs(keys)` without an
 `Atoms` round-trip, or via `db[key]` as ASE `Atoms` (all backends preserve
@@ -522,7 +524,7 @@ version combinations:
 
 | [`graphatoms`](https://pypi.org/project/graphatoms/#history) | Python | [`arrayff`](https://pypi.org/project/arrayff/#history) | Notes |
 | --- | --- | --- | --- |
-| `4.2.0` | `3.12 - 3.13` | `>=0.4.0` (optional) | Standalone with built-in MIC & local parallel; prefers `arrayff.neighbors` & `arrayff.parallel` automatically when `arrayff>=0.4.0` is installed |
+| `4.2.0 - 4.2.1` | `3.12 - 3.13` | `>=0.4.0` (optional) | Standalone with built-in MIC & local parallel; prefers `arrayff.neighbors` & `arrayff.parallel` automatically when `arrayff>=0.4.0` is installed |
 | `4.1.0` | `3.12 - 3.13` | `0.2.0 - 0.3.0` | Compact `int32` subgraph matching and two-level local BLISS motifs |
 | `4.0.0` | `3.12 - 3.13` | `0.2.0 - 0.3.0` | BLISS canonical DB key and module layout overhaul |
 | `3.1.0 - 3.1.1` | `3.12 - 3.13` | `0.0.1 - 0.1.0` | First `graphatoms` release depending on `arrayff` |

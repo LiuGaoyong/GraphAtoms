@@ -10,6 +10,8 @@ never reused between repetitions):
 * ``bliss``            ``System.get_canonical_key("bliss")``
 * ``site_core``        ``System.get_site_core()`` (``hash`` warmed first)
 * ``update_geometry``  ``System.update_geometry(positions + 0.01)``
+* ``itlee_rows``       ``itlee_check_rows`` on a 12-atom pattern vs
+  ``max(2000, 2 * n)`` candidate rows
 
 Inputs are Pt(111) slabs with 10 A vacuum: 100, 1000 and 10000 atoms.
 
@@ -37,6 +39,7 @@ import time
 from collections.abc import Callable
 from typing import Any
 
+import numpy as np
 from ase import Atoms
 from ase.build import fcc111
 
@@ -55,6 +58,7 @@ SCENARIOS = (
     "bliss",
     "site_core",
     "update_geometry",
+    "itlee_rows",
 )
 
 
@@ -100,6 +104,14 @@ def _setup(name: str, inp: _Inputs) -> Callable[[], object]:
     if name == "update_geometry":
         new_positions = s.positions + 0.01
         return lambda: s.update_geometry(new_positions)
+    if name == "itlee_rows":
+        from graphatoms.geometry.itlee import itlee_check_rows
+
+        rng = np.random.default_rng(0)
+        ref = np.asarray(inp.atoms.positions[:12], dtype=float).copy()
+        m = max(2000, 2 * inp.n)
+        cur = ref[None, :, :] + rng.normal(0.0, 0.02, size=(m, 12, 3))
+        return lambda: itlee_check_rows(ref, cur, delta=0.35)
     raise ValueError(f"Unknown scenario: {name}")
 
 

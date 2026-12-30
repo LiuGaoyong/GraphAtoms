@@ -62,11 +62,12 @@ def migrate_keys(
         raise ValueError("src and dst must be different paths.")
     if dst_path.exists():
         raise FileExistsError(f"{dst_path} already exists.")
+    ro_formats = ("sqlite", "hdf5", "h5", "packed_h5", "packed_hdf5")
     old = get_db(
         format=format,
         path=src_path,
         append=True,
-        read_only=(format.lower() == "sqlite"),
+        read_only=format.lower() in ro_formats,
     )
     new = get_db(
         format=format,
@@ -83,9 +84,7 @@ def migrate_keys(
         for old_key in list(old):
             atoms = old[old_key]
             has_pair = atoms.info.get("pair") is not None
-            is_gas = (
-                atoms.info.get("sticking") is not None and not atoms.pbc.any()
-            )
+            is_gas = atoms.info.get("sticking") is not None
             target_cls: type[SysGraph] = Gas if is_gas else SysGraph
             value = target_cls.from_ase(
                 atoms, parse_bonds=None if has_pair else parse_bonds

@@ -87,15 +87,15 @@ def _restrict_target_sysgraph(
             if np.any(keep):
                 sub_pair = np.column_stack([u[keep], v[keep]]).astype(np.int32)
     dct: dict[str, Any] = {
-        "numbers": np.asarray(target.numbers)[idxs],
-        "positions": np.asarray(target.positions)[idxs],
+        "numbers": np.asarray(target.numbers, dtype=np.int32)[idxs],
+        "positions": np.asarray(target.positions, dtype=np.float64)[idxs],
     }
-    if sub_pair is not None:
+    if sub_pair is not None and len(sub_pair):
         dct["pair"] = sub_pair
     if target.cell is not None and target.pbc is not None:
         dct["cell"] = target.cell
         dct["pbc"] = target.pbc
-    return sysgraph_cls.from_dict(dct, parse_bonds=None)
+    return sysgraph_cls._build_validated(dct)
 
 
 def _dedup_metric_sites(
@@ -261,12 +261,17 @@ def _dispatch_get_match_mode(
             indptr, csr_idx = target._neighbor_csr()
             subset_idxs, _ = k_hop_neighbors(must_idxs, diam, indptr, csr_idx)
         elif (
-            getattr(pattern, "positions", None) is not None
+            use_itlee
+            and tolerance is not None
+            and float(tolerance) > 0.0
+            and getattr(pattern, "positions", None) is not None
             and getattr(target, "positions", None) is not None
             and pattern.natoms >= 2
         ):
-            # Disconnected co-adsorbate pattern: use PBC-aware spatial radius
-            # around must_intersect instead of scanning the full surface.
+            # Disconnected co-adsorbate pattern under ITLEE: use PBC-aware
+            # spatial radius around must_intersect instead of scanning the
+            # full surface. Pure topological matching (use_itlee=False) keeps
+            # the full target scope so distant components are not clipped.
             from graphatoms.geometry.neighbors import (
                 MICKDTree,
                 displacements_mic,

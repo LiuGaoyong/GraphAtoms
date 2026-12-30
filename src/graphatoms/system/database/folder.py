@@ -28,6 +28,24 @@ def _shard_bucket(token: str) -> str:
     return (cleaned + "__")[:2]
 
 
+def _exact_disk_name(path: Path) -> str | None:
+    """Return the exact on-disk entry name (case-preserving on APFS/NTFS)."""
+    try:
+        with os.scandir(path.parent) as it:
+            target = path.name
+            target_fold = target.casefold()
+            matched_fold: str | None = None
+            for entry in it:
+                name = entry.name
+                if name == target:
+                    return name
+                if matched_fold is None and name.casefold() == target_fold:
+                    matched_fold = name
+            return matched_fold
+    except OSError:
+        return None
+
+
 def _is_safe_key(key: object) -> bool:
     """Return True when ``key`` is a single safe filename stem."""
     if not isinstance(key, str) or not key:
@@ -247,12 +265,9 @@ class DirDB(DatabaseABC):
         for d in depths:
             cand = self._path_for_depth(key, d)
             if cand.exists():
-                # Guard against case-insensitive filesystems returning a
-                # differently-cased sibling file for `cand.exists()`.
-                try:
-                    actual_name = cand.resolve().name
-                except OSError:
-                    actual_name = cand.name
+                # Guard against case-insensitive filesystems (e.g. macOS APFS)
+                # returning a differently-cased sibling for `cand.exists()`.
+                actual_name = _exact_disk_name(cand)
                 if actual_name != cand.name:
                     continue
                 with self.__lock:
@@ -398,10 +413,13 @@ class DirDB(DatabaseABC):
         return dict(zip(keys, vals, strict=True))
 
     def _write_npz_atomic(self, target: Path, value: SysGraph) -> None:
-        if not self.__compress:
-            value.write_npz(target)
-            return
-        payload = value.to_dict(exclude_none=True, exclude_computed_fields=True)
+        payload = value.to_dict(
+            exclude_none=True,
+            exclude_computed_fields=True,
+            numpy_convert_to_list=False,
+            numpy_ndarray_compatible=True,
+        )
+        func = np.savez_compressed if self.__compress else np.savez
         fd, tmp_name = tempfile.mkstemp(
             prefix=f".{target.name}.tmp.",
             suffix=".npz",
@@ -411,7 +429,7 @@ class DirDB(DatabaseABC):
         tmp_path = Path(tmp_name)
         try:
             with tmp_path.open("wb") as fh:
-                np.savez_compressed(fh, **payload)
+                func(fh, allow_pickle=False, **payload)
             os.replace(tmp_path, target)
         except BaseException:
             with contextlib.suppress(OSError):
@@ -431,11 +449,8 @@ class DirDB(DatabaseABC):
             old_path = self.__key_paths.get(key)
             # Detect case-insensitive filesystem collisions with a distinct key.
             if target.exists():
-                try:
-                    actual_name = target.resolve().name
-                except OSError:
-                    actual_name = target.name
-                if actual_name != target.name:
+                actual_name = _exact_disk_name(target)
+                if actual_name is not None and actual_name != target.name:
                     raise ValueError(
                         f"Key {key!r} collides case-insensitively with "
                         f"existing file {actual_name!r}."

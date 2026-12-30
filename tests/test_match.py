@@ -67,3 +67,76 @@ def test_match_backends_agree(p: Path, sys: System) -> None:
 
 if __name__ == "__main__":
     pytest.main([__file__, "-v", "-s"])
+
+
+def test_match_itlee_rejects_flipped_normal_on_small_periodic_slab() -> None:
+    from ase import Atoms
+    from ase.build import fcc111
+
+    from graphatoms.system import Cluster, System
+    from graphatoms.system.itlee_match import match_itlee
+
+    # A 2x2 slab triggers the boundary rescue path; the flipped normal must be
+    # rejected rather than rescued.
+    slab_atoms = fcc111("Pt", size=(2, 2, 3), vacuum=10.0)
+    top = int(np.argmax(slab_atoms.positions[:, 2]))
+    top_xy = slab_atoms.positions[top, :2]
+    top_z = float(slab_atoms.positions[top, 2])
+    slab_atoms += Atoms("O", positions=[[top_xy[0], top_xy[1], top_z + 1.85]])
+    slab = System.from_ase(slab_atoms)
+    cl = Cluster.from_select(
+        slab, [len(slab) - 1], max_moved_threshold=3.5, env_threshold=3.5
+    )
+    accepted = match_itlee(
+        cl,
+        slab,
+        tolerance=0.25,
+        normal_ref=[0.0, 0.0, 1.0],
+        normal_cur=[0.0, 0.0, 1.0],
+        max_normal_angle=30.0,
+    )
+    assert isinstance(accepted, np.ndarray) and len(accepted) >= 1
+    rejected = match_itlee(
+        cl,
+        slab,
+        tolerance=0.25,
+        normal_ref=[0.0, 0.0, 1.0],
+        normal_cur=[0.0, 0.0, -1.0],
+        max_normal_angle=30.0,
+    )
+    assert rejected is None
+
+
+def test_match_local_itlee_matches_linear_molecule() -> None:
+    from ase import Atoms
+
+    from graphatoms.system.itlee_match import match_local_itlee
+
+    co2 = Atoms(
+        "OCO",
+        positions=[[-1.16, 0.0, 0.0], [0.0, 0.0, 0.0], [1.16, 0.0, 0.0]],
+    )
+    theta = np.deg2rad(37.0)
+    rot = np.array(
+        [
+            [np.cos(theta), -np.sin(theta), 0.0],
+            [np.sin(theta), np.cos(theta), 0.0],
+            [0.0, 0.0, 1.0],
+        ]
+    )
+    co2_rot = co2.positions @ rot.T + np.array([3.0, 4.0, 5.0])
+    target_atoms = Atoms(
+        "OCOPtPt",
+        positions=np.vstack([co2_rot, [[3.0, 4.0, 2.2], [5.5, 4.0, 2.2]]]),
+    )
+    hit = match_local_itlee(
+        co2,
+        target_atoms,
+        center=np.array([3.0, 4.0, 5.0]),
+        radius=3.5,
+        delta=0.1,
+    )
+    assert hit is not None
+    idxs, res = hit
+    assert set(idxs.tolist()) == {0, 1, 2}
+    assert res.rmsd < 1e-6

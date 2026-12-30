@@ -159,3 +159,88 @@ def test_dictdb_zero_copy_get_graph() -> None:
     db.add(g)
     key = db.key_of(g)
     assert db.get_graph(key, cls=Gas) is g
+
+
+def test_packed_h5_sees_external_deletes_and_guards_compact_across_threads(
+    tmp_path: Path,
+) -> None:
+    import threading
+
+    from ase.build import molecule
+
+    from graphatoms.system import SysGraph
+    from graphatoms.system.database import get_db
+
+    pytest.importorskip("h5py")
+    p = tmp_path / "packed.h5"
+    db1 = get_db("packed_h5", p, single_writer=False, compression=None)
+    g1 = SysGraph.from_ase(molecule("H2O"))
+    g2 = SysGraph.from_ase(molecule("CO"))
+    k1, k2 = db1.key_of(g1), db1.key_of(g2)
+    db1.add(g1)
+    db1.add(g2)
+
+    db2 = get_db("packed_h5", p, single_writer=False)
+    assert len(db2) == 2
+    assert db2.delete(k1) == 1
+    assert k1 not in db1
+    assert len(db1) == 1
+    assert k2 in db1
+
+    entered = threading.Event()
+    release = threading.Event()
+
+    def _reader() -> None:
+        with db1.session("r"):
+            entered.set()
+            release.wait(timeout=5.0)
+
+    t = threading.Thread(target=_reader)
+    t.start()
+    try:
+        assert entered.wait(timeout=5.0)
+        with pytest.raises(RuntimeError, match="session"):
+            db1.compact()
+    finally:
+        release.set()
+        t.join(timeout=5.0)
+    db1.compact()
+    assert k2 in db1
+    db1.close()
+    db2.close()
+
+
+def test_packed_h5_failed_write_rolls_back_all_datasets(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from ase.build import molecule
+
+    from graphatoms.system import SysGraph
+    from graphatoms.system.database import get_db
+    from graphatoms.system.database import packed_h5 as ph5_mod
+
+    pytest.importorskip("h5py")
+    g_h2o = SysGraph.from_ase(molecule("H2O"))
+    g_co = SysGraph.from_ase(molecule("CO"))
+    p = tmp_path / "rollback.h5"
+    db_rb = get_db("packed_h5", p)
+    db_rb.put("ok0", g_h2o)
+    orig_append = ph5_mod._append_1d
+    calls = {"n": 0}
+
+    def _failing_append(ds: object, vals: np.ndarray) -> tuple[int, int]:
+        calls["n"] += 1
+        if calls["n"] == 12:
+            raise OSError("simulated disk full")
+        return orig_append(ds, vals)
+
+    monkeypatch.setattr(ph5_mod, "_append_1d", _failing_append)
+    with pytest.raises(OSError, match="simulated disk full"):
+        db_rb.put("broken", g_co)
+    monkeypatch.setattr(ph5_mod, "_append_1d", orig_append)
+    db_rb.close()
+
+    db_reopen = get_db("packed_h5", p)
+    assert list(db_reopen) == ["ok0"]
+    assert db_reopen.get_graph("ok0").formula == g_h2o.formula
+    db_reopen.close()

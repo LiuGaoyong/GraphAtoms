@@ -59,3 +59,36 @@ def test_spin_default_and_override() -> None:
     assert Gas.from_molecule("O2").total_spin == 1.0
     assert Gas.from_molecule("H2O").total_spin == 0.0
     assert Gas.from_molecule("H2O", spin=0.5).total_spin == 0.5
+
+
+def test_gas_drop_low_frequency_lowers_entropy_vs_clamp() -> None:
+    from ase.build import molecule
+
+    from graphatoms.system import Gas
+
+    g_h2o = Gas.from_ase(molecule("H2O")).update_energetics(
+        energy=-10.0, fmax=0.0, frequencies=np.array([20.0, 1600.0, 3600.0])
+    )
+    s_clamp = g_h2o.get_entropy(
+        fqmin=100.0, temp=300.0, low_freq_treatment="clamp"
+    )
+    s_drop = g_h2o.get_entropy(
+        fqmin=100.0, temp=300.0, low_freq_treatment="drop"
+    )
+    # Dropping the 20 cm^-1 mode strictly lowers vib entropy vs clamping.
+    assert s_drop < s_clamp
+
+
+def test_non_finite_frequencies_raise() -> None:
+    from ase.build import molecule
+
+    from graphatoms.system import SysGraph
+
+    bad = SysGraph.from_ase(
+        molecule("CO"),
+        energy=-5.0,
+        fmax=0.0,
+        frequencies=np.array([np.nan, 2000.0]),
+    )
+    with pytest.raises(ValueError, match="finite"):
+        bad.get_entropy(fqmin=50.0, temp=300.0)

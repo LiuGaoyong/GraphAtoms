@@ -84,3 +84,41 @@ def test_bond_list(method: str, name: str) -> None:
             else:
                 raise e
         print("====================================================")
+
+
+def test_linear_molecule_centres_are_outer_with_resolution_floor() -> None:
+    import numpy as np
+
+    from graphatoms.geometry import atom_exposure_fraction
+    from graphatoms.geometry.inner_outer import _LINEAR_EXPOSURE_FLOOR
+    from graphatoms.system import System
+    from graphatoms.system._tags import _build_symmetric_csr
+
+    assert pytest.approx(1e-3) == _LINEAR_EXPOSURE_FLOOR
+    for name in ("CO2", "HCN", "C2H2"):
+        sys_mol = System.from_ase(
+            molecule(name),
+            parse_bonds={"method": "raw"},
+            parse_atoms_is_outer_or_not=True,
+        )
+        assert sys_mol.is_outer is not None
+        assert bool(np.all(sys_mol.is_outer))
+
+    co2 = System.from_ase(molecule("CO2"), parse_bonds={"method": "raw"})
+    exposure = atom_exposure_fraction(
+        numbers=co2.numbers,
+        geometry=co2.positions,
+        adjacency_csr_symmetric=_build_symmetric_csr(co2.P, co2.natoms),
+    )
+    centre = int(np.flatnonzero(co2.numbers == 6)[0])
+    assert exposure[centre] == pytest.approx(_LINEAR_EXPOSURE_FLOOR)
+
+    # Periodic bulk atoms remain inner.
+    cu_bulk = bulk("Cu", "fcc", a=3.6, cubic=True).repeat((2, 2, 2))
+    sys_bulk = System.from_ase(
+        cu_bulk,
+        parse_bonds={"method": "raw"},
+        parse_atoms_is_outer_or_not=True,
+    )
+    assert sys_bulk.is_outer is not None
+    assert not bool(np.any(sys_bulk.is_outer))

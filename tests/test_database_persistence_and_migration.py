@@ -191,3 +191,188 @@ def test_migrate_from_previous_release(tmp_path, fmt, name) -> None:
         np.testing.assert_allclose(got.positions, v.positions)
         assert got.energy == pytest.approx(1.0)
     assert old_path.exists()  # the source is left untouched
+
+
+def test_hdf5_and_sqlite_see_external_deletes(tmp_path: Path) -> None:
+    from ase.build import molecule
+
+    from graphatoms.system import SysGraph
+    from graphatoms.system.database import get_db
+
+    pytest.importorskip("h5py")
+    g1 = SysGraph.from_ase(molecule("H2O"))
+    g2 = SysGraph.from_ase(molecule("CO"))
+    for fmt, fname in (("hdf5", "a.h5"), ("sqlite", "a.db")):
+        p = tmp_path / fname
+        d1 = get_db(fmt, p, single_writer=False)
+        k1, k2 = d1.key_of(g1), d1.key_of(g2)
+        d1.add(g1)
+        d1.add(g2)
+        d2 = get_db(fmt, p, single_writer=False)
+        assert d2.delete(k1) == 1
+        assert k1 not in d1
+        assert len(d1) == 1
+        assert k2 in d1
+        d1.close()
+        d2.close()
+
+
+def test_dirdb_uncompressed_npz_and_case_collision_guard(
+    tmp_path: Path,
+) -> None:
+    import zipfile
+
+    from ase.build import molecule
+
+    from graphatoms.system import SysGraph
+    from graphatoms.system.database import get_db
+
+    g1 = SysGraph.from_ase(molecule("H2O"))
+    g2 = SysGraph.from_ase(molecule("CO"))
+    dir_p = tmp_path / "dir_uncomp"
+    ddb = get_db("folder", dir_p, compress=False)
+    k_d = ddb.key_of(g1)
+    ddb.add(g1)
+    npz_files = list(dir_p.rglob("*.npz"))
+    assert len(npz_files) == 1
+    with zipfile.ZipFile(npz_files[0]) as zf:
+        assert all(
+            info.compress_type == zipfile.ZIP_STORED for info in zf.infolist()
+        )
+    assert k_d in ddb
+
+    probe = tmp_path / "case_probe_abc"
+    probe.write_text("x", encoding="utf-8")
+    if (tmp_path / "CASE_PROBE_ABC").exists():
+        ddb.put("CO-deadbeef", g2)
+        with pytest.raises(ValueError, match="case-insensitively"):
+            ddb.put("Co-deadbeef", g1)
+    ddb.close()
+
+
+def test_get_db_read_only_hdf5_and_warning_backends(tmp_path: Path) -> None:
+    from ase.build import molecule
+
+    from graphatoms.system import SysGraph
+    from graphatoms.system.database import get_db
+
+    pytest.importorskip("h5py")
+    g1 = SysGraph.from_ase(molecule("H2O"))
+    g2 = SysGraph.from_ase(molecule("CO"))
+    p = tmp_path / "ro.h5"
+    with pytest.raises(FileNotFoundError):
+        get_db("hdf5", p, read_only=True)
+    assert not p.exists()
+
+    rw = get_db("hdf5", p)
+    k1 = rw.key_of(g1)
+    rw.add(g1)
+    rw.close()
+    before = p.stat().st_mtime_ns
+
+    ro = get_db("hdf5", p, read_only=True)
+    assert list(ro) == [k1]
+    assert ro.get_graph(k1).formula == g1.formula
+    with pytest.raises(PermissionError):
+        ro.add(g2)
+    with pytest.raises(PermissionError):
+        ro.delete(k1)
+    with pytest.raises(PermissionError):
+        ro.compact()
+    with pytest.raises(PermissionError), ro.session("a"):
+        pass
+    ro.close()
+    assert p.stat().st_mtime_ns == before
+
+    # Backends without read-only support warn instead of raising.
+    with pytest.warns(UserWarning, match="read_only"):
+        get_db("dict", read_only=True)
+    with pytest.warns(UserWarning, match="read_only"):
+        get_db("folder", tmp_path / "dir_ro", read_only=True)
+
+
+def test_migrate_keys_preserves_periodic_gas_metadata(tmp_path: Path) -> None:
+    from ase import Atoms
+
+    from graphatoms.system import Gas
+    from graphatoms.system.database import get_db, migrate_keys
+
+    src_p = tmp_path / "src_gas.db"
+    dst_p = tmp_path / "dst_gas.db"
+    src_db = get_db("sqlite", src_p)
+    per_o2 = Gas.from_ase(
+        Atoms(
+            "O2",
+            positions=[[0.0, 0.0, 0.0], [1.21, 0.0, 0.0]],
+            cell=[15.0, 15.0, 15.0],
+            pbc=True,
+        ),
+        symmetry_number=2,
+        spin=1.0,
+    )
+    src_db.add(per_o2)
+    src_db.close()
+    migrate_keys(src_p, dst_p, "sqlite")
+    dst_db = get_db("sqlite", dst_p)
+    keys = list(dst_db)
+    assert len(keys) == 1
+    restored = dst_db.get_graph(keys[0], cls=Gas)
+    assert restored.symmetry_number == 2
+    assert restored.spin == 1.0
+    dst_db.close()
+
+
+def test_query_formula_matches_custom_keys(tmp_path: Path) -> None:
+    from ase.build import molecule
+
+    from graphatoms.system import SysGraph
+    from graphatoms.system.database import get_db
+
+    pytest.importorskip("h5py")
+    g_h2o = SysGraph.from_ase(molecule("H2O"))
+    g_co = SysGraph.from_ase(molecule("CO"))
+    g_ch4 = SysGraph.from_ase(molecule("CH4"))
+    g_h2o2 = SysGraph.from_ase(molecule("H2O2"))
+    for fmt, fname in (("sqlite", "q.db"), ("packed_h5", "q.h5")):
+        db = get_db(fmt, tmp_path / fname)
+        db.put("custom_water_entry", g_h2o)
+        db.put("custom_co_entry", g_co)
+        db.put("custom_methane_entry", g_ch4)
+        db.put("custom_peroxide_entry", g_h2o2)
+        hits = db.query(formula=g_h2o.formula)
+        assert [k for k, _ in hits] == ["custom_water_entry"]
+        # Same atom count but different composition never matches.
+        assert [k for k, _ in db.query(formula="H2O2")] == [
+            "custom_peroxide_entry"
+        ]
+        assert db.query(formula="Xx9") == []
+        db.close()
+
+
+def test_sqlite_failed_delete_keeps_key_cache(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from ase.build import molecule
+    from ase.db.sqlite import SQLite3Database
+
+    from graphatoms.system import SysGraph
+    from graphatoms.system.database import get_db
+
+    g1 = SysGraph.from_ase(molecule("H2O"))
+    db = get_db("sqlite", tmp_path / "del.db", single_writer=True)
+    k1 = db.key_of(g1)
+    db.add(g1)
+
+    def _boom(*args: object, **kwargs: object) -> None:
+        raise OSError("simulated delete failure")
+
+    monkeypatch.setattr(SQLite3Database, "_delete", _boom)
+    with pytest.raises(OSError, match="simulated delete failure"):
+        db.delete(k1)
+    monkeypatch.undo()
+    # The rolled-back delete must not drop the key from the trusted cache.
+    assert k1 in db
+    assert db.get_graph(k1).formula == g1.formula
+    assert db.delete(k1) == 1
+    assert k1 not in db
+    db.close()

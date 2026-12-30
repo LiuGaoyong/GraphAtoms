@@ -243,3 +243,73 @@ def test_energetics_nan_fixatoms_fmax_smarts_frozen_cache_and_parser() -> None:
         Atoms,
     )
     assert isinstance(parsed_atoms, Atoms) and len(parsed_atoms) == 3
+
+
+def test_zero_bond_system_marks_all_atoms_outer() -> None:
+    lone = System.from_ase(
+        Atoms("Ar", positions=[[0.0, 0.0, 0.0]]),
+        parse_atoms_is_outer_or_not=True,
+    )
+    assert lone.pair is None
+    assert lone.is_outer is not None and bool(np.all(lone.is_outer))
+
+
+def test_cluster_updates_preserve_external_coordination() -> None:
+    slab111 = System.from_ase(fcc111("Pt", size=(3, 3, 3), vacuum=10.0))
+    cl = Cluster.from_select(
+        slab111, [len(slab111) - 1], max_moved_threshold=3.5, env_threshold=4.5
+    )
+    assert cl.coordination is not None
+    cl_upd = cl.update_geometry(cl.positions + 1e-4)
+    assert cl_upd.coordination is not None
+    assert np.array_equal(cl_upd.coordination, cl.coordination)
+    co = molecule("CO")
+    co.translate(cl.positions[0] + np.array([0.0, 0.0, 8.0]))
+    cl_ads_fb = cl.update_adsorption(co, local_update=False)
+    assert cl_ads_fb.coordination is not None
+    assert np.array_equal(cl_ads_fb.coordination[: len(cl)], cl.coordination)
+
+
+def test_update_geometry_rejects_negative_coordination() -> None:
+    slab111 = System.from_ase(fcc111("Pt", size=(3, 3, 3), vacuum=10.0))
+    cl = Cluster.from_select(
+        slab111, [len(slab111) - 1], max_moved_threshold=3.5, env_threshold=4.5
+    )
+    # Stored coordination smaller than the internal bond count is
+    # inconsistent; breaking bonds must raise instead of clamping to 0.
+    broken = cl.model_copy(
+        update={"coordination": np.zeros(len(cl), dtype=np.uint8)}
+    )
+    center = cl.positions.mean(axis=0)
+    with pytest.raises(ValueError, match="negative"):
+        broken.update_geometry(center + 3.0 * (cl.positions - center))
+
+
+def test_gas_is_outer_stays_false_through_mutations() -> None:
+    g_o2 = Gas.from_molecule("O2").model_copy(
+        update={"is_outer": np.zeros(2, dtype=bool)}
+    )
+    g_moved = g_o2.update_geometry(g_o2.positions + 0.01)
+    assert g_moved.is_outer is not None and not bool(np.any(g_moved.is_outer))
+    g_added = g_o2.update_adsorption(Atoms("H", positions=[[0.0, 0.0, 2.0]]))
+    assert g_added.is_outer is not None and not bool(np.any(g_added.is_outer))
+    g_rem = g_added.remove_atoms([2])
+    assert g_rem.is_outer is not None and not bool(np.any(g_rem.is_outer))
+
+
+def test_local_update_without_bond_parsing_refreshes_is_outer() -> None:
+    slab = System.from_ase(
+        fcc111("Pt", size=(3, 3, 4), vacuum=10.0),
+        parse_atoms_is_outer_or_not=True,
+    )
+    stale = slab.model_copy(update={"is_outer": np.zeros(len(slab), bool)})
+    pos = slab.positions.copy()
+    pos[0, 2] += 0.05
+    upd = stale.update_local_geometry(pos, [0], parse_bonds=None)
+    assert upd.is_outer is not None
+    # Positions moved, so the stale all-False mask must be recomputed.
+    assert bool(np.any(upd.is_outer))
+    kept = stale.update_local_geometry(
+        pos, [0], parse_bonds=None, update_is_outer=False
+    )
+    assert kept.is_outer is not None and not bool(np.any(kept.is_outer))

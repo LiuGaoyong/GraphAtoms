@@ -310,3 +310,27 @@ def test_sasa_coincident_atoms_unsorted_radii_relaxation_and_periodic_gas() -> (
     )
     fast = adsorption_contact_area(r110, p110, h_ads)
     assert fast == pytest.approx(exact, abs=1e-4)
+
+
+def test_contact_area_invariant_to_slab_shift_and_permutation() -> None:
+    clean = fcc111("Cu", size=(3, 3, 2), vacuum=10.0)
+    clean.pbc = (True, True, False)
+    o_at = Atoms(
+        "O", positions=[clean.positions[-1] + np.array([0.0, 0.0, 1.8])]
+    )
+    ads_base = clean.copy() + o_at
+    ca_base = adsorption_contact_area(clean, ads_base, o_at)
+
+    ads_shift = ads_base.copy()
+    ads_shift.positions += np.array([0.4, -0.3, 0.1])
+    ads_shift.wrap()
+    assert adsorption_contact_area(clean, ads_shift, o_at) == pytest.approx(
+        ca_base, abs=1e-6
+    )
+
+    perm = np.arange(len(clean))
+    perm[:4] = perm[:4][::-1]
+    ads_perm = ads_base[[*list(perm), len(clean)]]
+    assert adsorption_contact_area(clean, ads_perm, o_at) == pytest.approx(
+        ca_base, abs=1e-6
+    )

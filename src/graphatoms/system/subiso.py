@@ -978,6 +978,8 @@ class CatalogMatcher:
                 Any,
                 np.ndarray,
                 np.ndarray,
+                list[int],
+                list[int],
                 tuple[np.ndarray, list[np.ndarray]],
                 tuple[np.ndarray, list[np.ndarray]],
                 frozenset[int] | None,
@@ -1006,7 +1008,32 @@ class CatalogMatcher:
                         )[0]
                         sub_cache[cache_key] = _build_scope(idxs)
                     return sub_cache[cache_key]
-                # Disconnected co-adsorbate pattern: spatial MIC scoping!
+                if not (use_itlee and delta is not None):
+                    cache_key = ("full_must", 0)
+                    if cache_key not in sub_cache:
+                        idxs = np.arange(n_t, dtype=row_dtype)
+                        sub_g = target.get_igraph()
+                        tc_cn = full_cn
+                        tc_z = full_z
+                        lad_cn = build_igraph_lad_groups(tc_cn)
+                        lad_z = build_igraph_lad_groups(tc_z)
+                        must_local = frozenset(
+                            int(x) for x in must_idxs.tolist()
+                        )
+                        sub_cache[cache_key] = (
+                            idxs,
+                            target,
+                            sub_g,
+                            tc_cn,
+                            tc_z,
+                            tc_cn.tolist(),
+                            tc_z.tolist(),
+                            lad_cn,
+                            lad_z,
+                            must_local,
+                        )
+                    return sub_cache[cache_key]
+                # Disconnected co-adsorbate pattern under ITLEE: spatial MIC!
                 nonlocal mic_tree
                 sp_r = max(
                     entry.spatial_span + float(spatial_margin),
@@ -1053,6 +1080,8 @@ class CatalogMatcher:
                     sub_g,
                     tc_cn,
                     tc_z,
+                    tc_cn.tolist(),
+                    tc_z.tolist(),
                     lad_cn,
                     lad_z,
                     None,
@@ -1081,6 +1110,8 @@ class CatalogMatcher:
                 sub_g,
                 tc_cn,
                 tc_z,
+                tc_cn.tolist(),
+                tc_z.tolist(),
                 lad_cn,
                 lad_z,
                 must_local,
@@ -1090,10 +1121,12 @@ class CatalogMatcher:
         for entry in cands:
             (
                 idxs,
-                _sub_sys,
+                sub_sys,
                 sub_g,
                 tc_cn,
                 tc_z,
+                tc_cn_list,
+                tc_z_list,
                 lad_cn,
                 lad_z,
                 must_local,
@@ -1107,33 +1140,51 @@ class CatalogMatcher:
                 *,
                 _entry: _CatalogEntry = entry,
                 _idxs: np.ndarray = idxs,
+                _sub_sys: Any = sub_sys,
                 _sub_g: Any = sub_g,
                 _tc_cn: np.ndarray = tc_cn,
                 _tc_z: np.ndarray = tc_z,
+                _tc_cn_list: list[int] = tc_cn_list,
+                _tc_z_list: list[int] = tc_z_list,
                 _lad_cn: tuple[np.ndarray, list[np.ndarray]] = lad_cn,
                 _lad_z: tuple[np.ndarray, list[np.ndarray]] = lad_z,
                 _must_local: frozenset[int] | None = must_local,
                 _k: int = k,
             ) -> np.ndarray:
                 tc_cur = _tc_z if number_only else _tc_cn
+                tc_list = _tc_z_list if number_only else _tc_cn_list
                 pc_cur = _entry.colors_z if number_only else _entry.colors_cn
                 if not _colors_fit(tc_cur, pc_cur):
                     return np.empty((0, _k), dtype=row_dtype)
+                algo = select_subgraph_algorithm(
+                    tc_cur,
+                    pc_cur,
+                    has_anchor_constraint=_must_local is not None,
+                )
                 uniq, groups = _lad_z if number_only else _lad_cn
-                raw_out, _ = query_igraph(
+                raw_out, honours_induced = query_igraph(
                     _sub_g,
-                    tc_cur.tolist(),
+                    tc_list,
                     _entry.igraph_g,
                     pc_cur,
-                    algorithm="lad",
+                    algorithm=algo,
                     induced=use_ind,
-                    lad_uniq=uniq,
-                    lad_groups=groups,
-                    must_local_set=_must_local,
+                    lad_uniq=uniq if algo == "lad" else None,
+                    lad_groups=groups if algo == "lad" else None,
+                    must_local_set=_must_local if algo == "lad" else None,
                 )
                 if not raw_out:
                     return np.empty((0, _k), dtype=row_dtype)
                 rows_loc = np.asarray(raw_out, dtype=np.int64).reshape(-1, _k)
+                if use_ind and not honours_induced:
+                    rows_loc = _induced_filter(
+                        rows_loc,
+                        _as_pair(_sub_sys.P, len(_idxs), "sub_pair"),
+                        len(_idxs),
+                        _entry.pair,
+                    )
+                    if len(rows_loc) == 0:
+                        return np.empty((0, _k), dtype=row_dtype)
                 rows_g = _idxs[rows_loc]
                 if len(rows_g) > 1:
                     rows_g = rows_g[np.lexsort(rows_g.T[::-1])]

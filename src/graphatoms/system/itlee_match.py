@@ -15,6 +15,7 @@ from graphatoms.geometry.itlee import (
     _normal_orientation_ok,
     _resolve_normal_guard,
     _result_from_permutation,
+    _shortest_arc_rotation,
     _triad_frame,
     itlee_check_rows,
     itlee_equiv,
@@ -124,6 +125,10 @@ def _unwrap_row_boundary_aware(
     pbc: np.ndarray,
     tolerance: float,
     allow_reflection: bool,
+    *,
+    normal_ref: ArrayLike | None = None,
+    normal_cur_row: ArrayLike | None = None,
+    max_normal_angle: float | None = None,
 ) -> tuple[bool, float]:
     """Boundary-aware periodic unwrapping for a single candidate match row.
 
@@ -272,6 +277,9 @@ def _unwrap_row_boundary_aware(
             out[None, :, :],
             tolerance,
             allow_reflection=allow_reflection,
+            normal_ref=normal_ref,
+            normal_cur=normal_cur_row,
+            max_normal_angle=max_normal_angle,
         )
         return bool(valid[0]), float(rmsd[0])
 
@@ -329,7 +337,13 @@ def _unwrap_row_boundary_aware(
         for comp, sh in zip(components[1:], combo, strict=True):
             trials[t_idx, comp] += sh
     valid_arr, rmsd_arr = itlee_check_rows(
-        ref_positions, trials, tolerance, allow_reflection=allow_reflection
+        ref_positions,
+        trials,
+        tolerance,
+        allow_reflection=allow_reflection,
+        normal_ref=normal_ref,
+        normal_cur=normal_cur_row,
+        max_normal_angle=max_normal_angle,
     )
     if np.any(valid_arr):
         ok_rmsds = np.where(valid_arr, rmsd_arr, np.inf)
@@ -405,15 +419,31 @@ def _filter_matches_by_itlee(
 
     results: list[tuple[np.ndarray, float]] = []
     n_rows = len(rows)
+    nc_arr: np.ndarray | None = None
+    nc_is_2d = False
+    if normal_cur is not None:
+        nc_arr = np.asarray(normal_cur, dtype=float)
+        if nc_arr.ndim == 2:
+            if nc_arr.shape != (n_rows, 3):
+                raise ValueError(
+                    f"normal_cur must have shape (3,) or ({n_rows}, 3), "
+                    f"got {nc_arr.shape}."
+                )
+            nc_is_2d = True
     for s in range(0, n_rows, _ITLEE_MATCH_CHUNK):
         e = min(s + _ITLEE_MATCH_CHUNK, n_rows)
         blk = rows[s:e]
+        nc_blk: ArrayLike | None = (
+            nc_arr[s:e] if (nc_is_2d and nc_arr is not None) else normal_cur
+        )
         if enforce_numbers:
             same_z = np.all(target.numbers[blk] == pat_nums, axis=1)
             if not np.any(same_z):
                 continue
             if not np.all(same_z):
                 blk = blk[same_z]
+                if nc_is_2d and isinstance(nc_blk, np.ndarray):
+                    nc_blk = nc_blk[same_z]
         cur_positions = _unwrapped_positions(target, blk, tree)
         valid, rmsd = itlee_check_rows(
             ref_positions,
@@ -421,12 +451,22 @@ def _filter_matches_by_itlee(
             tolerance,
             allow_reflection=allow_reflection,
             normal_ref=normal_ref,
-            normal_cur=normal_cur,
+            normal_cur=nc_blk,
             max_normal_angle=max_normal_angle,
         )
         if need_boundary_rescue:
-            failed = np.flatnonzero(~valid)
+            # Only rescue rows that failed geometric distance, not rows that
+            # passed distance and were rejected by the surface-normal guard.
+            dist_failed = (~valid) & (
+                rmsd * sqrt(n_pattern) > tolerance + 1e-12
+            )
+            failed = np.flatnonzero(dist_failed)
             for idx in failed.tolist():
+                nc_row: ArrayLike | None = (
+                    nc_blk[idx]
+                    if (nc_is_2d and isinstance(nc_blk, np.ndarray))
+                    else nc_blk
+                )
                 v_ok, r_val = _unwrap_row_boundary_aware(
                     raw_pos_all[blk[idx]],
                     ref_positions,
@@ -437,6 +477,9 @@ def _filter_matches_by_itlee(
                     target_pbc,
                     tolerance,
                     allow_reflection,
+                    normal_ref=normal_ref,
+                    normal_cur_row=nc_row,
+                    max_normal_angle=max_normal_angle,
                 )
                 if v_ok:
                     valid[idx] = True
@@ -842,7 +885,12 @@ def match_local_itlee(
             float(delta),
             ambiguous=False,
             allow_reflection=allow_reflection,
+            normal_guard=normal_guard,
         )
+        if normal_guard is not None and not _normal_orientation_ok(
+            empty_res.rotation, *normal_guard
+        ):
+            return None
         return np.empty(0, dtype=np.intp), empty_res
 
     pat_cols = (
@@ -967,10 +1015,6 @@ def match_local_itlee(
         if cands.size == 0:
             return None
         best_c = int(cands[int(np.argmin(np.linalg.norm(disp[cands], axis=1)))])
-        if normal_guard is not None and not _normal_orientation_ok(
-            np.eye(3), *normal_guard
-        ):
-            return None
         res1 = _result_from_permutation(
             pat_pos,
             local_pos[[best_c]],
@@ -978,7 +1022,12 @@ def match_local_itlee(
             float(delta),
             ambiguous=False,
             allow_reflection=allow_reflection,
+            normal_guard=normal_guard,
         )
+        if normal_guard is not None and not _normal_orientation_ok(
+            res1.rotation, *normal_guard
+        ):
+            return None
         return np.array([int(j_orig[best_c])], dtype=np.intp), res1
 
     if k == 2:
@@ -1001,6 +1050,7 @@ def match_local_itlee(
                     float(delta),
                     ambiguous=False,
                     allow_reflection=allow_reflection,
+                    normal_guard=normal_guard,
                 )
                 if (
                     res2.is_valid
@@ -1051,8 +1101,73 @@ def match_local_itlee(
     areas[a] = 0.0
     areas[b] = 0.0
     max_area = float(np.max(areas))
+    tol = sqrt(2.0) * float(delta) + 1e-12
+    d_ab = float(d_ref[a, b])
+    color_blocks = [
+        (np.flatnonzero(pat_cols == col), np.flatnonzero(local_cols == col))
+        for col in u_pc
+    ]
+    a_cands = np.flatnonzero(local_cols == pat_cols[a])
+    b_cmask = local_cols == pat_cols[b]
+
     if max_area < 1e-5:
-        return None
+        # Collinear pattern (e.g. CO2, C2H2, N2O): 2-point principal-axis
+        # alignment + rectangular Hungarian assignment + Kabsch verification.
+        n_ab = float(np.linalg.norm(v_ab))
+        if n_ab < 1e-7:
+            return None
+        dir_ref = v_ab / n_ab
+        best_lin: tuple[np.ndarray, ITLIEEResult] | None = None
+        tried_lin = 0
+        for a_c in a_cands.tolist():
+            b_mask = b_cmask & (np.abs(d_loc[a_c] - d_ab) <= tol)
+            b_mask[a_c] = False
+            for b_c in np.flatnonzero(b_mask).tolist():
+                tried_lin += 1
+                if tried_lin > max_branches:
+                    return best_lin
+                v_cur = local_pos[b_c] - local_pos[a_c]
+                n_cur_v = float(np.linalg.norm(v_cur))
+                if n_cur_v < 1e-7:
+                    continue
+                rot_init = _shortest_arc_rotation(v_cur / n_cur_v, dir_ref)
+                loc_aligned = (
+                    local_pos - local_pos[a_c]
+                ) @ rot_init.T + pat_pos[a]
+                chosen_local = np.empty(k, dtype=np.intp)
+                for r_idx, c_idx in color_blocks:
+                    diff = (
+                        pat_pos[r_idx][:, None, :]
+                        - loc_aligned[c_idx][None, :, :]
+                    )
+                    cost = np.einsum("ijk,ijk->ij", diff, diff)
+                    r_sol, c_sol = linear_sum_assignment(cost)
+                    chosen_local[r_idx[r_sol]] = c_idx[c_sol]
+                mapped_global = j_orig[chosen_local]
+                if len(np.unique(mapped_global)) != k:
+                    continue
+                res = _result_from_permutation(
+                    pat_pos,
+                    local_pos[chosen_local],
+                    np.arange(k, dtype=int),
+                    float(delta),
+                    ambiguous=False,
+                    allow_reflection=allow_reflection,
+                    normal_guard=normal_guard,
+                )
+                if (
+                    res.is_valid
+                    and (
+                        normal_guard is None
+                        or _normal_orientation_ok(res.rotation, *normal_guard)
+                    )
+                    and (best_lin is None or res.rmsd < best_lin[1].rmsd)
+                ):
+                    best_lin = (mapped_global.copy(), res)
+                    if res.rmsd < 1e-6:
+                        return best_lin
+        return best_lin
+
     c_pool = np.flatnonzero(areas >= 0.25 * max_area).tolist()
     c = min(
         c_pool,
@@ -1066,18 +1181,10 @@ def match_local_itlee(
     if frame_ref is None:
         return None
 
-    tol = sqrt(2.0) * float(delta) + 1e-12
-    d_ab, d_ac, d_bc = (
-        float(d_ref[a, b]),
+    d_ac, d_bc = (
         float(d_ref[a, c]),
         float(d_ref[b, c]),
     )
-    color_blocks = [
-        (np.flatnonzero(pat_cols == col), np.flatnonzero(local_cols == col))
-        for col in u_pc
-    ]
-    a_cands = np.flatnonzero(local_cols == pat_cols[a])
-    b_cmask = local_cols == pat_cols[b]
     c_cmask = local_cols == pat_cols[c]
     signs = (1.0, -1.0) if allow_reflection else (1.0,)
 
@@ -1136,6 +1243,7 @@ def match_local_itlee(
                         float(delta),
                         ambiguous=False,
                         allow_reflection=allow_reflection,
+                        normal_guard=normal_guard,
                     )
                     if (
                         res.is_valid

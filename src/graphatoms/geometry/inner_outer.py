@@ -97,6 +97,11 @@ def check_atom_is_inner(
         idxs_neighbor = np.setdiff1d(nbr.indices, [index])
     if len(idxs_neighbor) == 0:
         return False
+    # An isolated non-periodic atom with <= 2 neighbors (e.g., central C in
+    # linear CO2/HCN/C2H2) has an exposed equatorial band and cannot be a
+    # 3D-buried bulk atom. Periodic surfaces/bulks are untouched.
+    if not is_per and len(idxs_neighbor) <= 2:
+        return False
 
     if is_per and np.linalg.matrix_rank(cell_arr[periodic]) < int(
         periodic.sum()
@@ -166,6 +171,14 @@ def check_atom_is_inner(
 _CACHED_UNIT_T: np.ndarray = np.ascontiguousarray(
     antipodal_fibonacci_lattice(1000).T
 )
+
+# Exposure assigned to non-periodic atoms with <= 2 bonded neighbours whose
+# hemispheric-occlusion estimate is exactly zero (e.g. the centre of linear
+# CO2 / HCN / C2H2: two antipodal neighbours each occlude a full hemisphere).
+# One sampling direction, i.e. "exposed below the sampling resolution": such
+# atoms stay outer at the default threshold without inflating downstream
+# solvent-accessible areas.
+_LINEAR_EXPOSURE_FLOOR: float = 1.0 / float(_CACHED_UNIT_T.shape[1])
 
 
 def _prepare_inner_cell(
@@ -560,6 +573,11 @@ def atom_exposure_fraction(
                 unit_T,
                 dot_step,
             )
+        if not bool(periodic.any()):
+            deg_t = indptr[target_arr + 1] - indptr[target_arr]
+            lin_mask = (deg_t <= 2) & (result <= 0.0)
+            if np.any(lin_mask):
+                result[lin_mask] = _LINEAR_EXPOSURE_FLOOR
         return result
     blocks = [(a0, min(a0 + atom_block, n)) for a0 in range(0, n, atom_block)]
     result = np.ones(n, dtype=float)
@@ -602,6 +620,11 @@ def atom_exposure_fraction(
             )
             for a0, a1, block_exp in futures:
                 result[a0:a1] = block_exp
+    if not bool(periodic.any()):
+        deg_all = np.diff(indptr)
+        lin_mask = (deg_all <= 2) & (result <= 0.0)
+        if np.any(lin_mask):
+            result[lin_mask] = _LINEAR_EXPOSURE_FLOOR
     return result
 
 

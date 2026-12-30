@@ -407,3 +407,74 @@ def test_neighbor_and_inner_outer_input_validation() -> None:
         check_atom_is_inner(0, np.array([-1, 6]), pts, adj[[0]])
     with pytest.raises(ValueError, match="Atomic numbers"):
         check_atoms_is_inner(np.array([-1, 6]), pts, adj)
+
+
+def test_wire_symmetry_preserves_axial_point_groups() -> None:
+    from graphatoms.geometry.symmetry import (
+        get_equivalent_atoms,
+        get_symmetry_dataset,
+    )
+
+    sq_wire = Atoms(
+        "Pt4",
+        positions=[
+            [1.0, 1.0, 0.0],
+            [-1.0, 1.0, 0.0],
+            [-1.0, -1.0, 0.0],
+            [1.0, -1.0, 0.0],
+        ],
+        cell=[10.0, 10.0, 2.8],
+        pbc=[False, False, True],
+    )
+    with pytest.warns(UserWarning):
+        eq_sq = get_equivalent_atoms(sq_wire)
+    assert len(set(eq_sq.tolist())) == 1
+    with pytest.warns(UserWarning):
+        ds_sq = get_symmetry_dataset(sq_wire)
+    assert len(ds_sq.rotations) >= 16  # D4h
+
+    ang6 = np.linspace(0.0, 2.0 * np.pi, 6, endpoint=False)
+    hex_wire = Atoms(
+        "C6",
+        positions=np.column_stack(
+            [1.4 * np.cos(ang6), 1.4 * np.sin(ang6), np.zeros(6)]
+        ),
+        cell=[10.0, 10.0, 2.5],
+        pbc=[False, False, True],
+    )
+    with pytest.warns(UserWarning):
+        eq_hex = get_equivalent_atoms(hex_wire)
+    assert len(set(eq_hex.tolist())) == 1
+    with pytest.warns(UserWarning):
+        ds_hex = get_symmetry_dataset(hex_wire)
+    assert len(ds_hex.rotations) >= 24  # D6h
+
+
+def test_point_group_unwraps_only_finite_periodic_molecules() -> None:
+    from ase.build import bulk
+
+    from graphatoms.geometry.symmetry import (
+        _maybe_unwrap_periodic_molecule,
+        get_point_group_equivalent_atoms,
+    )
+
+    ch3 = molecule("CH3")
+    ch3.set_cell([12.0, 12.0, 12.0])
+    ch3.set_pbc(True)
+    ch3.positions += np.array([11.9, 11.9, 11.9])
+    ch3.wrap()
+    eq_ch3 = get_point_group_equivalent_atoms(ch3)
+    assert len(set(eq_ch3.tolist())) == 2  # C + 3 equivalent H
+
+    cell = np.asarray(ch3.cell.array)
+    pbc = np.asarray(ch3.pbc)
+    unwrapped = _maybe_unwrap_periodic_molecule(ch3.positions, cell, pbc)
+    assert float(np.ptp(unwrapped, axis=0).max()) < 3.0
+
+    # Extended bulk keeps its raw coordinates (no meaningless MST unwrap).
+    cu = bulk("Cu", "fcc", a=3.6, cubic=True).repeat((2, 2, 2))
+    raw = np.asarray(cu.positions)
+    kept = _maybe_unwrap_periodic_molecule(
+        raw, np.asarray(cu.cell.array), np.asarray(cu.pbc)
+    )
+    assert kept is raw

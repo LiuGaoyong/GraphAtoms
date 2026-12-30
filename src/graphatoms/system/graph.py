@@ -264,6 +264,7 @@ class SysGraph(BondGraph, Structure, AtomTag, GasMixin):
         | None = None,
         substrate_color: Literal["wl", "cn", "element"] = "wl",
         substrate_topology: Literal["none", "binding", "shell"] = "none",
+        topology_include_hbond_acceptors: bool = False,
         include_hbonds: bool = True,
         hbond_range: tuple[float, float] = (1.25, 2.20),
         hbond_min_angle: float | None = None,
@@ -281,6 +282,7 @@ class SysGraph(BondGraph, Structure, AtomTag, GasMixin):
             reference=reference,
             substrate_color=substrate_color,
             substrate_topology=substrate_topology,
+            topology_include_hbond_acceptors=topology_include_hbond_acceptors,
             include_hbonds=include_hbonds,
             hbond_range=hbond_range,
             hbond_min_angle=hbond_min_angle,
@@ -799,6 +801,7 @@ class SysGraph(BondGraph, Structure, AtomTag, GasMixin):
         parse_bonds: Mapping[str, Any] | None = _DEFAULT_PARSE_BONDS,
         deep: bool = True,
         exclude_energetics: bool = True,
+        update_is_outer: bool = True,
         **kwargs: Any,
     ) -> Self:
         """Return a copy with new positions and a re-derived bond graph."""
@@ -810,6 +813,7 @@ class SysGraph(BondGraph, Structure, AtomTag, GasMixin):
             parse_bonds=parse_bonds,
             deep=deep,
             exclude_energetics=exclude_energetics,
+            update_is_outer=update_is_outer,
         )
 
     ###################################################

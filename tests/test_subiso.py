@@ -177,3 +177,43 @@ def test_get_match_mode_backend(systems, backend) -> None:
     got = system.get_match_mode(pattern, backend=backend)
     assert isinstance(ref, np.ndarray) and isinstance(got, np.ndarray)
     np.testing.assert_array_equal(got, ref)
+
+
+def test_topological_disconnected_pattern_is_not_spatially_clipped() -> None:
+    from ase import Atoms
+
+    from graphatoms.system import SysGraph, System
+    from graphatoms.system.subiso import CatalogMatcher
+
+    # Two CO molecules 20 A apart vs. a pattern whose reference separation is
+    # only 3 A: pure topological matching must still find it.
+    tgt = System.from_ase(
+        Atoms(
+            "COCO",
+            positions=[
+                [0.0, 0.0, 0.0],
+                [1.15, 0.0, 0.0],
+                [20.0, 0.0, 0.0],
+                [21.15, 0.0, 0.0],
+            ],
+        ),
+        parse_atoms_is_outer_or_not=False,
+    )
+    pat = SysGraph.from_ase(
+        Atoms(
+            "COCO",
+            positions=[
+                [0.0, 0.0, 0.0],
+                [1.15, 0.0, 0.0],
+                [3.0, 0.0, 0.0],
+                [4.15, 0.0, 0.0],
+            ],
+        )
+    )
+    pat = pat.model_copy(update={"coordination": pat.CN_MATRIX})
+    m_direct = tgt.get_match_mode(pat, use_itlee=False, must_intersect=[0])
+    assert isinstance(m_direct, np.ndarray) and len(m_direct) >= 1
+
+    cat = CatalogMatcher({"two_co": pat})
+    m_cat = cat.match_target(tgt, use_itlee=False, must_intersect=[0])
+    assert "two_co" in m_cat

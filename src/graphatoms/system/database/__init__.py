@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import importlib
+import warnings
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
@@ -63,6 +64,13 @@ def __dir__() -> list[str]:
     return sorted(set(globals()) | set(__all__))
 
 
+class _UnsetType:
+    pass
+
+
+_UNSET = _UnsetType()
+
+
 def get_db(
     format: str = "dict",
     path: Path | str | None = None,
@@ -74,7 +82,7 @@ def get_db(
     key_method: Literal["bliss", "bliss_sparse"] = "bliss",
     read_only: bool = False,
     single_writer: bool = False,
-    compression: str | None = None,
+    compression: str | _UnsetType | None = _UNSET,
     compress: bool = False,
     use_index: bool = False,
 ) -> DatabaseABC:
@@ -94,12 +102,16 @@ def get_db(
             backends (``0``, ``1`` default, or ``2``).
         key_method: Canonical key method (``"bliss"`` default or
             ``"bliss_sparse"``).
-        read_only: If ``True`` (supported for ``sqlite`` and ``packed_h5``),
-            open an existing database strictly read-only without modifying it.
+        read_only: If ``True`` (supported for ``sqlite``, ``hdf5`` and
+            ``packed_h5``), open an existing database strictly read-only
+            without modifying it. Other backends ignore it with a
+            ``UserWarning``.
         single_writer: Trust the in-memory key cache without per-key disk
             probes (safe when a single process owns writes).
         compression: Optional HDF5 dataset compression (e.g. ``"lzf"`` or
-            ``"gzip"``) for ``hdf5`` / ``packed_h5``.
+            ``"gzip"``) for ``hdf5`` / ``packed_h5``. When omitted,
+            ``packed_h5`` defaults to ``"lzf"``; an explicit ``None``
+            disables compression.
         compress: If ``True``, write compressed ``.npz`` files in ``folder``
             backends.
         use_index: If ``True``, persist a ``.index.sqlite`` manifest in
@@ -112,6 +124,14 @@ def get_db(
     if fmt not in FORMATS:
         raise ValueError(
             f"Unknown database format {format!r}; expected one of {FORMATS}."
+        )
+    if read_only and fmt in ("dict", "folder", "dir", "directory"):
+        warnings.warn(
+            f"read_only=True is not supported by the {format!r} backend and "
+            "is ignored; use 'sqlite', 'hdf5' or 'packed_h5' for read-only "
+            "access.",
+            UserWarning,
+            stacklevel=2,
         )
     if fmt == "dict":
         from .memory import DictDB
@@ -149,7 +169,9 @@ def get_db(
             use_positions_uuid=use_positions_uuid,
             key_method=key_method,
             single_writer=single_writer,
-            compression="lzf" if compression is None else compression,
+            compression=(
+                "lzf" if isinstance(compression, _UnsetType) else compression
+            ),
             read_only=read_only,
         )
     if fmt in ("hdf5", "h5"):
@@ -163,7 +185,10 @@ def get_db(
             use_positions_uuid=use_positions_uuid,
             key_method=key_method,
             single_writer=single_writer,
-            compression=compression,
+            compression=(
+                None if isinstance(compression, _UnsetType) else compression
+            ),
+            read_only=read_only,
         )
     from .folder import DirDB
 

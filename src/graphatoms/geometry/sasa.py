@@ -556,15 +556,67 @@ def adsorption_contact_area(
         active_sub_local = np.unique(j_sub)
 
     if n_r > 0:
+        from graphatoms.geometry._neighbors_builtin import _torus_median_shift
         from graphatoms.geometry.neighbors import displacements_mic
+        from graphatoms.system._substrate_ref import SubstrateReference
 
         r_matched_pos = pos_r[sub_perm_r] if sub_perm_r is not None else pos_r
+        raw_diff = sub_pos_p - r_matched_pos
         if is_per:
-            d_rel = displacements_mic(
-                sub_pos_p - r_matched_pos, cell_p, periodic_p
-            )
+            shift = _torus_median_shift(raw_diff, cell_p, periodic_p)
+            d_rel = displacements_mic(raw_diff - shift, cell_p, periodic_p)
         else:
-            d_rel = sub_pos_p - r_matched_pos
+            shift = np.median(raw_diff, axis=0)
+            d_rel = raw_diff - shift
+            # If a non-periodic cluster underwent a rigid rotation, align via
+            # Kabsch so rotated far-field atoms still cancel in O(1).
+            if n_r >= 3 and float(
+                np.median(np.linalg.norm(d_rel, axis=1))
+            ) > float(move_tol):
+                rc = r_matched_pos - r_matched_pos.mean(axis=0)
+                pc = sub_pos_p - sub_pos_p.mean(axis=0)
+                u_m, _, vt_m = np.linalg.svd(rc.T @ pc)
+                rot = vt_m.T @ u_m.T
+                if np.linalg.det(rot) < 0.0:
+                    vt_m[-1, :] *= -1.0
+                    rot = vt_m.T @ u_m.T
+                d_rot = pc - rc @ rot.T
+                if float(np.median(np.linalg.norm(d_rot, axis=1))) < float(
+                    np.median(np.linalg.norm(d_rel, axis=1))
+                ):
+                    d_rel = d_rot
+
+        # Detect same-element pure-metal substrate reordering where element
+        # sequences match but atom indices were permuted.
+        if (
+            sub_perm_r is None
+            and float(np.median(np.linalg.norm(d_rel, axis=1))) > 0.5
+        ):
+            try:
+                ref_reord = SubstrateReference.from_substrate(reactant)
+                cand_perm = ref_reord.map_indices(sub_nums_p, sub_pos_p)
+                cand_r_pos = pos_r[cand_perm]
+                cand_raw = sub_pos_p - cand_r_pos
+                if is_per:
+                    c_shift = _torus_median_shift(cand_raw, cell_p, periodic_p)
+                    cand_d = displacements_mic(
+                        cand_raw - c_shift, cell_p, periodic_p
+                    )
+                else:
+                    cand_d = cand_raw - np.median(cand_raw, axis=0)
+                if float(np.median(np.linalg.norm(cand_d, axis=1))) < 0.5 * (
+                    float(np.median(np.linalg.norm(d_rel, axis=1)))
+                ):
+                    sub_perm_r = cand_perm
+                    r_matched_pos = cand_r_pos
+                    d_rel = cand_d
+                    if r_radii is not None:
+                        r_radii_mapped = np.empty_like(r_radii)
+                        r_radii_mapped[sub_perm_r] = r_radii
+                        r_radii = r_radii_mapped
+            except (ValueError, RuntimeError, IndexError):
+                pass
+
         moved = np.flatnonzero(np.linalg.norm(d_rel, axis=1) > float(move_tol))
         if moved.size:
             _, j_mov_p, _ = mic_pairs_within(

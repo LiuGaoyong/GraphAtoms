@@ -68,8 +68,13 @@ class AseH5DB(DatabaseABC):
         single_writer: bool = False,
         compression: str | None = None,
         compression_opts: int | None = None,
+        read_only: bool = False,
     ) -> None:
-        """Open or create the database."""
+        """Open or create the database.
+
+        With ``read_only=True`` the file must already exist, is never created
+        or modified, and every write operation raises ``PermissionError``.
+        """
         h5py = _h5py()
         super().__init__(
             append=append,
@@ -80,27 +85,59 @@ class AseH5DB(DatabaseABC):
         path = Path(path)
         if not path.name.endswith(".h5"):
             raise ValueError(f"The filename must end with .h5, got {path}.")
-        if not append and path.exists():
-            raise FileExistsError(
-                f"{path} already exists; pass append=True to add to it."
-            )
-        path.parent.mkdir(parents=True, exist_ok=True)
-        if not path.exists():
-            with h5py.File(
-                path,
-                "w",
-                libver="latest",
-                fs_strategy="fsm",
-                fs_persist=True,
-            ):
-                pass
+        self.__read_only = bool(read_only)
+        if self.__read_only:
+            if not path.exists():
+                raise FileNotFoundError(path)
+        else:
+            if not append and path.exists():
+                raise FileExistsError(
+                    f"{path} already exists; pass append=True to add to it."
+                )
+            path.parent.mkdir(parents=True, exist_ok=True)
+            if not path.exists():
+                with h5py.File(
+                    path,
+                    "w",
+                    libver="latest",
+                    fs_strategy="fsm",
+                    fs_persist=True,
+                ):
+                    pass
         self.__path = path
         self.__compression = compression
         self.__compression_opts = compression_opts
         self.__lock = threading.RLock()
         self.__local = threading.local()
+        self.__active_sessions = 0
+        self.__file_sig: tuple[int, int, int, int] | None = None
+        self.__keys: set[str] = set()
+        self._load_keys()
+
+    def _stat_sig(self) -> tuple[int, int, int, int] | None:
+        try:
+            st = os.stat(self.__path)
+        except OSError:
+            return None
+        return (st.st_dev, st.st_ino, st.st_mtime_ns, st.st_size)
+
+    def _load_keys(self) -> None:
         with self.__open("r") as f:
-            self.__keys: set[str] = {str(k) for k in f.keys()}  # noqa: SIM118
+            self.__keys = {str(k) for k in f.keys()}  # noqa: SIM118
+        self.__file_sig = self._stat_sig()
+
+    def _ensure_fresh_keys(self) -> None:
+        """Reload keys if the file changed externally (one ``os.stat`` call).
+
+        Skipped for ``single_writer=True``, which trusts the in-memory cache.
+        """
+        if self.single_writer:
+            return
+        if getattr(self.__local, "session_file", None) is not None:
+            return
+        sig = self._stat_sig()
+        if sig != self.__file_sig:
+            self._load_keys()
 
     def __open(self, mode: str = "r") -> "h5py.File":
         h5py = _h5py()
@@ -120,18 +157,25 @@ class AseH5DB(DatabaseABC):
                 self.__local.session_file = None
                 self.__local.session_mode = None
                 self.__local.session_depth = 0
+                self.__active_sessions = max(0, self.__active_sessions - 1)
+                if mode == "a":
+                    self.__file_sig = self._stat_sig()
 
     @contextlib.contextmanager
     def session(self, mode: Literal["r", "a"] = "r") -> Iterator["AseH5DB"]:
         """Keep the HDF5 file open across multiple operations (per-thread)."""
         if mode not in ("r", "a"):
             raise ValueError(f"mode must be 'r' or 'a', got {mode!r}.")
+        if mode == "a" and self.__read_only:
+            raise PermissionError("Cannot open write session on read-only DB.")
         depth = int(getattr(self.__local, "session_depth", 0))
         cur_mode = getattr(self.__local, "session_mode", None)
         if depth == 0:
             with self.__lock:
+                self._ensure_fresh_keys()
                 self.__local.session_file = self.__open(mode)
                 self.__local.session_mode = mode
+                self.__active_sessions += 1
         elif mode == "a" and cur_mode == "r":
             raise ValueError(
                 "Cannot open a write session inside a read-only session."
@@ -154,6 +198,11 @@ class AseH5DB(DatabaseABC):
                         fh.close()
                         self.__local.session_file = None
                         self.__local.session_mode = None
+                        self.__active_sessions = max(
+                            0, self.__active_sessions - 1
+                        )
+                        if m_prev == "a":
+                            self.__file_sig = self._stat_sig()
 
     @contextlib.contextmanager
     def _batch_session(self, *, write: bool = False) -> Iterator["AseH5DB"]:
@@ -162,6 +211,8 @@ class AseH5DB(DatabaseABC):
 
     @contextlib.contextmanager
     def _file_handle(self, mode: Literal["r", "a"]) -> Iterator[Any]:
+        if mode == "a" and self.__read_only:
+            raise PermissionError("Cannot write to a read-only AseH5DB.")
         fh = getattr(self.__local, "session_file", None)
         cur_mode = getattr(self.__local, "session_mode", None)
         if fh is not None:
@@ -200,11 +251,13 @@ class AseH5DB(DatabaseABC):
     @override
     def __len__(self) -> int:
         with self.__lock:
+            self._ensure_fresh_keys()
             return len(self.__keys)
 
     @override
     def _contains(self, key: str) -> bool:
         with self.__lock:
+            self._ensure_fresh_keys()
             if key in self.__keys:
                 return True
             if self.single_writer:
@@ -223,6 +276,7 @@ class AseH5DB(DatabaseABC):
         if not key_list:
             return set()
         with self.__lock:
+            self._ensure_fresh_keys()
             found = {k for k in key_list if k in self.__keys}
             if self.single_writer or len(found) == len(key_list):
                 return found
@@ -247,27 +301,36 @@ class AseH5DB(DatabaseABC):
     @override
     def _delete_many(self, keys: list[str]) -> int:
         deleted = 0
-        with self.__lock, self._file_handle("a") as f:
-            for k in keys:
-                if (
-                    k
-                    and k not in (".", "..")
-                    and "/" not in k
-                    and "\x00" not in k
-                    and k in f
-                ):
-                    del f[k]
+        with self.__lock:
+            self._ensure_fresh_keys()
+            with self._file_handle("a") as f:
+                for k in keys:
                     self.__keys.discard(k)
-                    deleted += 1
+                    if (
+                        k
+                        and k not in (".", "..")
+                        and "/" not in k
+                        and "\x00" not in k
+                        and k in f
+                    ):
+                        del f[k]
+                        deleted += 1
+                if deleted:
+                    f.flush()
             if deleted:
-                f.flush()
+                self.__file_sig = self._stat_sig()
         return deleted
 
     @override
     def compact(self) -> None:
+        if self.__read_only:
+            raise PermissionError("Cannot compact a read-only AseH5DB.")
         h5py = _h5py()
         with self.__lock:
-            if getattr(self.__local, "session_file", None) is not None:
+            if (
+                self.__active_sessions > 0
+                or getattr(self.__local, "session_file", None) is not None
+            ):
                 raise RuntimeError(
                     "Close active AseH5DB.session() before calling compact()."
                 )
@@ -288,6 +351,7 @@ class AseH5DB(DatabaseABC):
                     for key in src.keys():  # noqa: SIM118
                         src.copy(key, dst)
                 os.replace(tmp_path, self.__path)
+                self._load_keys()
             except BaseException:
                 with contextlib.suppress(OSError):
                     tmp_path.unlink()
@@ -296,6 +360,7 @@ class AseH5DB(DatabaseABC):
     @override
     def __iter__(self) -> Iterator[str]:
         with self.__lock:
+            self._ensure_fresh_keys()
             data = sorted(self.__keys)
         return iter(data)
 
@@ -311,6 +376,7 @@ class AseH5DB(DatabaseABC):
                 raise KeyError(key)
             with self._file_handle("r") as f:
                 if key not in f:
+                    self.__keys.discard(key)
                     raise KeyError(key)
                 return self.__read_group_graph(f[key], cls)
 
@@ -325,14 +391,17 @@ class AseH5DB(DatabaseABC):
         key_list = list(keys)
         if not key_list:
             return {}
-        with self.__lock, self._file_handle("r") as f:
-            out: dict[str, T_Graph] = {}
-            for key in key_list:
-                if key not in f:
-                    raise KeyError(key)
-                self.__keys.add(key)
-                out[key] = self.__read_group_graph(f[key], cls)
-            return out
+        with self.__lock:
+            self._ensure_fresh_keys()
+            with self._file_handle("r") as f:
+                out: dict[str, T_Graph] = {}
+                for key in key_list:
+                    if key not in f:
+                        self.__keys.discard(key)
+                        raise KeyError(key)
+                    self.__keys.add(key)
+                    out[key] = self.__read_group_graph(f[key], cls)
+                return out
 
     @override
     def __getitem__(self, key: str) -> Atoms:
@@ -341,6 +410,7 @@ class AseH5DB(DatabaseABC):
                 raise KeyError(key)
             with self._file_handle("r") as f:
                 if key not in f:
+                    self.__keys.discard(key)
                     raise KeyError(key)
                 return self.__read_group_atoms(f[key])
 
@@ -417,3 +487,4 @@ class AseH5DB(DatabaseABC):
                 f.move(tmp_name, key)
                 self.__keys.add(key)
             f.flush()
+            self.__file_sig = self._stat_sig()

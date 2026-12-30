@@ -267,3 +267,54 @@ def test_distance_key_does_not_poison_hashes():
     obj.get_canonical_key("bliss", distance_digits=2)
     assert obj.hashes == topology_hashes
     assert obj.hash == topology_key
+
+
+def test_edge_weighted_key_keeps_legacy_bytes_and_handles_overflow() -> None:
+    from ase.build import fcc111, molecule
+
+    from graphatoms.system import System
+    from graphatoms.system._canonical import canonical_key_from_arrays
+
+    # Ordinary distance_digits keep the historical integer edge colours.
+    etoh = System.from_ase(molecule("CH3CH2OH"))
+    etoh = etoh.model_copy(
+        update={"distance": etoh.get_bond_distance_from_positions()}
+    )
+    slab = System.from_ase(fcc111("Pt", size=(3, 3, 3), vacuum=10.0))
+    slab = slab.model_copy(
+        update={"distance": slab.get_bond_distance_from_positions()}
+    )
+    for s, digits, legacy in (
+        (etoh, 2, "60e34dea66df6ea15a654fbd8c9685fe"),
+        (etoh, 6, "8890a16c164cffd3512837f6d29b04d2"),
+        (slab, 2, "d6595d201a5327fee49f721d5ad5f044"),
+    ):
+        key = s.get_canonical_key(
+            "bliss", distance_digits=digits, distance_mode="edge"
+        )
+        assert key == legacy
+
+    # Very large distance_digits (previous int64 overflow) still separate
+    # distinct bond lengths.
+    nums = np.array([6, 8], dtype=np.int32)
+    pair = np.array([[0, 1]], dtype=np.int32)
+    keys = [
+        canonical_key_from_arrays(
+            nums,
+            pair,
+            distances=np.array([d]),
+            distance_digits=20,
+            distance_mode="edge",
+        )
+        for d in (1.13, 2.50)
+    ]
+    assert keys[0] != keys[1]
+    for bad in (-1.0, float("nan")):
+        with pytest.raises(ValueError, match="finite and non-negative"):
+            canonical_key_from_arrays(
+                nums,
+                pair,
+                distances=np.array([bad]),
+                distance_digits=2,
+                distance_mode="edge",
+            )

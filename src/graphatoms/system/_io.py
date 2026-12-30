@@ -109,22 +109,20 @@ def _sysgraph_from_dict[SysT: "SysGraph"](
                         merged["distance"] = dist_arr
                 if parse_atoms_is_outer_or_not:
                     if merged.get("pair") is None:
-                        raise RuntimeError(
-                            "pair must be provided "
-                            "when parse_bonds_outer is True"
+                        merged["is_outer"] = np.ones(len(nums_raw), dtype=bool)
+                    else:
+                        sym = _build_symmetric_csr(pair_arr, len(nums_raw))
+                        has_vec = np.linalg.norm(cell_arr, axis=1) > 1e-6
+                        is_per = bool(np.any(has_vec & pbc_arr))
+                        merged["is_outer"] = np.logical_not(
+                            check_atoms_is_inner(
+                                numbers=nums_raw,
+                                geometry=pos_raw,
+                                adjacency_csr_symmetric=sym,
+                                cell=cell_arr if is_per else None,
+                                pbc=pbc_arr if is_per else None,
+                            )
                         )
-                    sym = _build_symmetric_csr(pair_arr, len(nums_raw))
-                    has_vec = np.linalg.norm(cell_arr, axis=1) > 1e-6
-                    is_per = bool(np.any(has_vec & pbc_arr))
-                    merged["is_outer"] = np.logical_not(
-                        check_atoms_is_inner(
-                            numbers=nums_raw,
-                            geometry=pos_raw,
-                            adjacency_csr_symmetric=sym,
-                            cell=cell_arr if is_per else None,
-                            pbc=pbc_arr if is_per else None,
-                        )
-                    )
                 return cls.model_validate(merged)
 
     obj = cls.model_validate(merged)
@@ -139,16 +137,18 @@ def _sysgraph_from_dict[SysT: "SysGraph"](
             cell=obj.ase_cell,
         )
         m = sp.coo_matrix(bond_list(atoms=atoms, **parse_bonds))
-        dct["pair"] = pair = np.column_stack(m.coords)
-        if np.any(pair[:, 0] == pair[:, 1]):
-            raise RuntimeError(
-                "The `pair` should not contain self-loop bonds. It "
-                "is typically caused by the structure is periodic "
-                "and contains too less atoms (bulk? surface? etc). "
-            )
-        order = np.asarray(m.data, dtype=int)
-        if not np.all(order == 1):
-            dct["order"] = order
+        pair = np.column_stack(m.coords) if m.nnz else np.empty((0, 2), int)
+        if pair.size:
+            if np.any(pair[:, 0] == pair[:, 1]):
+                raise RuntimeError(
+                    "The `pair` should not contain self-loop bonds. It "
+                    "is typically caused by the structure is periodic "
+                    "and contains too less atoms (bulk? surface? etc). "
+                )
+            dct["pair"] = pair
+            order = np.asarray(m.data, dtype=int)
+            if not np.all(order == 1):
+                dct["order"] = order
     else:
         pair = obj.P
     if len(dct) != ndata:
@@ -165,20 +165,19 @@ def _sysgraph_from_dict[SysT: "SysGraph"](
             update={"distance": obj.get_bond_distance_from_positions()}
         )
     if parse_atoms_is_outer_or_not:
-        if obj.pair is None:
-            raise RuntimeError(
-                "pair must be provided when parse_bonds_outer is True"
+        if obj.pair is None or not obj.P.size:
+            is_outer = np.ones(obj.natoms, dtype=bool)
+        else:
+            sym = _build_symmetric_csr(obj.P, obj.natoms)
+            is_outer = np.logical_not(
+                check_atoms_is_inner(
+                    numbers=obj.numbers,
+                    geometry=obj.positions,
+                    adjacency_csr_symmetric=sym,
+                    cell=obj.ase_cell if obj.is_periodic else None,
+                    pbc=obj.ase_pbc if obj.is_periodic else None,
+                )
             )
-        sym = _build_symmetric_csr(obj.P, obj.natoms)
-        is_outer = np.logical_not(
-            check_atoms_is_inner(
-                numbers=obj.numbers,
-                geometry=obj.positions,
-                adjacency_csr_symmetric=sym,
-                cell=obj.ase_cell if obj.is_periodic else None,
-                pbc=obj.ase_pbc if obj.is_periodic else None,
-            )
-        )
         obj = obj.model_copy(update={"is_outer": is_outer})
     return obj
 

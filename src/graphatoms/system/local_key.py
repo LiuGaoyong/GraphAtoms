@@ -33,6 +33,7 @@ from graphatoms.system._local_bonds import (
     _strip_to_atoms,
     _wl_hashes_and_ranks,
 )
+from graphatoms.geometry._neighbors_builtin import _torus_median_shift
 from graphatoms.system._substrate_ref import SubstrateReference
 
 if TYPE_CHECKING:
@@ -216,22 +217,19 @@ def detect_substrate_reconstruction(
             if ref_obj.matches_cell(cell, pbc)
             else (None, None, None, None, 0.0, 0.0)
         )
-        raw_vecs, _ = _mic_vectors(
-            sub_pos - ref_pos_matched,
+        # Remove periodic torus-median translation (exact across +-L/2 wraps
+        # and resistant to up to 50% reconstructed outliers) before measuring
+        # per-atom reconstruction displacements.
+        raw_diff = sub_pos - ref_pos_matched
+        med_shift = _torus_median_shift(
+            raw_diff,
             cell,
             pbc,
             full=full_c,
             inv_full=inv_c,
-            is_ortho=ortho_c,
-            shift_vecs=svec_c,
-            shift_reach=sreach_c,
-            half_h_min=hh_c,
         )
-        # Remove median translation (e.g. uniform slab shift) before measuring
-        # per-atom reconstruction displacements.
-        med_shift = np.median(raw_vecs, axis=0)
         _, disp = _mic_vectors(
-            raw_vecs - med_shift,
+            raw_diff - med_shift,
             cell,
             pbc,
             full=full_c,
@@ -304,7 +302,18 @@ def detect_substrate_reconstruction(
         if actual_local_pairs.size
         else np.zeros(len(sub_indices), dtype=np.int64)
     )
-    ref_cn = ref_obj.cn0[mapped]
+    if ref_obj.matches_bond_rule(
+        parse_bonds=parse_bonds, pair_overrides=pair_overrides
+    ):
+        ref_cn = ref_obj.cn0[mapped]
+    elif ref_global_pairs.size:
+        sub_g2l = np.full(len(numbers), -1, dtype=np.int64)
+        sub_g2l[sub_indices] = np.arange(len(sub_indices), dtype=np.int64)
+        ref_cn = np.bincount(
+            sub_g2l[ref_global_pairs.ravel()], minlength=len(sub_indices)
+        ).astype(np.int64)
+    else:
+        ref_cn = np.zeros(len(sub_indices), dtype=np.int64)
     cn_changed = tuple(
         sorted(
             int(sub_indices[i])
@@ -369,20 +378,37 @@ def _clean_substrate_global_pairs(
     """Return clean-substrate edges in the current frame's global IDs."""
     if len(sub_indices) == 0:
         return np.empty((0, 2), dtype=np.int32)
-    if (
-        ref_obj is not None
-        and mapped is not None
-        and ref_obj.pairs0 is not None
-        and ref_obj.matches_bond_rule(
+    if ref_obj is not None and mapped is not None:
+        if ref_obj.pairs0 is not None and ref_obj.matches_bond_rule(
             parse_bonds=parse_bonds, pair_overrides=pair_overrides
-        )
-    ):
-        if ref_obj.pairs0.size == 0:
+        ):
+            ref_pairs_local = ref_obj.pairs0
+        else:
+            ref_cell = (
+                ref_obj.cell
+                if ref_obj.cell is not None
+                else np.zeros((3, 3), dtype=float)
+            )
+            ref_pbc = (
+                ref_obj.pbc
+                if ref_obj.cell is not None
+                else np.zeros(3, dtype=bool)
+            )
+            ref_pairs_local = _bond_pairs_general(
+                ref_obj.numbers,
+                ref_obj.positions,
+                ref_cell,
+                ref_pbc,
+                parse_bonds=parse_bonds,
+                pair_overrides=pair_overrides,
+                return_distances=False,
+            )
+        if ref_pairs_local.size == 0:
             return np.empty((0, 2), dtype=np.int32)
         inv_map = np.empty(len(sub_indices), dtype=np.int32)
         inv_map[mapped] = sub_indices.astype(np.int32)
-        u = inv_map[ref_obj.pairs0[:, 0]]
-        v = inv_map[ref_obj.pairs0[:, 1]]
+        u = inv_map[ref_pairs_local[:, 0]]
+        v = inv_map[ref_pairs_local[:, 1]]
         return np.column_stack([np.minimum(u, v), np.maximum(u, v)]).astype(
             np.int32
         )
@@ -418,6 +444,7 @@ def local_adsorption_key(
     substrate_color: Literal["wl", "cn", "element"] = "wl",
     substrate_topology: Literal["none", "binding", "shell"] = "none",
     substrate_bonds: Literal["reference", "actual"] = "reference",
+    topology_include_hbond_acceptors: bool = False,
     include_hbonds: bool = True,
     distinguish_inter_adsorbate_hbond: bool = False,
     hbond_range: tuple[float, float] = (1.25, 2.20),
@@ -444,6 +471,7 @@ def local_adsorption_key(
     substrate_color: Literal["wl", "cn", "element"] = "wl",
     substrate_topology: Literal["none", "binding", "shell"] = "none",
     substrate_bonds: Literal["reference", "actual"] = "reference",
+    topology_include_hbond_acceptors: bool = False,
     include_hbonds: bool = True,
     distinguish_inter_adsorbate_hbond: bool = False,
     hbond_range: tuple[float, float] = (1.25, 2.20),
@@ -469,6 +497,7 @@ def local_adsorption_key(
     substrate_color: Literal["wl", "cn", "element"] = "wl",
     substrate_topology: Literal["none", "binding", "shell"] = "none",
     substrate_bonds: Literal["reference", "actual"] = "reference",
+    topology_include_hbond_acceptors: bool = False,
     include_hbonds: bool = True,
     distinguish_inter_adsorbate_hbond: bool = False,
     hbond_range: tuple[float, float] = (1.25, 2.20),
@@ -510,6 +539,11 @@ def local_adsorption_key(
             ``"reference"`` (default, uses clean-substrate bonds) or
             ``"actual"`` (perceives current substrate bonds to capture
             reconstruction).
+        topology_include_hbond_acceptors: When True and
+            ``substrate_topology != "none"``, substrate atoms accepting an
+            H-bond from the adsorbate also seed the clean-substrate topology
+            context (so H-bond-only physisorbed motifs gain substrate
+            context). Defaults to False (v4.2.1 byte-compatible keys).
         include_hbonds: Include typed H-bond edges for polar adsorbate H atoms.
         distinguish_inter_adsorbate_hbond: When True, assign distinct virtual
             vertex colours to adsorbate-substrate, intramolecular adsorbate,
@@ -561,6 +595,38 @@ def local_adsorption_key(
     sub_indices = np.flatnonzero(~ads_mask)
     ads_indices = np.flatnonzero(ads_mask)
 
+    is_raw, plus, mul, overrides, _ = _extract_raw_cfg(
+        parse_bonds, pair_overrides=pair_overrides
+    )
+    has_prebuilt_pair = (
+        parse_bonds is None
+        and pair_overrides is None
+        and getattr(atoms, "pair", None) is not None
+        and hasattr(atoms, "P")
+    )
+    prebuilt_all_pairs: np.ndarray | None = None
+    sub_pairs_prebuilt: np.ndarray | None = None
+    if has_prebuilt_pair:
+        prebuilt_all_pairs = np.asarray(atoms.P, dtype=np.int32).reshape(-1, 2)  # type: ignore[union-attr]
+        if prebuilt_all_pairs.size and len(sub_indices):
+            a0_pre = ads_mask[prebuilt_all_pairs[:, 0]]
+            a1_pre = ads_mask[prebuilt_all_pairs[:, 1]]
+            sub_only = prebuilt_all_pairs[(~a0_pre) & (~a1_pre)]
+            if sub_only.size:
+                sub_g2l = np.full(n, -1, dtype=np.int32)
+                sub_g2l[sub_indices] = np.arange(
+                    len(sub_indices), dtype=np.int32
+                )
+                u_s = sub_g2l[sub_only[:, 0]]
+                v_s = sub_g2l[sub_only[:, 1]]
+                sub_pairs_prebuilt = np.column_stack(
+                    [np.minimum(u_s, v_s), np.maximum(u_s, v_s)]
+                ).astype(np.int32)
+            else:
+                sub_pairs_prebuilt = np.empty((0, 2), dtype=np.int32)
+        else:
+            sub_pairs_prebuilt = np.empty((0, 2), dtype=np.int32)
+
     ref_obj: SubstrateReference | None = None
     ref_direct = False
     ref_max_disp = float("inf")
@@ -596,19 +662,24 @@ def local_adsorption_key(
             recon_report is not None and recon_report.reconstructed
         )
         if use_actual_sub:
-            sub_pairs_local = _bond_pairs_general(
-                numbers[sub_indices],
-                positions[sub_indices],
-                cell,
-                pbc,
-                parse_bonds=parse_bonds,
-                pair_overrides=pair_overrides,
-                return_distances=False,
-            )
+            if has_prebuilt_pair and sub_pairs_prebuilt is not None:
+                sub_pairs_local = sub_pairs_prebuilt
+            else:
+                sub_pairs_local = _bond_pairs_general(
+                    numbers[sub_indices],
+                    positions[sub_indices],
+                    cell,
+                    pbc,
+                    parse_bonds=parse_bonds,
+                    pair_overrides=pair_overrides,
+                    return_distances=False,
+                )
             cn_sub, _, wl_sub = _wl_hashes_and_ranks(
                 numbers[sub_indices], sub_pairs_local
             )
-        else:
+        elif ref_obj.matches_bond_rule(
+            parse_bonds=parse_bonds, pair_overrides=pair_overrides
+        ):
             cn_sub = ref_obj.cn0[mapped]
             if ref_obj.wl_ids is not None:
                 wl_sub = ref_obj.wl_ids[mapped]
@@ -619,16 +690,44 @@ def local_adsorption_key(
                 wl_sub = wl_ids_ref[mapped]
             else:
                 wl_sub = ref_obj.wl_rank[mapped]
+        else:
+            ref_cell = (
+                ref_obj.cell
+                if ref_obj.cell is not None
+                else np.zeros((3, 3), dtype=float)
+            )
+            ref_pbc = (
+                ref_obj.pbc
+                if ref_obj.cell is not None
+                else np.zeros(3, dtype=bool)
+            )
+            ref_pairs_rule = _bond_pairs_general(
+                ref_obj.numbers,
+                ref_obj.positions,
+                ref_cell,
+                ref_pbc,
+                parse_bonds=parse_bonds,
+                pair_overrides=pair_overrides,
+                return_distances=False,
+            )
+            cn0_rule, _, wl_ids_rule = _wl_hashes_and_ranks(
+                ref_obj.numbers, ref_pairs_rule
+            )
+            cn_sub = cn0_rule[mapped]
+            wl_sub = wl_ids_rule[mapped]
     else:
-        sub_pairs_local = _bond_pairs_general(
-            numbers[sub_indices],
-            positions[sub_indices],
-            cell,
-            pbc,
-            parse_bonds=parse_bonds,
-            pair_overrides=pair_overrides,
-            return_distances=False,
-        )
+        if has_prebuilt_pair and sub_pairs_prebuilt is not None:
+            sub_pairs_local = sub_pairs_prebuilt
+        else:
+            sub_pairs_local = _bond_pairs_general(
+                numbers[sub_indices],
+                positions[sub_indices],
+                cell,
+                pbc,
+                parse_bonds=parse_bonds,
+                pair_overrides=pair_overrides,
+                return_distances=False,
+            )
         cn_sub, _, wl_sub = _wl_hashes_and_ranks(
             numbers[sub_indices], sub_pairs_local
         )
@@ -638,17 +737,8 @@ def local_adsorption_key(
     cn_lookup[sub_indices] = cn_sub
     wl_lookup[sub_indices] = wl_sub
 
-    is_raw, plus, mul, overrides, _ = _extract_raw_cfg(
-        parse_bonds, pair_overrides=pair_overrides
-    )
-    has_prebuilt_pair = (
-        parse_bonds is None
-        and pair_overrides is None
-        and getattr(atoms, "pair", None) is not None
-        and hasattr(atoms, "P")
-    )
-    if has_prebuilt_pair:
-        all_pairs = np.asarray(atoms.P, dtype=np.int32).reshape(-1, 2)  # type: ignore[union-attr]
+    if has_prebuilt_pair and prebuilt_all_pairs is not None:
+        all_pairs = prebuilt_all_pairs
         if all_pairs.size:
             a0 = ads_mask[all_pairs[:, 0]]
             a1 = ads_mask[all_pairs[:, 1]]
@@ -759,42 +849,6 @@ def local_adsorption_key(
         (v_map[int(u)], v_map[int(v)]) for u, v in loc_pairs.tolist()
     ]
 
-    if substrate_topology != "none" and partners:
-        use_actual_edges = substrate_bonds == "actual" or (
-            recon_report is not None and recon_report.reconstructed
-        )
-        sub_global_pairs = _clean_substrate_global_pairs(
-            sub_indices=sub_indices,
-            numbers=numbers,
-            positions=positions,
-            cell=cell,
-            pbc=pbc,
-            ref_obj=None if use_actual_edges else ref_obj,
-            mapped=None if use_actual_edges else mapped,
-            sub_pairs_local=sub_pairs_local,
-            parse_bonds=parse_bonds,
-            pair_overrides=pair_overrides,
-        )
-        if sub_global_pairs.size:
-            if substrate_topology == "binding":
-                for u, v in sub_global_pairs.tolist():
-                    if u in partners_set and v in partners_set:
-                        edges.append((v_map[u], v_map[v]))
-            else:
-                shell_set: set[int] = set(partners_set)
-                for u, v in sub_global_pairs.tolist():
-                    if u in partners_set:
-                        shell_set.add(v)
-                    elif v in partners_set:
-                        shell_set.add(u)
-                for atom in sorted(shell_set - partners_set):
-                    if atom not in v_map:
-                        v_map[atom] = len(colors)
-                        colors.append(_atom_color(atom))
-                for u, v in sub_global_pairs.tolist():
-                    if u in shell_set and v in shell_set:
-                        edges.append((v_map[u], v_map[v]))
-
     ads_comp_map = (
         _ads_component_ids(ads_indices, ads_pairs)
         if (distinguish_inter_adsorbate_hbond or return_details)
@@ -802,6 +856,7 @@ def local_adsorption_key(
     )
     inter_hb_sorted: list[tuple[int, int]] = []
     hb_sorted: list[tuple[int, int]] = []
+    sub_hbond_acceptors: set[int] = set()
     if include_hbonds and len(ads_indices) > 0:
         hb_lo, hb_hi = float(hbond_range[0]), float(hbond_range[1])
         if hb_hi <= hb_lo or hb_lo <= 0.0:
@@ -840,14 +895,37 @@ def local_adsorption_key(
                         if ref_cell_ok and ref_obj is not None
                         else (None, None, None, None, 0.0, 0.0)
                     )
-                    if len(h_list) * len(acc_indices) <= 256:
+                    # Determine whether a periodic cell is narrow enough that
+                    # multiple images of an acceptor can lie within hb_hi.
+                    narrow_periodic = False
+                    if periodic:
+                        if hh_c > 0.0:
+                            narrow_periodic = hh_c <= hb_hi + 1e-6
+                        else:
+                            from graphatoms.geometry._neighbors_builtin import (
+                                _orthogonal_periodic_cell,
+                            )
+
+                            try:
+                                o_cell = _orthogonal_periodic_cell(cell, pbc)
+                                inv_o = np.linalg.inv(o_cell)
+                                r_norms = np.linalg.norm(inv_o[:, pbc], axis=0)
+                                min_hh = float(0.5 / np.max(r_norms))
+                                narrow_periodic = min_hh <= hb_hi + 1e-6
+                            except (ValueError, np.linalg.LinAlgError):
+                                narrow_periodic = True
+
+                    if (
+                        not narrow_periodic
+                        and len(h_list) * len(acc_indices) <= 256
+                    ):
                         h_pos = positions[h_list]
                         a_pos = positions[acc_indices]
                         na = len(acc_indices)
                         diff_ha = (
                             a_pos[None, :, :] - h_pos[:, None, :]
                         ).reshape(-1, 3)
-                        _, d_flat = _mic_vectors(
+                        vecs_flat, d_flat = _mic_vectors(
                             diff_ha,
                             cell,
                             pbc,
@@ -863,16 +941,18 @@ def local_adsorption_key(
                         i_h = flat_idx // na
                         j_acc = flat_idx % na
                         d_hb = d_flat[flat_idx]
+                        disp_ha = vecs_flat[flat_idx]
                     else:
-                        from graphatoms.geometry.neighbors import (
-                            mic_pairs_within,
-                        )
+                        from graphatoms.geometry.neighbors import MICKDTree
 
-                        i_h, j_acc, d_hb = mic_pairs_within(
-                            positions[h_list],
+                        acc_tree = MICKDTree(
                             positions[acc_indices],
                             cell=cell if periodic else None,
                             pbc=pbc if periodic else False,
+                            cutoff=hb_hi + 1e-6,
+                        )
+                        i_h, j_acc, d_hb, disp_ha = acc_tree.query_all_images(
+                            positions[h_list],
                             cutoff=hb_hi + 1e-6,
                         )
                     min_cos = (
@@ -881,8 +961,13 @@ def local_adsorption_key(
                         else float(np.cos(np.deg2rad(float(hbond_min_angle))))
                     )
                     hb_pairs_set: set[tuple[int, int]] = set()
-                    for idx_h, idx_a, dist in zip(
-                        i_h.tolist(), j_acc.tolist(), d_hb.tolist(), strict=True
+                    for idx_cand, (idx_h, idx_a, dist) in enumerate(
+                        zip(
+                            i_h.tolist(),
+                            j_acc.tolist(),
+                            d_hb.tolist(),
+                            strict=True,
+                        )
                     ):
                         if not (hb_lo <= dist <= hb_hi):
                             continue
@@ -902,7 +987,6 @@ def local_adsorption_key(
                                     positions[d_atom] - positions[h_atom]
                                     for d_atom in donors
                                 ]
-                                + [positions[acc_atom] - positions[h_atom]]
                             )
                             m_vecs, m_lens = _mic_vectors(
                                 d_vecs,
@@ -915,8 +999,10 @@ def local_adsorption_key(
                                 shift_reach=sreach_c,
                                 half_h_min=hh_c,
                             )
-                            v_ha = m_vecs[-1]
-                            l_ha = float(m_lens[-1])
+                            # Use the exact periodic-image H->A displacement
+                            # vector corresponding to this candidate H-bond.
+                            v_ha = disp_ha[idx_cand]
+                            l_ha = float(np.linalg.norm(v_ha))
                             if l_ha <= 1e-9:
                                 continue
                             angle_ok = False
@@ -935,6 +1021,8 @@ def local_adsorption_key(
                         hb_pairs_set.add((h_atom, acc_atom))
                     hb_sorted = sorted(hb_pairs_set)
                     for h_atom, acc_atom in hb_sorted:
+                        if not ads_mask[acc_atom]:
+                            sub_hbond_acceptors.add(acc_atom)
                         if acc_atom not in v_map:
                             v_map[acc_atom] = len(colors)
                             colors.append(_atom_color(acc_atom))
@@ -960,6 +1048,47 @@ def local_adsorption_key(
                         colors.append(hb_col)
                         edges.append((v_map[h_atom], hb_node))
                         edges.append((hb_node, v_map[acc_atom]))
+
+    topology_seeds = (
+        partners_set | sub_hbond_acceptors
+        if topology_include_hbond_acceptors
+        else partners_set
+    )
+    if substrate_topology != "none" and topology_seeds:
+        use_actual_edges = substrate_bonds == "actual" or (
+            recon_report is not None and recon_report.reconstructed
+        )
+        sub_global_pairs = _clean_substrate_global_pairs(
+            sub_indices=sub_indices,
+            numbers=numbers,
+            positions=positions,
+            cell=cell,
+            pbc=pbc,
+            ref_obj=None if use_actual_edges else ref_obj,
+            mapped=None if use_actual_edges else mapped,
+            sub_pairs_local=sub_pairs_local,
+            parse_bonds=parse_bonds,
+            pair_overrides=pair_overrides,
+        )
+        if sub_global_pairs.size:
+            if substrate_topology == "binding":
+                for u, v in sub_global_pairs.tolist():
+                    if u in topology_seeds and v in topology_seeds:
+                        edges.append((v_map[u], v_map[v]))
+            else:
+                shell_set: set[int] = set(topology_seeds)
+                for u, v in sub_global_pairs.tolist():
+                    if u in topology_seeds:
+                        shell_set.add(v)
+                    elif v in topology_seeds:
+                        shell_set.add(u)
+                for atom in sorted(shell_set - topology_seeds):
+                    if atom not in v_map:
+                        v_map[atom] = len(colors)
+                        colors.append(_atom_color(atom))
+                for u, v in sub_global_pairs.tolist():
+                    if u in shell_set and v in shell_set:
+                        edges.append((v_map[u], v_map[v]))
 
     if recon_report is not None and recon_report.reconstructed:
         # Attach an explicit reconstruction marker node tied to affected
@@ -1031,6 +1160,7 @@ def local_adsorption_keys(
     substrate_color: Literal["wl", "cn", "element"] = "wl",
     substrate_topology: Literal["none", "binding", "shell"] = "none",
     substrate_bonds: Literal["reference", "actual"] = "reference",
+    topology_include_hbond_acceptors: bool = False,
     include_hbonds: bool = True,
     distinguish_inter_adsorbate_hbond: bool = False,
     hbond_range: tuple[float, float] = (1.25, 2.20),
@@ -1060,6 +1190,7 @@ def local_adsorption_keys(
     substrate_color: Literal["wl", "cn", "element"] = "wl",
     substrate_topology: Literal["none", "binding", "shell"] = "none",
     substrate_bonds: Literal["reference", "actual"] = "reference",
+    topology_include_hbond_acceptors: bool = False,
     include_hbonds: bool = True,
     distinguish_inter_adsorbate_hbond: bool = False,
     hbond_range: tuple[float, float] = (1.25, 2.20),
@@ -1088,6 +1219,7 @@ def local_adsorption_keys(
     substrate_color: Literal["wl", "cn", "element"] = "wl",
     substrate_topology: Literal["none", "binding", "shell"] = "none",
     substrate_bonds: Literal["reference", "actual"] = "reference",
+    topology_include_hbond_acceptors: bool = False,
     include_hbonds: bool = True,
     distinguish_inter_adsorbate_hbond: bool = False,
     hbond_range: tuple[float, float] = (1.25, 2.20),
@@ -1126,6 +1258,7 @@ def local_adsorption_keys(
         "substrate_color": substrate_color,
         "substrate_topology": substrate_topology,
         "substrate_bonds": substrate_bonds,
+        "topology_include_hbond_acceptors": topology_include_hbond_acceptors,
         "include_hbonds": include_hbonds,
         "distinguish_inter_adsorbate_hbond": distinguish_inter_adsorbate_hbond,
         "hbond_range": hbond_range,

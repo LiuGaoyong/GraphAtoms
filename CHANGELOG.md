@@ -3,7 +3,41 @@
 All notable releases of `graphatoms` are linked to their corresponding
 [PyPI release history](https://pypi.org/project/graphatoms/#history).
 
-## [4.2.1] - Unreleased
+## [4.2.2] - Unreleased
+
+### Added
+
+- `read_only: bool = False` on `AseH5DB` (and forwarded by `get_db(format="hdf5", ...)` and `migrate_keys`); passing `read_only=True` to backends without read-only mode (`dict`, `folder`) now emits a `UserWarning` instead of being silently ignored.
+- Opt-in `topology_include_hbond_acceptors: bool = False` on `local_adsorption_key`, `local_adsorption_keys`, and `SysGraph.get_local_canonical_key` so H-bond-only physisorbed motifs can expand `substrate_topology` (`"binding"` / `"shell"`) around substrate H-bond acceptors while keeping default keys 100% byte-identical to v4.2.1.
+- `update_is_outer: bool = True` keyword parameter on `SysGraph.update_geometry`.
+
+### Changed
+
+- `get_db(format="packed_h5", compression=None)` now explicitly disables HDF5 dataset compression (omitting `compression` still defaults to `"lzf"`).
+- Zero-bond structures (`SysGraph.from_dict` / `from_ase` / `Cluster.select`) normalize empty bond tables to `pair=None` and mark all atoms outer when `parse_atoms_is_outer_or_not=True` instead of raising `RuntimeError`.
+- `Energetics` now raises `ValueError` on non-finite vibrational frequencies and when `harmonic_tst_prefactor(..., mode="vineyard")` sees `len(f_is) != len(f_ts) + 1`; `Cluster.update_geometry` raises `ValueError` if an inconsistent stored `coordination` would underflow below zero.
+- `itlee` single-atom / empty patterns align `normal_cur` to `normal_ref` via shortest-arc rotation under `normal_guard`; pure topological disconnected `get_match_mode(..., use_itlee=False, must_intersect=...)` and `CatalogMatcher` search the full target graph instead of clipping by reference spatial span.
+- 1D periodic wire symmetry detection (`get_symmetry_dataset`, `get_equivalent_atoms`) builds equal-length or 120-degree hexagonal transverse vacuum cells so axial `C4`/`D4h` and `C3`/`C6`/`D6h` symmetries are preserved; `get_point_group_equivalent_atoms` unwraps finite periodic molecules split across PBC boundaries while leaving extended slabs/bulks untouched.
+
+### Fixes
+
+- **Canonical Keys & Site Enumeration (100% v4.2.1 byte-compatible on default paths)**:
+  - `_canonical_edge_weighted_key` (`distance_mode="edge"`) validates finite non-negative distances and switches to compact rank colours + sorted weight-table BLAKE2b binding when `10**distance_digits` would overflow `int64`, keeping ordinary `distance_digits` byte-identical to v4.2.1.
+  - `local_adsorption_key`: uses exact per-candidate periodic-image `H->A` displacement vectors in narrow periodic cells (`MICKDTree.query_all_images`), respects prebuilt `SysGraph.pair` substrate bonds, and recomputes clean-substrate `CN`/WL under custom `parse_bonds`/`pair_overrides` when `SubstrateReference` used a different bond rule.
+  - `_sites`: boundary-aware Wigner-Seitz tied-image cycle closure on small `2x2` cells (preserving 4-fold `fcc(100)` hollows without accepting true periodic winding loops) and tag-aware `reduce_method="wl"` when `respect_tags=True`.
+- **Geometry, ITLEE & SASA**:
+  - Built-in `MICKDTree`: adaptive `k_probe` doubling when periodic self-images crowd `query_nearest`, plus `1e-12` boundary slack on `d == cutoff`.
+  - `itlee` & `itlee_match`: closed-form `normal_guard` alignment for rank-0/1/2 and near-planar O(3) point clouds, collinear `match_local_itlee` 2-point axis + Hungarian solver, 2D per-row `normal_cur` slicing, distance-only boundary rescue (never bypassing `normal_guard`), and lazy triangle-inequality `r_min` ambiguity check in `itlee_check_rows` (`benchmarks/bench.py` `itlee_rows`, 12 atoms x 2,000 rows, median of 15 reps: `12.145 ms -> 6.970 ms`, `1.74x` faster at `n=100`; `11.985 ms -> 7.128 ms`, `1.68x` faster at `n=1000`).
+  - `_torus_median_shift` (`geometry._neighbors_builtin`): torus circular-mean + wrapped-median periodic translation estimator resistant to `+-L/2` wraps and up to 50% outliers, shared by `SubstrateReference`, `detect_substrate_reconstruction`, and `adsorption_contact_area` (which also handles pure-metal substrate atom permutations and rigid cluster rotations).
+  - `inner_outer`: isolated non-periodic atoms with `<= 2` neighbours (e.g. linear `CO2`/`HCN`/`C2H2` centres) are always classified outer with resolution-floor exposure `1 / N_samples` (`1e-3`).
+- **Mutations, Thermochemistry & Databases**:
+  - `Cluster.update_geometry` and `update_adsorption(local_update=False)` preserve external parent coordination deltas; `update_local_geometry(..., parse_bonds=None)` refreshes `is_outer` when positions move; `Gas` mutations preserve all-`False` `is_outer`.
+  - `Gas` thermochemistry (`get_zpe`, `get_enthalpy`, `get_entropy`, `get_free_energy`) now applies `low_freq_treatment="drop"` consistently.
+  - Databases: transactional dataset resize/index rollback in `PackedH5DB._save_many`; external multi-writer cache invalidation (`single_writer=False`) and cross-thread `session()` guards on `compact()` in `PackedH5DB`, `AseH5DB`, and `AseSqliteDB`; `BEGIN IMMEDIATE` write transactions, post-commit key-cache eviction on delete, and `species`-table SQL prefiltering for custom-key `query(formula=...)` in `AseSqliteDB` (plus vectorized `natoms` + element-count prefiltering in `PackedH5DB.query`); `allow_pickle=False` atomic `.npz` writes and `os.scandir` exact-case collision checks on case-insensitive APFS/NTFS in `DirDB`; periodic `Gas` metadata preservation in `migrate_keys`.
+
+## [4.2.1] - 2026-12-26
+
+- **PyPI**: <https://pypi.org/project/graphatoms/4.2.1/>
 
 ### Added
 
@@ -19,7 +53,7 @@ All notable releases of `graphatoms` are linked to their corresponding
 
 - `OurBaseModel.is_close(other, rtol=1e-5, atol=1e-8)` for symmetric approximate floating-point/array equality across model fields, containers, and nested models.
 - `exec_backend` parameter on `graphatoms.parallel.match_many` and `match_targets` to select local/distributed execution backends independently of the subgraph-isomorphism `backend`.
-- `read_only: bool = False` on `AseSqliteDB`, `AseH5DB`, and `get_db(...)` (used automatically by `migrate_keys` when reading SQLite sources).
+- `read_only: bool = False` on `AseSqliteDB` and `get_db(...)` (used automatically by `migrate_keys` when reading SQLite sources).
 - Opt-in `substrate_topology: Literal["none", "binding", "shell"] = "none"` on `local_adsorption_key`, `local_adsorption_keys`, and `SysGraph.get_local_canonical_key` (`"binding"` adds static clean-substrate edges among binding atoms to distinguish co-adsorbate spacing; `"shell"` adds the 1-hop clean-substrate neighbourhood to distinguish close-packed fcc vs. hcp hollow sites while preserving v4.1.0 byte-identical default keys).
 - Opt-in `distance_mode: Literal["star", "edge"] = "star"` on `canonical_key_from_arrays`, `SysGraph.get_canonical_key`, and `rigid_substrate_bliss_key` (`"edge"` performs exact edge-weighted canonicalization via coloured bond-midpoint subdivision while keeping `"star"` byte-identical to v4.1.0 by default).
 - Canonical `ITLEEResult` name in `graphatoms.geometry.itlee` (preserving `ITLIEEResult` as an exact alias) and inversion-symmetric `antipodal_fibonacci_lattice` in `graphatoms.geometry.sample`.

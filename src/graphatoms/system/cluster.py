@@ -527,7 +527,10 @@ class Cluster(SysGraph):
             exclude_energetics=exclude_energetics,
             neighbor_ids=neighbor_ids,
         )
-        return SysGraph.model_validate(dct)
+        if dct.get("pair") is not None and len(dct["pair"]) == 0:
+            dct["pair"] = None
+            dct.pop("distance", None)
+        return SysGraph._build_validated(dct)
 
     @classmethod
     def select(
@@ -547,4 +550,12 @@ class Cluster(SysGraph):
             exclude_energetics=exclude_energetics,
             neighbor_ids=neighbor_ids,
         )
-        return cls.model_validate(dct)
+        if dct.get("sticking") is not None:
+            raise ValueError("A Cluster cannot be a gas (`sticking` is set).")
+        for req_k in ("coordination", "is_fix"):
+            if dct.get(req_k) is None:
+                raise ValueError(f"A Cluster needs `{req_k}`.")
+        if dct.get("pair") is not None and len(dct["pair"]) == 0:
+            dct["pair"] = None
+            dct.pop("distance", None)
+        return cls._build_validated(dct)

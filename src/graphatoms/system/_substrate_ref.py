@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING, Any, Self
 
 import numpy as np
 
+from graphatoms.geometry._neighbors_builtin import _torus_median_shift
 from graphatoms.system._local_bonds import (
     _DEFAULT_RAW_SIGNATURE,
     _bond_pairs_general,
@@ -58,12 +59,19 @@ def _align_nonperiodic_positions(
     n_sub = len(ref_nums)
     if n_sub >= 3:
         try:
-            from graphatoms.geometry.itlee import itlee_equiv
+            from graphatoms.geometry.itlee import (
+                _min_positive_pair_distance,
+                itlee_equiv,
+            )
 
+            delta_align = max(0.5, 0.25 * sqrt(float(n_sub)))
+            r_min_ref = _min_positive_pair_distance(ref_pos)
+            if np.isfinite(r_min_ref) and r_min_ref > 0.0:
+                delta_align = min(delta_align, 0.85 * r_min_ref)
             res = itlee_equiv(
                 ref_pos,
                 cur_pos,
-                delta=max(0.5, 0.25 * sqrt(float(n_sub))),
+                delta=delta_align,
                 ref_colors=ref_nums,
                 cur_colors=cur_nums,
                 allow_reflection=False,
@@ -450,6 +458,7 @@ class SubstrateReference:
             )
 
         safe_tol = self._get_identity_safe_tol()
+        shift_direct_cand: np.ndarray | None = None
         if same_order:
             diff = pos - self.positions
             # Fast L_inf check avoids find_mic for rigid/relaxed frames.
@@ -481,14 +490,21 @@ class SubstrateReference:
             if max_d0 < safe_tol:
                 return np.arange(n_sub, dtype=np.int64), max_d0, True
 
-            # Fast path 2: same atom ordering shifted by a global translation.
-            shift_direct = (self.positions - pos).mean(axis=0)
-            diff1 = (pos + shift_direct) - self.positions
+            # Fast path 2: same atom ordering shifted by a global translation
+            # (torus-median shift handles wrapped periodic frames in O(N)).
             if periodic:
                 full, inv_full, is_ortho, s_vecs, s_reach, hh_min = (
                     self._get_cell_info()
                 )
                 assert self.cell is not None  # noqa: S101
+                shift_direct = -_torus_median_shift(
+                    diff,
+                    self.cell,
+                    self.pbc,
+                    full=full,
+                    inv_full=inv_full,
+                )
+                diff1 = (pos + shift_direct) - self.positions
                 _, diag1 = _mic_vectors(
                     diff1,
                     self.cell,
@@ -501,7 +517,10 @@ class SubstrateReference:
                     half_h_min=hh_min,
                 )
             else:
+                shift_direct = np.median(self.positions - pos, axis=0)
+                diff1 = (pos + shift_direct) - self.positions
                 diag1 = np.linalg.norm(diff1, axis=1)
+            shift_direct_cand = shift_direct
             max_d1 = float(np.max(diag1))
             if max_d1 < safe_tol:
                 return np.arange(n_sub, dtype=np.int64), float("inf"), False
@@ -619,24 +638,37 @@ class SubstrateReference:
                     )
                     for z_el in uniq_z
                 ]
-                for r_idx in cand_ref:
-                    trial_shift = self.positions[r_idx] - aligned[anchor]
+                trial_shifts: list[np.ndarray] = []
+                if shift_direct_cand is not None:
+                    sd = shift_direct_cand.copy()
                     if np.any(non_pbc):
                         if full is not None and inv_full is not None:
-                            f_sh = trial_shift @ inv_full
-                            f_sh = np.where(self.pbc, f_sh, 0.0)
-                            trial_shift = f_sh @ full
+                            f_sd = sd @ inv_full
+                            f_sd = np.where(self.pbc, f_sd, 0.0)
+                            sd = f_sd @ full
                         else:
-                            trial_shift = np.where(self.pbc, trial_shift, 0.0)
+                            sd = np.where(self.pbc, sd, 0.0)
+                    trial_shifts.append(sd)
+                for r_idx in cand_ref:
+                    t_sh = self.positions[r_idx] - aligned[anchor]
+                    if np.any(non_pbc):
+                        if full is not None and inv_full is not None:
+                            f_sh = t_sh @ inv_full
+                            f_sh = np.where(self.pbc, f_sh, 0.0)
+                            t_sh = f_sh @ full
+                        else:
+                            t_sh = np.where(self.pbc, t_sh, 0.0)
+                    trial_shifts.append(t_sh)
+                for trial_shift in trial_shifts:
                     shifted = aligned + trial_shift
                     score = 0.0
                     for s_idx, r_el_idx in z_groups:
                         d_sub = _pairwise_mic_dist(
                             shifted[s_idx], self.positions[r_el_idx]
                         )
-                        min_sq = np.min(d_sub, axis=1) ** 2
-                        score += float(np.mean(min_sq))
-                    if score < best_score:
+                        min_d = np.minimum(np.min(d_sub, axis=1), 2.0)
+                        score += float(np.sum(min_d * min_d))
+                    if score < best_score - 1e-12:
                         best_score = score
                         best_shift = trial_shift
                 aligned = aligned + best_shift

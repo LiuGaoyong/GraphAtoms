@@ -103,8 +103,27 @@ class PackedH5DB(DatabaseABC):
         self.__path = path
         self.__lock = threading.RLock()
         self.__local = threading.local()
+        self.__active_sessions = 0
+        self.__file_sig: tuple[int, int, int, int] | None = None
         self.__key_to_row: dict[str, int] = {}
         self._load_index()
+
+    def _stat_sig(self) -> tuple[int, int, int, int] | None:
+        try:
+            st = os.stat(self.__path)
+        except OSError:
+            return None
+        return (st.st_dev, st.st_ino, st.st_mtime_ns, st.st_size)
+
+    def _ensure_fresh_index(self) -> None:
+        """Reload index if file changed externally when not single_writer."""
+        if self.single_writer:
+            return
+        if getattr(self.__local, "session_file", None) is not None:
+            return
+        sig = self._stat_sig()
+        if sig != self.__file_sig:
+            self._load_index()
 
     def _ds_kwargs(self, chunks: tuple[int, ...]) -> dict[str, Any]:
         kw: dict[str, Any] = {"chunks": chunks}
@@ -280,6 +299,7 @@ class PackedH5DB(DatabaseABC):
                 )
                 if ok
             }
+            self.__file_sig = self._stat_sig()
 
     @override
     def close(self) -> None:
@@ -294,6 +314,9 @@ class PackedH5DB(DatabaseABC):
                 self.__local.session_file = None
                 self.__local.session_mode = None
                 self.__local.session_depth = 0
+                self.__active_sessions = max(0, self.__active_sessions - 1)
+                if mode == "a":
+                    self.__file_sig = self._stat_sig()
 
     @contextlib.contextmanager
     def session(self, mode: Literal["r", "a"] = "r") -> Iterator[PackedH5DB]:
@@ -305,8 +328,10 @@ class PackedH5DB(DatabaseABC):
         cur_mode = getattr(self.__local, "session_mode", None)
         if depth == 0:
             with self.__lock:
+                self._ensure_fresh_index()
                 self.__local.session_file = self.__open(mode)
                 self.__local.session_mode = mode
+                self.__active_sessions += 1
         elif mode == "a" and cur_mode == "r":
             raise ValueError(
                 "Cannot open a write session inside a read-only session."
@@ -329,6 +354,11 @@ class PackedH5DB(DatabaseABC):
                         fh.close()
                         self.__local.session_file = None
                         self.__local.session_mode = None
+                        self.__active_sessions = max(
+                            0, self.__active_sessions - 1
+                        )
+                        if m_prev == "a":
+                            self.__file_sig = self._stat_sig()
 
     @contextlib.contextmanager
     def _batch_session(self, *, write: bool = False) -> Iterator[PackedH5DB]:
@@ -409,21 +439,25 @@ class PackedH5DB(DatabaseABC):
     @override
     def __len__(self) -> int:
         with self.__lock:
+            self._ensure_fresh_index()
             return len(self.__key_to_row)
 
     @override
     def _contains(self, key: str) -> bool:
         with self.__lock:
+            self._ensure_fresh_index()
             return key in self.__key_to_row
 
     @override
     def _contains_many(self, keys: Iterable[str]) -> set[str]:
         with self.__lock:
+            self._ensure_fresh_index()
             return {k for k in keys if k in self.__key_to_row}
 
     @override
     def __iter__(self) -> Iterator[str]:
         with self.__lock:
+            self._ensure_fresh_index()
             keys = sorted(self.__key_to_row)
         return iter(keys)
 
@@ -435,6 +469,7 @@ class PackedH5DB(DatabaseABC):
         cls: type[T_Graph] = SysGraph,  # type: ignore[assignment]
     ) -> T_Graph:
         with self.__lock:
+            self._ensure_fresh_index()
             row = self.__key_to_row.get(key)
             if row is None:
                 raise KeyError(key)
@@ -454,6 +489,7 @@ class PackedH5DB(DatabaseABC):
         if not key_list:
             return {}
         with self.__lock:
+            self._ensure_fresh_index()
             rows = []
             for k in key_list:
                 r = self.__key_to_row.get(k)
@@ -470,6 +506,7 @@ class PackedH5DB(DatabaseABC):
     @override
     def __getitem__(self, key: str) -> Atoms:
         with self.__lock:
+            self._ensure_fresh_index()
             row = self.__key_to_row.get(key)
             if row is None:
                 raise KeyError(key)
@@ -500,6 +537,7 @@ class PackedH5DB(DatabaseABC):
     @override
     def allthing(self) -> Mapping[str, Atoms]:
         with self.__lock:
+            self._ensure_fresh_index()
             items = sorted(self.__key_to_row.items())
             with self._file_handle("r") as f:
                 out: dict[str, Atoms] = {}
@@ -670,69 +708,120 @@ class PackedH5DB(DatabaseABC):
             else np.empty(0, dtype=np.float64)
         )
 
-        with self.__lock, self._file_handle("a") as f:
-            atoms_g = f["atoms"]
-            a_base, _ = _append_1d(atoms_g["numbers"], all_nums)
-            _append_1d(atoms_g["positions"], all_pos)
-            _append_1d(atoms_g["coordination"], all_cn)
-            _append_1d(atoms_g["is_outer"], all_outer)
-            _append_1d(atoms_g["is_core"], all_core)
-            _append_1d(atoms_g["is_adsorbate"], all_ads)
-            _append_1d(atoms_g["is_fix"], all_fix)
+        with self.__lock:
+            self._ensure_fresh_index()
+            with self._file_handle("a") as f:
+                atoms_g = f["atoms"]
+                bonds_g = f["bonds"]
+                freqs_g = f["freqs"]
+                rec = f["records"]
 
-            bonds_g = f["bonds"]
-            b_base, _ = _append_1d(bonds_g["pair"], all_pairs)
-            _append_1d(bonds_g["distance"], all_dists)
+                orig_a = int(atoms_g["numbers"].shape[0])
+                orig_b = int(bonds_g["pair"].shape[0])
+                orig_f = int(freqs_g["values"].shape[0])
+                orig_r = int(rec["key"].shape[0])
+                deactivated_rows: list[int] = []
+                prev_index_entries: list[tuple[str, int | None]] = []
 
-            freqs_g = f["freqs"]
-            f_base, _ = _append_1d(freqs_g["values"], all_freqs)
+                try:
+                    a_base, _ = _append_1d(atoms_g["numbers"], all_nums)
+                    _append_1d(atoms_g["positions"], all_pos)
+                    _append_1d(atoms_g["coordination"], all_cn)
+                    _append_1d(atoms_g["is_outer"], all_outer)
+                    _append_1d(atoms_g["is_core"], all_core)
+                    _append_1d(atoms_g["is_adsorbate"], all_ads)
+                    _append_1d(atoms_g["is_fix"], all_fix)
 
-            a_ends = a_base + np.cumsum(a_lens)
-            a_starts = a_ends - a_lens
-            b_ends = b_base + np.cumsum(b_lens)
-            b_starts = b_ends - b_lens
-            f_ends = f_base + np.cumsum(f_lens)
-            f_starts = f_ends - f_lens
+                    b_base, _ = _append_1d(bonds_g["pair"], all_pairs)
+                    _append_1d(bonds_g["distance"], all_dists)
 
-            rec = f["records"]
-            r0, _ = _append_1d(rec["key"], keys_arr)
-            _append_1d(rec["alive"], np.ones(m, dtype=bool))
-            _append_1d(rec["atom_start"], a_starts)
-            _append_1d(rec["atom_end"], a_ends)
-            _append_1d(rec["bond_start"], b_starts)
-            _append_1d(rec["bond_end"], b_ends)
-            _append_1d(rec["freq_start"], f_starts)
-            _append_1d(rec["freq_end"], f_ends)
-            for fname, farr in flags.items():
-                _append_1d(rec[fname], farr)
-            _append_1d(rec["cell"], cells)
-            _append_1d(rec["pbc"], pbcs)
-            _append_1d(rec["energy"], energies)
-            _append_1d(rec["fmax"], fmaxs)
-            _append_1d(rec["sticking"], stickings)
-            _append_1d(rec["symmetry_number"], sym_nums)
-            _append_1d(rec["spin"], spins)
+                    f_base, _ = _append_1d(freqs_g["values"], all_freqs)
 
-            # Deactivate superseded rows for overwritten keys.
-            for idx, (k, _) in enumerate(items):
-                old_row = self.__key_to_row.get(k)
-                if old_row is not None:
-                    rec["alive"][old_row] = False
-                self.__key_to_row[k] = r0 + idx
-            f.flush()
+                    a_ends = a_base + np.cumsum(a_lens)
+                    a_starts = a_ends - a_lens
+                    b_ends = b_base + np.cumsum(b_lens)
+                    b_starts = b_ends - b_lens
+                    f_ends = f_base + np.cumsum(f_lens)
+                    f_starts = f_ends - f_lens
+
+                    r0, _ = _append_1d(rec["key"], keys_arr)
+                    _append_1d(rec["alive"], np.ones(m, dtype=bool))
+                    _append_1d(rec["atom_start"], a_starts)
+                    _append_1d(rec["atom_end"], a_ends)
+                    _append_1d(rec["bond_start"], b_starts)
+                    _append_1d(rec["bond_end"], b_ends)
+                    _append_1d(rec["freq_start"], f_starts)
+                    _append_1d(rec["freq_end"], f_ends)
+                    for fname, farr in flags.items():
+                        _append_1d(rec[fname], farr)
+                    _append_1d(rec["cell"], cells)
+                    _append_1d(rec["pbc"], pbcs)
+                    _append_1d(rec["energy"], energies)
+                    _append_1d(rec["fmax"], fmaxs)
+                    _append_1d(rec["sticking"], stickings)
+                    _append_1d(rec["symmetry_number"], sym_nums)
+                    _append_1d(rec["spin"], spins)
+
+                    # Deactivate superseded rows for overwritten keys.
+                    for idx, (k, _) in enumerate(items):
+                        old_row = self.__key_to_row.get(k)
+                        prev_index_entries.append((k, old_row))
+                        if old_row is not None:
+                            rec["alive"][old_row] = False
+                            deactivated_rows.append(old_row)
+                        self.__key_to_row[k] = r0 + idx
+                    f.flush()
+                except BaseException:
+                    # Roll back every resized dataset and index change so a
+                    # mid-write failure never leaves misaligned row counts.
+                    for ds_name in (
+                        "numbers",
+                        "positions",
+                        "coordination",
+                        "is_outer",
+                        "is_core",
+                        "is_adsorbate",
+                        "is_fix",
+                    ):
+                        if int(atoms_g[ds_name].shape[0]) != orig_a:
+                            atoms_g[ds_name].resize(orig_a, axis=0)
+                    for ds_name in ("pair", "distance"):
+                        if int(bonds_g[ds_name].shape[0]) != orig_b:
+                            bonds_g[ds_name].resize(orig_b, axis=0)
+                    if int(freqs_g["values"].shape[0]) != orig_f:
+                        freqs_g["values"].resize(orig_f, axis=0)
+                    for ds_name in rec:
+                        if int(rec[ds_name].shape[0]) != orig_r:
+                            rec[ds_name].resize(orig_r, axis=0)
+                    for old_row in deactivated_rows:
+                        if old_row < orig_r:
+                            rec["alive"][old_row] = True
+                    for k, old_row in reversed(prev_index_entries):
+                        if old_row is None:
+                            self.__key_to_row.pop(k, None)
+                        else:
+                            self.__key_to_row[k] = old_row
+                    with contextlib.suppress(Exception):
+                        f.flush()
+                    raise
+            self.__file_sig = self._stat_sig()
 
     @override
     def _delete_many(self, keys: list[str]) -> int:
         deleted = 0
-        with self.__lock, self._file_handle("a") as f:
-            rec = f["records"]
-            for k in keys:
-                row = self.__key_to_row.pop(k, None)
-                if row is not None:
-                    rec["alive"][row] = False
-                    deleted += 1
+        with self.__lock:
+            self._ensure_fresh_index()
+            with self._file_handle("a") as f:
+                rec = f["records"]
+                for k in keys:
+                    row = self.__key_to_row.pop(k, None)
+                    if row is not None:
+                        rec["alive"][row] = False
+                        deleted += 1
+                if deleted:
+                    f.flush()
             if deleted:
-                f.flush()
+                self.__file_sig = self._stat_sig()
         return deleted
 
     @override
@@ -740,10 +829,14 @@ class PackedH5DB(DatabaseABC):
         if self.__read_only:
             raise PermissionError("Cannot compact a read-only PackedH5DB.")
         with self.__lock:
-            if getattr(self.__local, "session_file", None) is not None:
+            if (
+                self.__active_sessions > 0
+                or getattr(self.__local, "session_file", None) is not None
+            ):
                 raise RuntimeError(
                     "Close active PackedH5DB.session() before compact()."
                 )
+            self._ensure_fresh_index()
             tmp_path = self.__path.with_name(
                 f".{self.__path.name}.compact.{uuid.uuid4().hex}.h5"
             )
@@ -783,6 +876,36 @@ class PackedH5DB(DatabaseABC):
                     tmp_path.unlink()
                 raise
 
+    @staticmethod
+    def _formula_candidate_rows(
+        f: Any, rec: Any, cand_rows: np.ndarray, formula: str
+    ) -> np.ndarray:
+        """Filter record rows whose element counts match ``formula``."""
+        from .sqlite import _formula_species_counts
+
+        target = _formula_species_counts(formula)
+        if target is None or cand_rows.size == 0:
+            return np.empty(0, dtype=cand_rows.dtype)
+        a0_all = np.asarray(rec["atom_start"][()], dtype=np.int64)
+        a1_all = np.asarray(rec["atom_end"][()], dtype=np.int64)
+        # Vectorized natoms prefilter before touching per-row atom numbers.
+        n_expected = sum(target.values())
+        cand_rows = cand_rows[
+            (a1_all[cand_rows] - a0_all[cand_rows]) == n_expected
+        ]
+        z_keys = np.asarray(sorted(target), dtype=np.int64)
+        z_cnts = np.asarray([target[int(z)] for z in z_keys], dtype=np.int64)
+        nums_ds = f["atoms"]["numbers"]
+        keep: list[int] = []
+        for r in cand_rows.tolist():
+            nums_r = np.asarray(
+                nums_ds[int(a0_all[r]) : int(a1_all[r])], dtype=np.int64
+            )
+            uz, uc = np.unique(nums_r, return_counts=True)
+            if np.array_equal(uz, z_keys) and np.array_equal(uc, z_cnts):
+                keep.append(r)
+        return np.asarray(keep, dtype=cand_rows.dtype)
+
     @override
     def query(
         self,
@@ -794,40 +917,44 @@ class PackedH5DB(DatabaseABC):
         cls: type[T_Graph] = SysGraph,  # type: ignore[assignment]
         batch_size: int = 256,
     ) -> list[tuple[str, T_Graph]]:
-        with self.__lock, self._file_handle("r") as f:
-            rec = f["records"]
-            n_tot = int(rec["alive"].shape[0])
-            if n_tot == 0:
-                return []
-            mask = np.asarray(rec["alive"][()], dtype=bool)
-            if natoms is not None:
-                a0 = np.asarray(rec["atom_start"][()], dtype=np.int64)
-                a1 = np.asarray(rec["atom_end"][()], dtype=np.int64)
-                mask &= (a1 - a0) == int(natoms)
-            if energy_min is not None or energy_max is not None:
-                has_e = np.asarray(rec["has_energy"][()], dtype=bool)
-                e_vals = np.asarray(rec["energy"][()], dtype=np.float64)
-                mask &= has_e & np.isfinite(e_vals)
-                if energy_min is not None:
-                    mask &= e_vals >= float(energy_min)
-                if energy_max is not None:
-                    mask &= e_vals <= float(energy_max)
-            cand_rows = np.flatnonzero(mask)
-            if cand_rows.size == 0:
-                return []
-            all_keys = rec["key"].asstr()[()]
-            prefix = None if formula is None else f"{formula}-"
-            matched: list[tuple[str, int]] = []
-            for r in cand_rows.tolist():
-                k_str = str(all_keys[r])
-                if prefix is not None and not k_str.startswith(prefix):
-                    continue
-                matched.append((k_str, r))
-            matched.sort(key=lambda kv: kv[0])
-            out: list[tuple[str, T_Graph]] = []
-            for k_str, r in matched:
-                g = cls.from_dict(self._read_row_dict(f, r), parse_bonds=None)
-                if formula is not None and g.formula != formula:
-                    continue
-                out.append((k_str, g))
-            return out
+        with self.__lock:
+            self._ensure_fresh_index()
+            with self._file_handle("r") as f:
+                rec = f["records"]
+                n_tot = int(rec["alive"].shape[0])
+                if n_tot == 0:
+                    return []
+                mask = np.asarray(rec["alive"][()], dtype=bool)
+                if natoms is not None:
+                    a0 = np.asarray(rec["atom_start"][()], dtype=np.int64)
+                    a1 = np.asarray(rec["atom_end"][()], dtype=np.int64)
+                    mask &= (a1 - a0) == int(natoms)
+                if energy_min is not None or energy_max is not None:
+                    has_e = np.asarray(rec["has_energy"][()], dtype=bool)
+                    e_vals = np.asarray(rec["energy"][()], dtype=np.float64)
+                    mask &= has_e & np.isfinite(e_vals)
+                    if energy_min is not None:
+                        mask &= e_vals >= float(energy_min)
+                    if energy_max is not None:
+                        mask &= e_vals <= float(energy_max)
+                cand_rows = np.flatnonzero(mask)
+                if cand_rows.size == 0:
+                    return []
+                all_keys = rec["key"].asstr()[()]
+                if formula is not None:
+                    cand_rows = self._formula_candidate_rows(
+                        f, rec, cand_rows, formula
+                    )
+                matched: list[tuple[str, int]] = [
+                    (str(all_keys[r]), r) for r in cand_rows.tolist()
+                ]
+                matched.sort(key=lambda kv: kv[0])
+                out: list[tuple[str, T_Graph]] = []
+                for k_str, r in matched:
+                    g = cls.from_dict(
+                        self._read_row_dict(f, r), parse_bonds=None
+                    )
+                    if formula is not None and g.formula != formula:
+                        continue
+                    out.append((k_str, g))
+                return out

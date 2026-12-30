@@ -207,14 +207,72 @@ def delta_from_energy_error(lambda_max: float, energy_error: float) -> float:
     return sqrt(2.0 * float(energy_error) / float(lambda_max))
 
 
+def _shortest_arc_rotation(v_from: np.ndarray, v_to: np.ndarray) -> np.ndarray:
+    """Return a proper SO(3) rotation mapping unit ``v_from`` onto ``v_to``."""
+    u = np.asarray(v_from, dtype=float)
+    v = np.asarray(v_to, dtype=float)
+    nu = float(np.linalg.norm(u))
+    nv = float(np.linalg.norm(v))
+    if nu <= 1e-12 or nv <= 1e-12:
+        return np.eye(3)
+    u = u / nu
+    v = v / nv
+    c = float(np.clip(np.dot(u, v), -1.0, 1.0))
+    if c >= 1.0 - 1e-12:
+        return np.eye(3)
+    if c <= -1.0 + 1e-12:
+        basis = (
+            np.array([1.0, 0.0, 0.0])
+            if abs(float(u[0])) < 0.9
+            else np.array([0.0, 1.0, 0.0])
+        )
+        axis = np.cross(u, basis)
+        axis /= float(np.linalg.norm(axis))
+        return 2.0 * np.outer(axis, axis) - np.eye(3)
+    k = np.cross(u, v)
+    k_mat = np.array(
+        [
+            [0.0, -k[2], k[1]],
+            [k[2], 0.0, -k[0]],
+            [-k[1], k[0], 0.0],
+        ],
+        dtype=float,
+    )
+    return np.eye(3) + k_mat + (k_mat @ k_mat) / (1.0 + c)
+
+
+def _axis_angle_rotation(
+    axis: np.ndarray, cos_phi: float, sin_phi: float
+) -> np.ndarray:
+    """Return a proper SO(3) Rodrigues rotation around unit ``axis``."""
+    a0, a1, a2 = float(axis[0]), float(axis[1]), float(axis[2])
+    k_mat = np.array(
+        [
+            [0.0, -a2, a1],
+            [a2, 0.0, -a0],
+            [-a1, a0, 0.0],
+        ],
+        dtype=float,
+    )
+    return np.eye(3) + sin_phi * k_mat + (1.0 - cos_phi) * (k_mat @ k_mat)
+
+
 def _procrustes(
     ref: np.ndarray,
     cur: np.ndarray,
     allow_reflection: bool = False,
+    *,
+    normal_guard: tuple[np.ndarray, np.ndarray, float] | None = None,
+    delta: float | None = None,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Fit ``ref ~= cur @ O.T + t`` and return ``(O, t, distances)``."""
     if len(ref) == 0:
-        return np.eye(3), np.zeros(3), np.zeros(0, dtype=float)
+        rot0 = (
+            _shortest_arc_rotation(normal_guard[1], normal_guard[0])
+            if normal_guard is not None
+            else np.eye(3)
+        )
+        return rot0, np.zeros(3), np.zeros(0, dtype=float)
 
     ref_centroid = ref.mean(axis=0)
     cur_centroid = cur.mean(axis=0)
@@ -222,11 +280,64 @@ def _procrustes(
     cur_c = cur - cur_centroid
 
     cross = cur_c.T @ ref_c
-    u, _, vt = np.linalg.svd(cross)
-    rotation = vt.T @ u.T
-    if not allow_reflection and np.linalg.det(rotation) < 0:
-        vt[-1, :] *= -1.0
+    u, s, vt = np.linalg.svd(cross)
+    s_tol = 1e-8 * max(1.0, float(s[0]))
+    if len(ref) == 1 or float(s[0]) <= 1e-12:
+        rotation = (
+            _shortest_arc_rotation(normal_guard[1], normal_guard[0])
+            if normal_guard is not None
+            else np.eye(3)
+        )
+    else:
         rotation = vt.T @ u.T
+        if not allow_reflection and np.linalg.det(rotation) < 0:
+            vt_p = vt.copy()
+            vt_p[-1, :] *= -1.0
+            rotation = vt_p.T @ u.T
+        if normal_guard is not None:
+            n_ref, n_cur, _ = normal_guard
+            if float(s[1]) <= s_tol:
+                # Collinear (rank-1): spin freely around the principal axis
+                # to maximize n_ref . (R @ n_cur) with identical residual.
+                e_ref = vt[0, :]
+                e_norm = float(np.linalg.norm(e_ref))
+                if e_norm > 1e-12:
+                    e_ref = e_ref / e_norm
+                    v_cur = rotation @ n_cur
+                    a = float(np.dot(n_ref, e_ref))
+                    b = float(np.dot(v_cur, e_ref))
+                    p_ref = n_ref - a * e_ref
+                    p_cur = v_cur - b * e_ref
+                    np_ref = float(np.linalg.norm(p_ref))
+                    np_cur = float(np.linalg.norm(p_cur))
+                    if np_ref > 1e-12 and np_cur > 1e-12:
+                        u_ref = p_ref / np_ref
+                        u_cur = p_cur / np_cur
+                        cos_phi = float(
+                            np.clip(np.dot(u_cur, u_ref), -1.0, 1.0)
+                        )
+                        sin_phi = float(np.dot(e_ref, np.cross(u_cur, u_ref)))
+                        rotation = (
+                            _axis_angle_rotation(e_ref, cos_phi, sin_phi)
+                            @ rotation
+                        )
+            elif allow_reflection and not _normal_orientation_ok(
+                rotation, *normal_guard
+            ):
+                # Planar (rank-2) or near-planar (rank-3) under O(3): check
+                # the opposite-handed solution obtained by flipping vt[-1].
+                vt_alt = vt.copy()
+                vt_alt[-1, :] *= -1.0
+                rot_alt = vt_alt.T @ u.T
+                if _normal_orientation_ok(rot_alt, *normal_guard):
+                    if float(s[2]) <= s_tol:
+                        rotation = rot_alt
+                    elif delta is not None:
+                        alt_l2 = float(
+                            np.linalg.norm(ref_c - cur_c @ rot_alt.T)
+                        )
+                        if alt_l2 <= float(delta) + 1e-12:
+                            rotation = rot_alt
     translation = ref_centroid - rotation @ cur_centroid
     residual = ref - (cur @ rotation.T + translation)
     distances = np.linalg.norm(residual, axis=1)
@@ -241,11 +352,14 @@ def _result_from_permutation(
     *,
     ambiguous: bool,
     allow_reflection: bool,
+    normal_guard: tuple[np.ndarray, np.ndarray, float] | None = None,
 ) -> ITLIEEResult:
     rotation, translation, distances = _procrustes(
         ref,
         cur[permutation],
         allow_reflection=allow_reflection,
+        normal_guard=normal_guard,
+        delta=delta,
     )
     l2 = float(np.linalg.norm(distances))
     rmsd = float(np.sqrt(np.mean(distances**2))) if len(distances) else 0.0
@@ -595,6 +709,7 @@ def _triad_hungarian_presolve(
                         delta,
                         ambiguous=False,
                         allow_reflection=allow_reflection,
+                        normal_guard=normal_guard,
                     )
                     if res.is_valid and (
                         normal_guard is None
@@ -624,10 +739,10 @@ def _match_permutation(
     if n == 0:
         return np.array([], dtype=int)
     if n == 1:
-        if normal_guard is not None and not _normal_orientation_ok(
-            np.eye(3), *normal_guard
-        ):
-            return None
+        if normal_guard is not None:
+            rot1 = _shortest_arc_rotation(normal_guard[1], normal_guard[0])
+            if not _normal_orientation_ok(rot1, *normal_guard):
+                return None
         return np.array([0], dtype=int)
 
     if d_ref is None:
@@ -706,6 +821,7 @@ def _match_permutation(
                     delta,
                     ambiguous=False,
                     allow_reflection=allow_reflection,
+                    normal_guard=normal_guard,
                 )
                 if result.is_valid and (
                     normal_guard is None
@@ -888,18 +1004,20 @@ class ITLEEReference:
         if not _same_color_multiset(self.colors, cur_colors_arr):
             return None
         if self.n == 0:
-            if normal_guard is not None and not _normal_orientation_ok(
-                np.eye(3), *normal_guard
-            ):
-                return None
-            return _result_from_permutation(
+            res0 = _result_from_permutation(
                 self.positions,
                 cur,
                 np.array([], dtype=int),
                 delta,
                 ambiguous=False,
                 allow_reflection=allow_reflection,
+                normal_guard=normal_guard,
             )
+            if normal_guard is not None and not _normal_orientation_ok(
+                res0.rotation, *normal_guard
+            ):
+                return None
+            return res0
         pdist_cur = _condensed_dist(cur)
         fp_cur = _fingerprint_from_condensed(pdist_cur, cur_colors_arr, self.n)
         if not _fingerprint_ok_from_fp(self.fingerprint, fp_cur, float(delta)):
@@ -943,6 +1061,7 @@ class ITLEEReference:
             delta,
             ambiguous=ambiguous,
             allow_reflection=allow_reflection,
+            normal_guard=normal_guard,
         )
 
 
@@ -1022,6 +1141,7 @@ def itlee_check_permutation(
         delta,
         ambiguous=ambiguous,
         allow_reflection=allow_reflection,
+        normal_guard=normal_guard,
     )
     if not result.is_valid:
         return None
@@ -1045,26 +1165,64 @@ def _itlee_rows_batch(
     cur_mean = cur_blk.mean(axis=1, keepdims=True)
     cur_c = cur_blk - cur_mean
     cross = np.einsum("mki,kj->mij", cur_c, ref_c)
-    u, _, vt = np.linalg.svd(cross)
+    u, s, vt = np.linalg.svd(cross)
     rotation = np.swapaxes(vt, 1, 2) @ np.swapaxes(u, 1, 2)
     if not allow_reflection:
         flip = np.linalg.det(rotation) < 0
         if np.any(flip):
-            vt = vt.copy()
-            vt[flip, -1, :] *= -1.0
-            rotation[flip] = np.swapaxes(vt[flip], 1, 2) @ np.swapaxes(
+            vt_p = vt.copy()
+            vt_p[flip, -1, :] *= -1.0
+            rotation[flip] = np.swapaxes(vt_p[flip], 1, 2) @ np.swapaxes(
                 u[flip], 1, 2
             )
     fitted = np.einsum("mki,mji->mkj", cur_c, rotation)
     distances = np.linalg.norm(ref_c[None] - fitted, axis=-1)
     l2 = np.linalg.norm(distances, axis=1)
     rmsd = np.sqrt(np.mean(distances**2, axis=1))
-    valid = l2 <= delta + 1e-12
+    valid_dist = l2 <= delta + 1e-12
     if n_ref is not None and n_cur_blk is not None and min_cos is not None:
         rotated_n = np.einsum("mij,mj->mi", rotation, n_cur_blk)
         dots = rotated_n @ n_ref
-        valid = valid & (dots >= min_cos - 1e-12)
-    return valid, rmsd
+        ok_n = dots >= min_cos - 1e-12
+        retry_idx = np.flatnonzero(valid_dist & (~ok_n))
+        for idx in retry_idx.tolist():
+            s_row = s[idx]
+            s_tol = 1e-8 * max(1.0, float(s_row[0]))
+            if cur_blk.shape[1] <= 1 or float(s_row[0]) <= 1e-12:
+                # Rank-0: shortest-arc rotation aligns normals exactly.
+                ok_n[idx] = min_cos - 1e-12 <= 1.0
+            elif float(s_row[1]) <= s_tol:
+                # Rank-1 (collinear): closed-form maximum axial alignment.
+                e_ref = vt[idx, 0, :]
+                e_norm = float(np.linalg.norm(e_ref))
+                if e_norm > 1e-12:
+                    e_ref = e_ref / e_norm
+                    v_cur = rotation[idx] @ n_cur_blk[idx]
+                    a = float(np.dot(n_ref, e_ref))
+                    b = float(np.dot(v_cur, e_ref))
+                    np_ref = float(np.linalg.norm(n_ref - a * e_ref))
+                    np_cur = float(np.linalg.norm(v_cur - b * e_ref))
+                    c_max = a * b + np_ref * np_cur
+                    ok_n[idx] = c_max >= min_cos - 1e-12
+            elif allow_reflection:
+                # Planar (rank-2) or near-planar (rank-3) under O(3).
+                vt_alt = vt[idx].copy()
+                vt_alt[-1, :] *= -1.0
+                rot_alt = vt_alt.T @ u[idx].T
+                if float(np.dot(n_ref, rot_alt @ n_cur_blk[idx])) >= (
+                    min_cos - 1e-12
+                ):
+                    if float(s_row[2]) <= s_tol:
+                        ok_n[idx] = True
+                    else:
+                        d_alt = np.linalg.norm(
+                            ref_c - cur_c[idx] @ rot_alt.T, axis=1
+                        )
+                        if float(np.linalg.norm(d_alt)) <= delta + 1e-12:
+                            ok_n[idx] = True
+                            rmsd[idx] = float(np.sqrt(np.mean(d_alt**2)))
+        return valid_dist & ok_n, rmsd
+    return valid_dist, rmsd
 
 
 def _itlee_rows_rmin_chunk(cur_blk: np.ndarray) -> np.ndarray:
@@ -1194,50 +1352,20 @@ def itlee_check_rows(
             and n_cur_mat is not None
             and min_cos_val is not None
         ):
-            ok0 = (n_cur_mat @ n_ref_vec) >= min_cos_val - 1e-12
+            ok0 = np.full(m, min_cos_val - 1e-12 <= 1.0, dtype=bool)
             return ok0, np.zeros(m)
         return np.ones(m, dtype=bool), np.zeros(m)
 
-    # Ambiguity warning, as in the scalar version (r_min of both clouds).
+    # Compute batched Procrustes alignment first, then check the ambiguity
+    # warning (delta >= r_min) lazily via the exact triangle inequality:
+    # r_cur >= r_ref - 2 * sqrt(k) * rmsd, skipping the O(m * k^2) pairwise
+    # distance scan for all rows guaranteed to satisfy r_cur > delta.
     r_ref = _min_positive_pair_distance(ref)
-    rmin_chunk = 512
-    if k >= 2:
-        rmin_ranges = [
-            (st, min(st + rmin_chunk, m)) for st in range(0, m, rmin_chunk)
-        ]
-        if workers != 1 and len(rmin_ranges) > 1:
-            from graphatoms.parallel._exec import _thread_executor
-
-            n_workers = None if int(workers) <= 0 else int(workers)
-            with _thread_executor(
-                nworkers=n_workers, thread_limit=1
-            ) as executor:
-                parts = executor.map(
-                    lambda rg: _itlee_rows_rmin_chunk(cur[rg[0] : rg[1]]),
-                    rmin_ranges,
-                )
-            r_cur = np.concatenate(parts)
-        else:
-            parts = [
-                _itlee_rows_rmin_chunk(cur[st:sp_]) for st, sp_ in rmin_ranges
-            ]
-            r_cur = np.concatenate(parts)
-    else:
-        r_cur = np.full(m, np.inf)
-    r_min = np.minimum(r_ref, r_cur)
-    if np.any(np.isfinite(r_min) & (delta >= r_min)):
-        warnings.warn(
-            f"delta={delta:.3f} >= r_min={float(np.min(r_min)):.3f}; "
-            "the ITLEE result is ambiguous.",
-            RuntimeWarning,
-            stacklevel=2,
-        )
-
     ref_c = ref - ref.mean(axis=0)
     batch_chunk = 1024
     ranges = [(st, min(st + batch_chunk, m)) for st in range(0, m, batch_chunk)]
     if len(ranges) == 1:
-        return _itlee_rows_batch(
+        valid, rmsd = _itlee_rows_batch(
             ref_c,
             cur,
             delta,
@@ -1246,7 +1374,7 @@ def itlee_check_rows(
             n_cur_mat,
             min_cos_val,
         )
-    if workers != 1:
+    elif workers != 1:
         from graphatoms.parallel._exec import _thread_executor
 
         n_workers = None if int(workers) <= 0 else int(workers)
@@ -1263,6 +1391,8 @@ def itlee_check_rows(
                 ),
                 ranges,
             )
+        valid = np.concatenate([r[0] for r in results])
+        rmsd = np.concatenate([r[1] for r in results])
     else:
         results = [
             _itlee_rows_batch(
@@ -1276,8 +1406,40 @@ def itlee_check_rows(
             )
             for st, sp_ in ranges
         ]
-    valid = np.concatenate([r[0] for r in results])
-    rmsd = np.concatenate([r[1] for r in results])
+        valid = np.concatenate([r[0] for r in results])
+        rmsd = np.concatenate([r[1] for r in results])
+
+    if np.isfinite(r_ref) and delta >= r_ref:
+        warnings.warn(
+            f"delta={delta:.3f} >= r_min={float(r_ref):.3f}; "
+            "the ITLEE result is ambiguous.",
+            RuntimeWarning,
+            stacklevel=2,
+        )
+    elif k >= 2:
+        if np.isfinite(r_ref):
+            gap = float(r_ref) - float(delta)
+            suspect_mask = (2.0 * sqrt(float(k)) * rmsd) >= gap - 1e-12
+            suspect_idx = np.flatnonzero(suspect_mask)
+        else:
+            suspect_idx = np.arange(m, dtype=np.intp)
+        if suspect_idx.size > 0:
+            rmin_chunk = 512
+            min_r_cur = float("inf")
+            for s0 in range(0, len(suspect_idx), rmin_chunk):
+                blk_idx = suspect_idx[s0 : s0 + rmin_chunk]
+                r_blk = _itlee_rows_rmin_chunk(cur[blk_idx])
+                cur_min = float(np.min(r_blk))
+                if cur_min < min_r_cur:
+                    min_r_cur = cur_min
+            eff_r_min = min(float(r_ref), min_r_cur)
+            if np.isfinite(eff_r_min) and delta >= eff_r_min:
+                warnings.warn(
+                    f"delta={delta:.3f} >= r_min={eff_r_min:.3f}; "
+                    "the ITLEE result is ambiguous.",
+                    RuntimeWarning,
+                    stacklevel=2,
+                )
     return valid, rmsd
 
 
@@ -1335,18 +1497,20 @@ def itlee_equiv(
         return None
 
     if len(ref) == 0:
-        if normal_guard is not None and not _normal_orientation_ok(
-            np.eye(3), *normal_guard
-        ):
-            return None
-        return _result_from_permutation(
+        res0 = _result_from_permutation(
             ref,
             cur,
             np.array([], dtype=int),
             delta,
             ambiguous=False,
             allow_reflection=allow_reflection,
+            normal_guard=normal_guard,
         )
+        if normal_guard is not None and not _normal_orientation_ok(
+            res0.rotation, *normal_guard
+        ):
+            return None
+        return res0
 
     reference = ITLEEReference(ref, ref_colors_arr)
     return reference.equiv(

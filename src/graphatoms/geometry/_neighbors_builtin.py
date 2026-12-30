@@ -168,6 +168,52 @@ def _orthogonal_periodic_cell(
     return full
 
 
+def _torus_median_shift(
+    diff_cart: np.ndarray,
+    cell: np.ndarray,
+    pbc: np.ndarray,
+    *,
+    full: np.ndarray | None = None,
+    inv_full: np.ndarray | None = None,
+) -> np.ndarray:
+    """Estimate a global periodic translation shift on the torus.
+
+    Computes the per-axis circular mean in fractional coordinates followed by
+    a 1-step wrapped median. This is permutation-invariant, exact on
+    triclinic cells, immune to wrap jumps across +-L/2, and resistant to up
+    to 50% reconstructed outlier atoms.
+    """
+    arr = np.asarray(diff_cart, dtype=float).reshape(-1, 3)
+    if len(arr) == 0:
+        return np.zeros(3, dtype=float)
+    pbc_arr = np.asarray(pbc, dtype=bool).reshape(3)
+    if not bool(np.any(pbc_arr)):
+        return np.median(arr, axis=0)
+    if full is None or inv_full is None:
+        try:
+            full = _orthogonal_periodic_cell(cell, pbc_arr)
+            inv_full = np.linalg.inv(full)
+        except (ValueError, np.linalg.LinAlgError):
+            return np.median(arr, axis=0)
+    df = arr @ inv_full
+    med_frac = np.empty(3, dtype=float)
+    for k in range(3):
+        col = df[:, k]
+        if bool(pbc_arr[k]):
+            angles = (2.0 * np.pi) * col
+            s_mean = float(np.mean(np.sin(angles)))
+            c_mean = float(np.mean(np.cos(angles)))
+            if s_mean * s_mean + c_mean * c_mean > 1e-24:
+                center = float(np.arctan2(s_mean, c_mean) / (2.0 * np.pi))
+            else:
+                center = float(col[0])
+            wrapped = ((col - center + 0.5) % 1.0) - 0.5
+            med_frac[k] = center + float(np.median(wrapped))
+        else:
+            med_frac[k] = float(np.median(col))
+    return med_frac @ full
+
+
 def _ensure_orthogonal_pbc_cell(
     cell: np.ndarray,
     pbc: np.ndarray | bool | None,
@@ -178,6 +224,7 @@ def _ensure_orthogonal_pbc_cell(
     avoid_tol: float = 0.5,
     shift_to_box: bool = True,
     cubic_nonperiodic: bool = False,
+    equal_nonperiodic: bool = False,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Return ``(cell_3d, shift)`` with orthogonal vacuum along non-PBC axes.
 
@@ -202,6 +249,9 @@ def _ensure_orthogonal_pbc_cell(
         cubic_nonperiodic: If ``True`` and no axis is periodic, builds a cubic
             vacuum box ``diag(L, L, L)`` so molecular point-group symmetries
             (including cubic/tetrahedral groups) are preserved.
+        equal_nonperiodic: If ``True`` and exactly one axis is periodic (1D
+            wire), gives both orthogonal non-periodic transverse axes the same
+            length so axial rotational symmetries (e.g. C4 / D4h) are kept.
 
     Returns:
         Tuple ``(ortho_cell, shift)`` where ``ortho_cell`` has shape ``(3, 3)``
@@ -246,6 +296,37 @@ def _ensure_orthogonal_pbc_cell(
     avoid: list[float] = (
         [float(x) for x in avoid_lengths] if avoid_lengths is not None else []
     )
+    if equal_nonperiodic and n_per == 1:
+        np_axes = [axis for axis in range(3) if not periodic[axis]]
+        units: list[np.ndarray] = []
+        p_mins: list[float] = []
+        spans_np: list[float] = []
+        for axis in np_axes:
+            unit = ortho[axis] / max(float(np.linalg.norm(ortho[axis])), 1e-12)
+            units.append(unit)
+            if len(pos):
+                proj = pos @ unit
+                p_min = float(proj.min())
+                span = float(proj.max() - p_min)
+            else:
+                p_min = 0.0
+                span = 0.0
+            p_mins.append(p_min)
+            spans_np.append(span)
+        length = max(max(spans_np) + float(min_vacuum), float(min_vacuum))
+        # Same non-commensurate 3.71 A step as the per-axis branch below so
+        # the vacuum length never coincides with a periodic lattice length.
+        if avoid:
+            while any(abs(length - target) <= avoid_tol for target in avoid):
+                length += 3.71
+        for axis, unit, p_min, span in zip(
+            np_axes, units, p_mins, spans_np, strict=True
+        ):
+            ortho[axis] = unit * length
+            if shift_to_box and len(pos):
+                shift = shift + unit * (0.5 * (length - span) - p_min)
+        return ortho, shift
+
     for axis in range(3):
         if periodic[axis]:
             continue
@@ -951,21 +1032,29 @@ class MICKDTree:
         assert self._tree is not None  # noqa: S101
         kd_w = _kd_workers(workers)
         n_tree = len(self._all_pts)
+        # Allow a tiny 1e-12 slack for IEEE-754 wrapping roundoff on exact
+        # boundary hits (d == bound / cutoff), then filter by bound + 1e-12.
+        query_bound = (
+            min(self.cutoff + 1e-9, bound + 1e-12)
+            if (self.periodic and np.isfinite(bound))
+            else (bound + 1e-12 if np.isfinite(bound) else bound)
+        )
 
         if k_int == 1 or not self.periodic or n_tree == self.natoms:
             k_eff = min(k_int, n_tree)
             dists_raw, raw_idx = self._tree.query(
                 q_pts,
                 k=k_eff,
-                distance_upper_bound=bound,
+                distance_upper_bound=query_bound,
                 workers=kd_w,
             )
             dists_arr = np.asarray(dists_raw, dtype=float)
             idx_arr = np.asarray(raw_idx, dtype=np.intp)
-            valid = idx_arr < n_tree
+            valid = (idx_arr < n_tree) & (dists_arr <= bound + 1e-12)
             mapped = np.full(idx_arr.shape, -1, dtype=np.intp)
             if np.any(valid):
                 mapped[valid] = self._orig[idx_arr[valid]]
+            dists_arr = np.where(valid, dists_arr, np.inf)
             if k_int > k_eff:
                 d_pad = np.full((m, k_int), np.inf, dtype=float)
                 i_pad = np.full((m, k_int), -1, dtype=np.intp)
@@ -980,33 +1069,52 @@ class MICKDTree:
                 return dists_arr[0], mapped[0]
             return dists_arr, mapped
 
-        k_probe = min(n_tree, max(k_int * 4, k_int + 8))
-        dists_raw, raw_idx = self._tree.query(
-            q_pts,
-            k=k_probe,
-            distance_upper_bound=bound,
-            workers=kd_w,
-        )
-        dists_2d = np.asarray(dists_raw, dtype=float).reshape(m, k_probe)
-        idx_2d = np.asarray(raw_idx, dtype=np.intp).reshape(m, k_probe)
         d_out = np.full((m, k_int), np.inf, dtype=float)
         i_out = np.full((m, k_int), -1, dtype=np.intp)
-        for row in range(m):
-            seen: set[int] = set()
-            filled = 0
-            for col in range(k_probe):
-                ridx = int(idx_2d[row, col])
-                if ridx >= n_tree:
-                    break
-                orig_j = int(self._orig[ridx])
-                if orig_j in seen:
-                    continue
-                seen.add(orig_j)
-                d_out[row, filled] = float(dists_2d[row, col])
-                i_out[row, filled] = orig_j
-                filled += 1
-                if filled == k_int:
-                    break
+        k_probe = min(n_tree, max(k_int * 4, k_int + 8))
+        pending_rows = np.arange(m, dtype=np.intp)
+        while pending_rows.size > 0:
+            dists_raw, raw_idx = self._tree.query(
+                q_pts[pending_rows],
+                k=k_probe,
+                distance_upper_bound=query_bound,
+                workers=kd_w,
+            )
+            dists_2d = np.asarray(dists_raw, dtype=float).reshape(
+                len(pending_rows), k_probe
+            )
+            idx_2d = np.asarray(raw_idx, dtype=np.intp).reshape(
+                len(pending_rows), k_probe
+            )
+            next_pending: list[int] = []
+            for local_r, row in enumerate(pending_rows.tolist()):
+                seen: set[int] = set()
+                filled = 0
+                exhausted = False
+                for col in range(k_probe):
+                    ridx = int(idx_2d[local_r, col])
+                    if ridx >= n_tree:
+                        exhausted = True
+                        break
+                    dist_val = float(dists_2d[local_r, col])
+                    if dist_val > bound + 1e-12:
+                        exhausted = True
+                        break
+                    orig_j = int(self._orig[ridx])
+                    if orig_j in seen:
+                        continue
+                    seen.add(orig_j)
+                    d_out[row, filled] = dist_val
+                    i_out[row, filled] = orig_j
+                    filled += 1
+                    if filled == k_int:
+                        break
+                if filled < k_int and not exhausted and k_probe < n_tree:
+                    next_pending.append(row)
+            if not next_pending:
+                break
+            pending_rows = np.asarray(next_pending, dtype=np.intp)
+            k_probe = min(n_tree, k_probe * 2)
         if single:
             return d_out[0], i_out[0]
         return d_out, i_out
@@ -1064,7 +1172,7 @@ class MICKDTree:
         ub = (
             max_r
             if strict
-            else min(self.cutoff, max_r + 1e-12)
+            else min(self.cutoff + 1e-9, max_r + 1e-12)
             if self.periodic
             else max_r + 1e-12
         )
@@ -1076,7 +1184,7 @@ class MICKDTree:
         within = (
             (raw_idx < n_tree) & (dists < r_vec)
             if strict
-            else (raw_idx < n_tree) & (dists <= r_vec)
+            else (raw_idx < n_tree) & (dists <= r_vec + 1e-12)
         )
         if not np.any(within):
             return False
@@ -1095,7 +1203,8 @@ class MICKDTree:
             r_i = float(r_vec[row])
             if r_i < 0.0 or (strict and r_i <= 0.0):
                 continue
-            cand = self._tree.query_ball_point(q_pts[row], r=r_i)
+            r_ball = r_i if strict else r_i + 1e-12
+            cand = self._tree.query_ball_point(q_pts[row], r=r_ball)
             for c_idx in cand:
                 if int(self._orig[c_idx]) in excl:
                     continue
