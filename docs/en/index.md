@@ -32,7 +32,8 @@ auto-delegation to [`ArrayFF`](https://liugaoyong.github.io/ArrayFF/)
 
     Exact BLISS, $O(E \log E)$ sparse BLISS, optional nauty, and fast
     Weisfeiler–Lehman hashes; `igraph` (LAD/VF2), `rustworkx`, `networkx`, and
-    `rdkit` subgraph isomorphism with compact `int32` rows and `algorithm="auto"`.
+    `rdkit` subgraph isomorphism with compact `int32` rows, `algorithm="auto"`,
+    and `CatalogMatcher` multi-pattern matching.
 
     [:octicons-arrow-right-24: Graphs, Keys & Matching](user-guide/graph-and-matching.md)
 
@@ -50,9 +51,10 @@ auto-delegation to [`ArrayFF`](https://liugaoyong.github.io/ArrayFF/)
 
     ---
 
-    Uniform `DictDB`, 256-bucket sharded `DirDB`, HDF5 (`AseH5DB`), and SQLite
-    (`AseSqliteDB`) storage with native graph reads, plus built-in local
-    parallelism that automatically unlocks `arrayff.parallel` when installed.
+    Uniform `DictDB`, 256-bucket sharded `DirDB`, HDF5 (`AseH5DB` & packed
+    `PackedH5DB`), and SQLite (`AseSqliteDB`) storage with native graph reads,
+    plus built-in local parallel that automatically unlocks `arrayff.parallel`
+    when installed.
 
     [:octicons-arrow-right-24: Databases & Parallelism](user-guide/databases-and-parallel.md)
 

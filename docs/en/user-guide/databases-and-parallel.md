@@ -1,6 +1,6 @@
 # Persistent Databases & Dual-Backend Parallelism
 
-`graphatoms` provides a unified, key-deduplicated persistence layer across four
+`graphatoms` provides a unified, key-deduplicated persistence layer across five
 storage backends, alongside a composable parallel layer that runs standalone
 locally and upgrades automatically to `arrayff.parallel` when `arrayff>=0.4.0`
 is installed.
@@ -12,8 +12,9 @@ Create or open any backend through `get_db(format=..., path=..., append=True, ke
 | `format` | Class | Extra Needed | Best For | Key Features |
 | --- | --- | --- | --- | --- |
 | `"dict"` (default) | `DictDB` | Built-in | In-memory caches & unit tests | Stores `SysGraph` directly with zero serialization overhead |
-| `"folder"` / `"dir"` | `DirDB` | Built-in | HPC filesystems & parallel I/O | 256-bucket prefix sharding (`shard_depth=1`), transparent legacy flat-dir reads, $O(1)$ in-memory key index, threaded batch I/O |
+| `"folder"` / `"dir"` | `DirDB` | Built-in | HPC filesystems & parallel I/O | 256-bucket prefix sharding (`shard_depth=1`), transparent legacy flat-dir reads, optional compressed `.npz` (`compress=True`) and SQLite manifest (`use_index=True`), $O(1)$ in-memory key index, threaded batch I/O |
 | `"hdf5"` / `"h5"` | `AseH5DB` | `graphatoms[hdf5]` | Compact single-file archives | Staged atomic overwrites, per-thread `with db.session():` handle, `read_only=True` support, in-memory key cache |
+| `"packed_h5"` / `"packed_hdf5"` | `PackedH5DB` | `graphatoms[hdf5]` | High-throughput large-archive storage | Packed flat-array HDF5 datasets (default `"lzf"` compression, `compression=None` to disable), vectorized `query()`, `read_only=True`, `compact()`, transactional resize rollback, and multi-writer cache refresh (`single_writer=False`) |
 | `"sqlite"` | `AseSqliteDB` | Built-in | Transactional relational storage | Atomic single-transaction overwrite rollback, per-thread `with db.session():`, `read_only=True` (immutable WAL-safe), lossless `AtomTag`/`coordination`/`distance`/`sticking`/`NaN` energy persistence |
 
 ### Common Contract (`DatabaseABC`)

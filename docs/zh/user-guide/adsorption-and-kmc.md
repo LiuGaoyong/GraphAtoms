@@ -22,8 +22,9 @@ ref = SubstrateReference.from_substrate(clean_slab)
 随后对共享该基底的每一帧吸附构型，`local_adsorption_key(atoms, is_adsorbate=n_sub, reference=ref, ...)` 彻底跳过基底内部成键检测，仅构造二部局域基元图（吸附物 + 按洁净基底确定性 3 跳 WL 摘要着色的接触基底原子 + 可选氢键虚拟节点）：
 
 - **方法可选**：`method="bliss"`（精确 BLISS 摘要，~0.56 ms/帧）、`method="wl"`（零 `igraph` 构造，~0.52 ms/帧）或 `method="nauty"`。
-- **基底拓扑上下文（可选）**：`substrate_topology="none"`（默认）省略基底-基底边；`"binding"` 加入结合基底原子间的洁净静态基底边（区分共吸附物近邻间距）；`"shell"` 进一步纳入结合原子的 1 跳洁净基底壳层（在保持抗弛豫抖动的同时从拓扑上区分 fcc 与 hcp 穴位）。
-- **氢键网络区分**：`include_hbonds=True` 为非共价 `H...X`（$X \in \{\mathrm{N}, \mathrm{O}, \mathrm{F}\}$）接触插入虚拟氢键节点，并支持 `hbond_min_angle`（$D\text{–}H\cdots A$ 夹角过滤）。
+- **基底拓扑上下文（可选）**：`substrate_topology="none"`（默认）省略基底-基底边；`"binding"` 加入结合基底原子间的洁净静态基底边（区分共吸附物近邻间距）；`"shell"` 进一步纳入结合原子的 1 跳洁净基底壳层（在保持抗弛豫抖动的同时从拓扑上区分 fcc 与 hcp 穴位）。可通过 `substrate_bonds="reference" | "actual"` 切换洁净参考边或实时成键边，或显式开启 `topology_include_hbond_acceptors=True` 让仅靠氢键物理吸附的基元围绕氢键受体扩展衬底拓扑（默认 `False`，与 `v4.2.1` 逐字节兼容）。
+- **氢键网络区分**：`include_hbonds=True` 为非共价 `H...X`（$X \in \{\mathrm{N}, \mathrm{O}, \mathrm{F}\}$）接触插入虚拟氢键节点，支持 `hbond_min_angle`（$D\text{–}H\cdots A$ 夹角过滤）及 `distinguish_inter_adsorbate_hbond=True`（区分吸附物内、吸附物间与界面氢键）。
+- **衬底重构检测**：传入 `detect_reconstruction=True`（或直接调用 `detect_substrate_reconstruction(...)`）可获得 `SubstrateReconstructionReport` 并将重构后的衬底配位数/成键纳入基元规范键。
 - **结构化明细返回**：传入 `return_details=True` 返回 `LocalAdsorptionMotif` 数据类，包含 `key`、`binding_ads`、`binding_sub`、`hbond_pairs`、`n_ads_components` 与 `is_desorbed` 字段。
 - **全系统逐字节等价快路径**：`rigid_substrate_bliss_key(atoms, reference=ref, distance_digits=1)` 输出与完整 `System.from_ase(...)` + `get_canonical_key` **逐字节一致**的键，提速约 **27×**（~1.2 ms/帧 vs ~33 ms/帧）。
 - **标记核心轨道键**：`marked_core_key(...)` 用于对基底上任意位点核心子集生成对称轨道规范键。
@@ -35,6 +36,7 @@ ref = SubstrateReference.from_substrate(clean_slab)
 - **`System.get_site_cores(max_ncore=3, surface_only=True, reduce_method="bliss" | "wl", return_orbits=True)`** 与 **`get_site_core_idx(...)`** 返回紧凑 `int32` 索引，绝不分配稠密 `(S, N)` 布尔矩阵，并自动过滤跨周期不可缩环、共线伪环与薄板穿透环。
 - `reduce_method="bliss"`（默认）仅通过一次 `automorphism_group()` 调用即可获得严格同构等价类与 `(unique_cores, orbit_counts, orbit_groups)` 简并度（精确区分 fcc/hcp 与合金位点），直接用于 KMC 事件速率多重度计算。
 - `reduce_method="wl"` 结合排序后原子 WL 哈希与共享近邻重数，提供免自同构群计算的快速归约模式。
+- 传入 `exclude_adsorbate_atoms=True` 可在共吸附位点枚举时屏蔽已有吸附物原子同时保留其破缺对称性着色；传入 `respect_tags=True` 可将逐原子标签纳入 BLISS / WL 位点归约。
 
 ## $O(\text{local})$ 增量 KMC 算子
 

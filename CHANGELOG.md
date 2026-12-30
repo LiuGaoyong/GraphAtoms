@@ -3,7 +3,9 @@
 All notable releases of `graphatoms` are linked to their corresponding
 [PyPI release history](https://pypi.org/project/graphatoms/#history).
 
-## [4.2.2] - Unreleased
+## [4.2.2] - 2026-12-30
+
+- **PyPI**: <https://pypi.org/project/graphatoms/4.2.2/>
 
 ### Added
 
@@ -560,6 +562,8 @@ it stays usable for very large systems; its output is unchanged.
 | [0.0.3] | 2025-09-10          |
 | [0.0.2] | 2025-09-07          |
 
+[4.2.2]: https://pypi.org/project/graphatoms/4.2.2/
+[4.2.1]: https://pypi.org/project/graphatoms/4.2.1/
 [4.2.0]: https://pypi.org/project/graphatoms/4.2.0/
 [4.1.0]: https://pypi.org/project/graphatoms/4.1.0/
 [4.0.0]: https://pypi.org/project/graphatoms/4.0.0/

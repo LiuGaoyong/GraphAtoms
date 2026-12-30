@@ -69,3 +69,4 @@ $$
 - **稀疏 CSR（`return_match_target="sparse"`）**：无 `-1` 填充的 `(N_match, N_system)` CSR 矩阵（存 1-based 模式索引，`match_rows_to_sparse`）。
 - **物理位点去重与计数**：`unique_sites=True`（`deduplicate_match_sites`）、`count_match_sites(rows, active_cols=...)` 与 `only_count=True`（统计互异无序目标原子集合数）。
 - **大体系局域匹配**：通过 `target_subset=...`、`candidate_targets=...`、`changed_atoms=..., nbr_hops=...` 或 `must_intersect=...` 将匹配限定在局域诱导子图内，并自动执行精确颜色/度数/最稀有色 BFS 预剪枝。
+- **多模式批量匹配（`CatalogMatcher`）**：一次性预索引模式字典或序列，再通过 `CatalogMatcher(patterns).match_target(system, ...)` 共享目标 `igraph` 构建、`MatchSignature` 预过滤、LAD/VF2 自适应选择与 `must_intersect` 局域作用域。

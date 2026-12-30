@@ -18,7 +18,7 @@
 
     ---
 
-    精确 BLISS、$O(E \log E)$ 稀疏 BLISS、可选 nauty 与快速 Weisfeiler–Lehman 哈希；内置 `igraph`（LAD/VF2）、`rustworkx`、`networkx` 与 `rdkit` 四大子图同构后端，支持紧凑 `int32` 匹配行与 `algorithm="auto"`。
+    精确 BLISS、$O(E \log E)$ 稀疏 BLISS、可选 nauty 与快速 Weisfeiler–Lehman 哈希；内置 `igraph`（LAD/VF2）、`rustworkx`、`networkx` 与 `rdkit` 四大子图同构后端，支持紧凑 `int32` 匹配行、`algorithm="auto"` 与 `CatalogMatcher` 多模式批量匹配。
 
     [:octicons-arrow-right-24: 成键、规范键与子图同构](user-guide/graph-and-matching.md)
 
@@ -34,7 +34,7 @@
 
     ---
 
-    统一接口支持内存 `DictDB`、256 分片 `DirDB`、HDF5（`AseH5DB`）与 SQLite（`AseSqliteDB`）原生图读写；内置零外依本地并行层，安装 `arrayff>=0.4.0` 后自动解锁多节点分布式后端。
+    统一接口支持内存 `DictDB`、256 分片 `DirDB`、HDF5（`AseH5DB` 与紧凑扁平数组 `PackedH5DB`）与 SQLite（`AseSqliteDB`）原生图读写；内置零外依本地并行层，安装 `arrayff>=0.4.0` 后自动解锁多节点分布式后端。
 
     [:octicons-arrow-right-24: 持久化数据库与并行计算](user-guide/databases-and-parallel.md)
 

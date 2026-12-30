@@ -27,6 +27,11 @@
       members:
         - AseH5DB
 
+::: graphatoms.system.database.packed_h5
+    options:
+      members:
+        - PackedH5DB
+
 ::: graphatoms.system.database.sqlite
     options:
       members:

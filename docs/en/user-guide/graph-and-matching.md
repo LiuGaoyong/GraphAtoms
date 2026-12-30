@@ -111,3 +111,8 @@ before launching subgraph search.
   `changed_atoms=..., nbr_hops=...`, or `must_intersect=...`. Exact colour,
   degree, and rarest-colour BFS pre-pruning run automatically before invoking
   the graph backend.
+- **Batched multi-pattern matching (`CatalogMatcher`)**: pre-index a mapping or
+  sequence of patterns once and query each target via
+  `CatalogMatcher(patterns).match_target(system, ...)`, sharing target `igraph`
+  preparation, `MatchSignature` prefiltering, automatic LAD/VF2 selection, and
+  `must_intersect` scoping.

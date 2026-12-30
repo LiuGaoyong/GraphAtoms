@@ -55,6 +55,8 @@
       members:
         - LocalAdsorptionMotif
         - SubstrateReference
+        - SubstrateReconstructionReport
+        - detect_substrate_reconstruction
         - local_adsorption_key
         - local_adsorption_keys
         - rigid_substrate_bliss_key
@@ -67,6 +69,7 @@
       members:
         - MatchSignature
         - SubgraphMatcher
+        - CatalogMatcher
         - select_subgraph_algorithm
         - node_colors
         - available_backends
@@ -76,3 +79,4 @@
     options:
       members:
         - match_itlee
+        - match_local_itlee

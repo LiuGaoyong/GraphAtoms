@@ -44,9 +44,10 @@ safety.
 - **Thermochemistry**: gas-phase enthalpy, entropy and free energy from
   vibrational frequencies, plus minima/transition-state checks.
 - **Persistent storage**: a uniform database interface with in-memory
-  (`dict`), sharded folder (`DirDB`), HDF5 and SQLite backends, native
-  `get_graph` / `get_many_graphs` reads, lossless `AtomTag` round-trips, and
-  persistent `session()` context managers.
+  (`dict`), sharded folder (`DirDB`), HDF5 (`AseH5DB` and packed flat-array
+  `PackedH5DB`), and SQLite backends, native `get_graph` / `get_many_graphs`
+  reads, lossless `AtomTag` round-trips, and persistent `session()` context
+  managers.
 - **Parallel batch processing**: Single-operator `workers=` parameters
   (`check_atoms_is_inner`, `bond_list`, `itlee_check_rows`,
   `Cluster.batch_from_select`, `DatabaseABC.add_many`, `DirDB`, and
@@ -524,7 +525,7 @@ version combinations:
 
 | [`graphatoms`](https://pypi.org/project/graphatoms/#history) | Python | [`arrayff`](https://pypi.org/project/arrayff/#history) | Notes |
 | --- | --- | --- | --- |
-| `4.2.0 - 4.2.1` | `3.12 - 3.13` | `>=0.4.0` (optional) | Standalone with built-in MIC & local parallel; prefers `arrayff.neighbors` & `arrayff.parallel` automatically when `arrayff>=0.4.0` is installed |
+| `4.2.0 - 4.2.2` | `3.12 - 3.13` | `>=0.4.0` (optional) | Standalone with built-in MIC & local parallel; prefers `arrayff.neighbors` & `arrayff.parallel` automatically when `arrayff>=0.4.0` is installed |
 | `4.1.0` | `3.12 - 3.13` | `0.2.0 - 0.3.0` | Compact `int32` subgraph matching and two-level local BLISS motifs |
 | `4.0.0` | `3.12 - 3.13` | `0.2.0 - 0.3.0` | BLISS canonical DB key and module layout overhaul |
 | `3.1.0 - 3.1.1` | `3.12 - 3.13` | `0.0.1 - 0.1.0` | First `graphatoms` release depending on `arrayff` |

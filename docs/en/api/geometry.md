@@ -12,6 +12,7 @@
       members:
         - check_atoms_is_inner
         - check_atom_is_inner
+        - atom_exposure_fraction
 
 ## Mixed-PBC Spatial Index & MIC Neighbors
 
@@ -78,6 +79,7 @@
       members:
         - get_symmetry_dataset
         - get_equivalent_atoms
+        - get_point_group_equivalent_atoms
 
 ::: graphatoms.geometry.rotation
     options:

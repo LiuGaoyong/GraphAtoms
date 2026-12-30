@@ -1,6 +1,6 @@
 # 持久化数据库与双轨并行计算
 
-`graphatoms` 在四种存储后端上提供统一规范键去重的持久化接口，同时内置零外部依赖的本地并行层，并在安装 `arrayff>=0.4.0` 后自动升级至 `arrayff.parallel` 分布式引擎。
+`graphatoms` 在五种存储后端上提供统一规范键去重的持久化接口，同时内置零外部依赖的本地并行层，并在安装 `arrayff>=0.4.0` 后自动升级至 `arrayff.parallel` 分布式引擎。
 
 ## 统一数据库接口（`graphatoms.system.database`）
 
@@ -9,8 +9,9 @@
 | `format` | 实现类 | 所需额外依赖 | 适用场景 | 核心特性 |
 | --- | --- | --- | --- | --- |
 | `"dict"`（默认） | `DictDB` | 内置 | 内存缓存与单元测试 | 直接存储 `SysGraph` 对象，零序列化开销 |
-| `"folder"` / `"dir"` | `DirDB` | 内置 | 超算并行文件系统与并发读写 | 默认 256 桶前缀分片（`shard_depth=1`）、兼容读取旧扁平目录、内存 $O(1)$ 键索引、多线程批量 I/O |
+| `"folder"` / `"dir"` | `DirDB` | 内置 | 超算并行文件系统与并发读写 | 默认 256 桶前缀分片（`shard_depth=1`）、兼容读取旧扁平目录、可选压缩 `.npz`（`compress=True`）与 SQLite 清单索引（`use_index=True`）、内存 $O(1)$ 键索引、多线程批量 I/O |
 | `"hdf5"` / `"h5"` | `AseH5DB` | `graphatoms[hdf5]` | 紧凑单文件归档 | 临时子组原子覆盖、每线程 `with db.session():` 句柄、`read_only=True` 只读模式、内存键缓存 |
+| `"packed_h5"` / `"packed_hdf5"` | `PackedH5DB` | `graphatoms[hdf5]` | 百万级构型紧凑归档与向量化检索 | 紧凑扁平数组 HDF5 数据集（默认 `"lzf"` 压缩，显式传 `compression=None` 可禁用）、向量化 `query()`、`read_only=True`、`compact()`、事务级 resize 回滚与多写者缓存自动刷新（`single_writer=False`） |
 | `"sqlite"` | `AseSqliteDB` | 内置 | 事务型关系存储 | 单事务原子覆盖回滚、每线程 `with db.session():` 持久连接、`read_only=True` 只读目录安全、无损保存 `AtomTag`/`coordination`/`distance`/`sticking` 及 `NaN` 能量 |
 
 ### 统一契约（`DatabaseABC`）

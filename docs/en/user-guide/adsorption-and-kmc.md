@@ -40,10 +40,20 @@ local motif (adsorbate + contacting substrate atoms coloured by deterministic
   edges among binding atoms (distinguishing adjacent vs. separated
   co-adsorbates); `"shell"` adds the 1-hop clean-substrate shell around
   binding atoms (topologically separating fcc vs. hcp hollow sites while
-  staying immune to substrate relaxation jitter).
+  staying immune to substrate relaxation jitter). Pass
+  `substrate_bonds="reference" | "actual"` to select clean vs. perceived
+  substrate edges, or opt in to `topology_include_hbond_acceptors=True` so
+  H-bond-only physisorbed motifs expand the substrate topology around H-bond
+  acceptors (defaults to `False`, byte-compatible with `v4.2.1`).
 - **Hydrogen-bond discrimination**: `include_hbonds=True` inserts virtual
   `H...X` ($X \in \{\mathrm{N}, \mathrm{O}, \mathrm{F}\}$) vertices with
-  optional `hbond_min_angle` ($D\text{–}H\cdots A$ angle filter).
+  optional `hbond_min_angle` ($D\text{–}H\cdots A$ angle filter) and
+  `distinguish_inter_adsorbate_hbond=True` to distinguish intra-, inter-adsorbate,
+  and adsorbate–substrate H-bonds.
+- **Substrate reconstruction detection**: pass `detect_reconstruction=True`
+  (or call `detect_substrate_reconstruction(...)` directly) to obtain a
+  `SubstrateReconstructionReport` and incorporate reconstructed substrate CN /
+  edges into the motif key.
 - **Rich inspection**: pass `return_details=True` to obtain a
   `LocalAdsorptionMotif` dataclass containing `key`, `binding_ads`,
   `binding_sub`, `hbond_pairs`, `n_ads_components`, and `is_desorbed`.
@@ -70,6 +80,10 @@ local motif (adsorbate + contacting substrate atoms coloured by deterministic
   multiplicity (cleanly separating fcc vs. hcp and alloy sites).
 - `reduce_method="wl"` combines sorted per-atom WL hashes with shared-neighbor
   multiplicities for fast zero-automorphism reduction.
+- Pass `exclude_adsorbate_atoms=True` to mask pre-existing adsorbate atoms
+  during co-adsorption site enumeration while preserving their
+  symmetry-breaking colours, and `respect_tags=True` to fold per-atom tags
+  into BLISS / WL site reduction.
 
 ## Incremental $O(\text{local})$ KMC Operators
 

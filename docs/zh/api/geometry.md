@@ -12,6 +12,7 @@
       members:
         - check_atoms_is_inner
         - check_atom_is_inner
+        - atom_exposure_fraction
 
 ## 混合 PBC 空间索引与 MIC 近邻
 
@@ -78,6 +79,7 @@
       members:
         - get_symmetry_dataset
         - get_equivalent_atoms
+        - get_point_group_equivalent_atoms
 
 ::: graphatoms.geometry.rotation
     options:
